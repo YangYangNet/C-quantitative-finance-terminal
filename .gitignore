@@ -66,3 +66,7 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# 设计文档：本地维护，不纳入版本库
+docs/
+
