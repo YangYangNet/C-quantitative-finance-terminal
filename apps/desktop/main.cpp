@@ -1,3 +1,4 @@
+// M0 骨架：改这一行即可验证增量构建速度（scripts/verify-m0.ps1 会自动 touch 本文件）
 #include <QApplication>
 #include <QLabel>
 #include <QMainWindow>

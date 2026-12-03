@@ -10,7 +10,7 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_CXX_STANDARD": "23",
-        "CMAKE_PREFIX_PATH": "D:/Qt/6.12.0/msvc2022_64",
+        "CMAKE_PREFIX_PATH": "D:/Qt/6.12.1/msvc2022_64",
         "CMAKE_TOOLCHAIN_FILE": "D:/Visual Studio/vcpkg/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
         "VCPKG_MANIFEST_MODE": "ON",
