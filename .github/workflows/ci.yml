@@ -105,9 +105,13 @@ jobs:
         run: |
           cmake --preset debug
           if ($LASTEXITCODE -ne 0) {
-            Write-Host '=== configure failed; vcpkg manifest log ==='
+            # 把关键错误行以 ::error:: 输出到 annotation，便于在无日志下载权限时诊断。
             $log = 'build/debug/vcpkg-manifest-install.log'
-            if (Test-Path $log) { Get-Content $log -Tail 120 }
+            if (Test-Path $log) {
+              Get-Content $log | Where-Object {
+                $_ -match 'error|Error|failed|Failed|CMake Error|not found|suitable version|Could not'
+              } | Select-Object -Last 25 | ForEach-Object { Write-Host "::error::$($_)" }
+            }
             throw 'configure failed'
           }
           cmake --build --preset debug
