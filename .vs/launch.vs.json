@@ -1,0 +1,29 @@
+{
+  "version": "0.2.1",
+  "configurations": [
+    {
+      "type": "default",
+      "project": "CMakeLists.txt",
+      "projectTarget": "qfterm.exe",
+      "name": "qfterm (Debug)",
+      "currentDir": "${workspaceRoot}",
+      "env": { "QT_QPA_PLATFORM": "windows" }
+    },
+    {
+      "type": "default",
+      "project": "CMakeLists.txt",
+      "projectTarget": "qft-cli.exe",
+      "name": "qft-cli --version (Debug)",
+      "currentDir": "${workspaceRoot}",
+      "args": ["--version"]
+    },
+    {
+      "type": "default",
+      "project": "CMakeLists.txt",
+      "projectTarget": "qft-cli.exe",
+      "name": "qft-cli config check (Debug)",
+      "currentDir": "${workspaceRoot}",
+      "args": ["config", "check", "--file", "config/config.toml"]
+    }
+  ]
+}

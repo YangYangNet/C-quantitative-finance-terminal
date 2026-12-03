@@ -51,6 +51,9 @@ Makefile
 install_manifest.txt
 compile_commands.json
 
+# 本机路径与临时验证 preset，不入库
+CMakeUserPresets.json
+
 # Temporary files
 *.tmp
 *.log
