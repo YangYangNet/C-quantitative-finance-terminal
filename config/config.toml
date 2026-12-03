@@ -1,0 +1,14 @@
+# qfterm 默认配置；所有键均可省略，缺省值即可运行。
+
+[general]
+data_dir = "D:/qfterm-data"
+broker_mode = "paper"
+
+[logging]
+level = "info"
+dir = "logs"
+audit = true
+
+[ui]
+lod_threshold = 2000
+fps_limit = 60

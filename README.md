@@ -37,22 +37,56 @@
 前置条件：
 
 - Windows 10/11 x64，Visual Studio 2022（MSVC 14.4x，含 C++ 桌面开发工作负载）
-- CMake ≥ 3.28
+- CMake ≥ 3.25（推荐 3.28+）、Ninja 1.12+
 - Qt 6.12 LTS，套件 `msvc2022_64`，组件 Qt Base、Qt Network、Qt Svg
-- vcpkg
+- vcpkg（manifest 模式）
+
+`CMakePresets.json` 只引用环境变量，不含本机路径：
 
 ```powershell
-# 1. 把 CMakePresets.json 里的 Qt 与 vcpkg 路径改成你本机的安装位置
-# 2. 配置、构建、测试
+$env:QT_ROOT    = 'D:\Qt\6.12.1\msvc2022_64'
+$env:VCPKG_ROOT = 'D:\Visual Studio\vcpkg'
+
 cmake --preset debug
 cmake --build --preset debug
 ctest --preset debug
-
-# 3. 运行
 .\build\debug\apps\desktop\qfterm.exe
 ```
 
-首次配置会由 vcpkg 按 manifest 安装依赖，需要几分钟；之后的增量构建是秒级。
+若 cl.exe 找不到，请在 "x64 Native Tools Command Prompt for VS 2022" 中执行上述命令；
+也可以运行 `powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1`，它会一次性完成
+配置、构建、测试、启动与增量构建耗时验收（目标 < 5s）。
+
+本机专属路径和临时验证 preset 放在不入库的 `CMakeUserPresets.json`。首次配置会由 vcpkg
+按 manifest 安装依赖，需要几分钟；之后增量构建应低于 5 秒。
+
+一键验收（含增量构建计时）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1
+```
+
+## 命令行
+
+```powershell
+.\build\debug\apps\cli\qft-cli.exe --version
+.\build\debug\apps\cli\qft-cli.exe config check --file config\config.toml
+.\build\debug\apps\cli\qft-cli.exe config init  --file config\config.toml
+```
+
+非法 TOML 会输出错误码、行号与列号并返回非零退出码；未知配置项同样会报错。
+
+## 安装与调试
+
+```powershell
+cmake --install build\debug --prefix D:\qfterm-install
+```
+
+安装目录包含两个可执行文件、`qft_core` 静态库、公共头文件、默认配置，以及 Qt 运行时 DLL
+与 `platforms`、`styles`、`imageformats` 插件。
+
+用 Visual Studio 打开本目录后，`.vs\launch.vs.json` 已配置 `qfterm` 与 `qft-cli` 的启动项、
+工作目录和调试环境变量；启动项目默认为 `qfterm`。
 
 ## 目录结构
 
@@ -72,6 +106,6 @@ third_party/   CTP 等无法走包管理器的 SDK
 
 ## 许可
 
-本项目尚未选定开源许可证，保留所有权利。
+本项目使用 [MIT License](LICENSE)。
 
 第三方依赖遵循各自的许可证，其中 Qt 为 LGPLv3：分发时需要动态链接、允许用户替换 Qt 库，并随包附带 LGPLv3 文本与 Qt 版权声明。
