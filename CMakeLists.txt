@@ -23,13 +23,43 @@ endif()
 # Qt (Widgets lives in Qt Base; Network and Svg are explicit components)
 # ---------------------------------------------------------------------------
 find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg)
+find_package(fmt CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+find_package(tomlplusplus CONFIG REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Build targets
 # ---------------------------------------------------------------------------
+add_subdirectory(libs/core)
 add_subdirectory(apps/desktop)
+add_subdirectory(apps/cli)
 
 include(CTest)
 if(BUILD_TESTING)
     add_subdirectory(tests)
+endif()
+
+# ---------------------------------------------------------------------------
+# Install / deploy
+# ---------------------------------------------------------------------------
+include(GNUInstallDirs)
+
+install(TARGETS qfterm qft_cli qft_core
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES config/config.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/qfterm)
+
+if(WIN32 AND QT6_INSTALL_PREFIX)
+    foreach(_module Core Gui Widgets Network Svg SvgWidgets)
+        install(FILES "${QT6_INSTALL_PREFIX}/bin/Qt6${_module}.dll"
+                DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
+    endforeach()
+    foreach(_plugin_dir platforms styles imageformats)
+        install(DIRECTORY "${QT6_INSTALL_PREFIX}/plugins/${_plugin_dir}/"
+                DESTINATION ${CMAKE_INSTALL_BINDIR}/${_plugin_dir}
+                FILES_MATCHING PATTERN "*.dll")
+    endforeach()
 endif()
