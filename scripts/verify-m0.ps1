@@ -83,10 +83,16 @@ if (Test-Path 'D:/Tools/Ninja/ninja.exe') { $env:PATH = 'D:\Tools\Ninja;' + $env
 # （无 .git）无法解析 baseline；若本机已有 vcpkg_installed 缓存，跳过 manifest
 # install 即可继续验证，baseline 不会被解析。干净环境请装 git 版 vcpkg 并设
 # QFT_VCPKG_ROOT 指向它，让 CMake 正常按 baseline 装依赖（CI 就是这么做的）。
+#
+# 关键：显式传 ON/OFF，不能依赖默认值。否则 CMakeCache 里残留的 OFF 会让切到
+# git 版 vcpkg 后仍不安装依赖、不校验 baseline，且必须手动删 build 才能恢复。
 $extraConfigureArgs = @()
-if (-not (Test-Path (Join-Path $env:VCPKG_ROOT '.git'))) {
+if (Test-Path (Join-Path $env:VCPKG_ROOT '.git')) {
+    $extraConfigureArgs = @('-DVCPKG_MANIFEST_INSTALL=ON')
+    Write-Host '    git 版 vcpkg：强制启用 manifest install，按 baseline 校验依赖。' -ForegroundColor DarkGray
+} else {
     $extraConfigureArgs = @('-DVCPKG_MANIFEST_INSTALL=OFF')
-    Write-Host "    ! 二进制版 vcpkg：跳过 manifest install，复用已装依赖。要按 baseline 全新安装请切 git 版 vcpkg。" -ForegroundColor Yellow
+    Write-Host '    ! 二进制版 vcpkg：跳过 manifest install，复用已装依赖。要按 baseline 全新安装请切 git 版 vcpkg。' -ForegroundColor Yellow
 }
 
 Write-Host "    cl=$((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)" -ForegroundColor DarkGray

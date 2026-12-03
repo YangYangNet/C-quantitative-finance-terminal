@@ -6,7 +6,9 @@
 #include <array>
 #include <cctype>
 #include <charconv>
+#include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -32,12 +34,33 @@ Result<T> typed_value(const toml::table& table, std::string_view section, std::s
   if (!node) return Result<T>::ok(fallback);
   if constexpr (std::is_same_v<T, std::string>) {
     if (!node.is_string()) return Result<T>::fail(type_error(section, key, "字符串"));
+    return Result<T>::ok(*node.value<T>());
   } else if constexpr (std::is_same_v<T, bool>) {
     if (!node.is_boolean()) return Result<T>::fail(type_error(section, key, "布尔值"));
+    return Result<T>::ok(*node.value<T>());
   } else if constexpr (std::is_integral_v<T>) {
     if (!node.is_integer()) return Result<T>::fail(type_error(section, key, "整数"));
+    // TOML integer 是 int64；直接 value<int>() 在超出 int 范围时返回 nullptr，
+    // 解引用会崩溃/挂死。必须先取 int64 再显式做范围检查。
+    const auto parsed = node.value<std::int64_t>();
+    if (!parsed) {
+      return Result<T>::fail(make_error(Status::config_parse_error,
+                                        key_path(section, key) + " 整数超出支持范围"));
+    }
+    if (*parsed < static_cast<std::int64_t>(std::numeric_limits<T>::min()) ||
+        *parsed > static_cast<std::int64_t>(std::numeric_limits<T>::max())) {
+      return Result<T>::fail(
+          make_error(Status::config_parse_error,
+                     key_path(section, key) + " 整数超出范围 [" +
+                         std::to_string(static_cast<std::int64_t>(std::numeric_limits<T>::min())) +
+                         ", " +
+                         std::to_string(static_cast<std::int64_t>(std::numeric_limits<T>::max())) +
+                         "]"));
+    }
+    return Result<T>::ok(static_cast<T>(*parsed));
+  } else {
+    static_assert(sizeof(T) == 0, "typed_value 仅支持 string/bool/整数");
   }
-  return Result<T>::ok(*node.value<T>());
 }
 
 std::string env_name(std::string_view section, std::string_view key) {
@@ -69,12 +92,26 @@ Result<void> env_override(std::string_view section, std::string_view key, T& out
     }
   } else if constexpr (std::is_integral_v<T>) {
     const std::string_view text{value};
-    T parsed{};
+    std::int64_t parsed{};
     const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (ec == std::errc::result_out_of_range) {
+      return Result<void>::fail(make_error(Status::config_parse_error,
+                                           name + " 超出 int64 范围"));
+    }
     if (ec != std::errc{} || end != text.data() + text.size()) {
       return Result<void>::fail(make_error(Status::config_parse_error, name + " 应为整数"));
     }
-    out = parsed;
+    if (parsed < static_cast<std::int64_t>(std::numeric_limits<T>::min()) ||
+        parsed > static_cast<std::int64_t>(std::numeric_limits<T>::max())) {
+      return Result<void>::fail(
+          make_error(Status::config_parse_error,
+                     name + " 整数超出范围 [" +
+                         std::to_string(static_cast<std::int64_t>(std::numeric_limits<T>::min())) +
+                         ", " +
+                         std::to_string(static_cast<std::int64_t>(std::numeric_limits<T>::max())) +
+                         "]"));
+    }
+    out = static_cast<T>(parsed);
   }
   return Result<void>::ok();
 }
@@ -130,6 +167,23 @@ Result<void> validate_enums(const Config& config) {
     return Result<void>::fail(make_error(Status::config_parse_error,
                                          "logging.level 非法：必须是 trace/debug/info/warn/"
                                          "warning/error/critical/off"));
+  }
+  return Result<void>::ok();
+}
+
+Result<void> validate_ranges(const Config& config) {
+  if (config.ui.fps_limit < kMinFpsLimit || config.ui.fps_limit > kMaxFpsLimit) {
+    return Result<void>::fail(
+        make_error(Status::config_parse_error,
+                   "ui.fps_limit 范围应在 " + std::to_string(kMinFpsLimit) + ".." +
+                       std::to_string(kMaxFpsLimit) + " 之间"));
+  }
+  if (config.ui.lod_threshold < kMinLodThreshold ||
+      config.ui.lod_threshold > kMaxLodThreshold) {
+    return Result<void>::fail(
+        make_error(Status::config_parse_error,
+                   "ui.lod_threshold 范围应在 " + std::to_string(kMinLodThreshold) + ".." +
+                       std::to_string(kMaxLodThreshold) + " 之间"));
   }
   return Result<void>::ok();
 }
@@ -227,6 +281,9 @@ Result<Config> load_config(const std::filesystem::path& path) {
   }
 
   if (const auto valid = validate_enums(config); !valid) {
+    return Result<Config>::fail(valid.error());
+  }
+  if (const auto valid = validate_ranges(config); !valid) {
     return Result<Config>::fail(valid.error());
   }
   return config;

@@ -2,7 +2,9 @@
 
 一个本地优先、单人可维护的桌面量化终端：**数据 → 研究 → 回测 → 模拟 → 实盘 → 监控** 全链路在同一个进程、同一套策略 API 上完成。
 
-> 状态：早期开发，M0（工程骨架）阶段，尚无可用功能。
+> 状态：早期开发，M0 工程骨架已完成；M1 第一步（数据湖 + DuckDB 查询/回放）已落地。
+>
+> 设计基线 21 篇文档已纳入版本库，索引见 [docs/README.md](docs/README.md)。
 
 ## 这个项目是什么
 
@@ -63,10 +65,11 @@ ctest --preset debug
 本机专属路径和临时验证 preset 放在不入库的 `CMakeUserPresets.json`。首次配置会由 vcpkg
 按 baseline 锁定版本安装依赖，需要几分钟；之后增量构建应低于 5 秒。
 
-CI：`.github/workflows/ci.yml` 在 windows-2022 上固定 vcpkg 到与 `builtin-baseline` 相同的
-commit，并直链下载 Qt 6.12.1 预编译包（无需 Qt 账号），跑 debug 与 core-only 两条链路的
-configure / build / ctest。升级依赖时须同步更新 `vcpkg.json` 的 baseline 与 workflow 的
-`VCPKG_COMMIT`。
+CI：`.github/workflows/ci.yml` 在 windows-2022 上用 workflow 顶层的 `VCPKG_COMMIT` 固定
+vcpkg checkout，并在 configure 前校验它与 `vcpkg.json` 的 `builtin-baseline` 一致，防止两处
+漂移；Qt 6.12.1 预编译包走公开 7z 直链（无需 Qt 账号）。流水线还缓存 Qt 解压目录与 vcpkg
+下载/二进制产物，跑 debug 与 core-only 两条链路的 configure / build / ctest。升级依赖时须
+同步更新 `vcpkg.json` 的 baseline 与 workflow 顶层的 `VCPKG_COMMIT`，否则 CI 会直接失败。
 
 一键验收（含增量构建计时）：
 
@@ -84,8 +87,25 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1
 .\build\debug\apps\cli\qft-cli.exe config init --file config\config.toml --force
 ```
 
-非法 TOML 会输出错误码、行号与列号并返回非零退出码；未知配置项、类型不符、枚举非法
-同样会报错。所有键都支持 `QFT_<SECTION>_<KEY>` 环境变量覆盖（全大写）。
+非法 TOML 会输出错误码、行号与列号并返回非零退出码；未知配置项、类型不符、整数越界、
+枚举非法、数值超出范围同样会报错。所有键都支持 `QFT_<SECTION>_<KEY>` 环境变量覆盖（全大写）。
+
+### 数据湖（M1）
+
+CSV 导入会先写 staging、校验 `high >= low` 并按 `(symbol, ts)` 去重，再原子提交到
+Hive 分区 `data/bars/tf=1m/exchange=SHFE/year=2026/part-000001.parquet`。时间列支持
+epoch ms/us/ns 与 ISO8601（可带 `Z` 或 `±HH:MM`）。
+
+```powershell
+$qft = '.\build\debug\apps\cli\qft-cli.exe'
+& $qft import csv --file D:\data\rb2601-1m.csv --tf 1m --exchange SHFE --data-dir D:\qfterm-data
+& $qft verify --dataset bars --tf 1m --exchange SHFE --symbol rb2601 --data-dir D:\qfterm-data
+& $qft replay --dataset bars --tf 1m --symbol rb2601 --limit 5 --data-dir D:\qfterm-data
+```
+
+`verify` 由 DuckDB 只读查询 Parquet，报告行数、UTC 时间范围、`high < low` 与空值数量；
+任一异常均返回非零退出码。也可以加 `--expect-rows 43200`、`--from`、`--to` 做精确验收。
+`replay` 走 `ReplayFeed` 端口，逐条按时间顺序吐出 `BarRow`，后续回测引擎复用同一接口。
 
 不装 Qt 也能构建 core + CLI + 测试：
 
@@ -114,7 +134,7 @@ libs/          core / domain / indicators / util
 engine/        端口定义、事件循环、撮合、组合、风控
 feeds/         行情适配器：ctp / binance / replay
 brokers/       交易适配器：paper / ctp / binance
-storage/       Parquet / DuckDB / SQLite
+storage/       Parquet 导入、DuckDB 查询/校验、ReplayFeed（SQLite 待 M2）
 strategy/      策略接口与注册表
 apps/          desktop（qfterm）与 cli（qft-cli）
 tests/         单元测试、集成测试、黄金基准

@@ -157,3 +157,61 @@ TEST(Config, InvalidEnvironmentValueIsAnError) {
   unset_env("QFT_UI_FPS_LIMIT");
   std::filesystem::remove(path);
 }
+
+TEST(Config, IntegerOverflowInTomlIsRejected) {
+  // 回归：2147483648 曾让 node.value<int>() 返回 nullptr，解引用后卡死/崩溃。
+  const auto path = write_temp("qft_config_overflow.toml", "[ui]\nfps_limit = 2147483648\n");
+  const auto config = qft::core::load_config(path);
+  ASSERT_FALSE(config);
+  EXPECT_EQ(config.error().code, qft::core::Status::config_parse_error);
+  EXPECT_NE(config.error().message.find("fps_limit"), std::string::npos);
+  EXPECT_NE(config.error().message.find("范围"), std::string::npos);
+  std::filesystem::remove(path);
+}
+
+TEST(Config, IntegerOverflowInEnvironmentIsRejected) {
+  const auto path = write_temp("qft_config_env_overflow.toml", "");
+  set_env("QFT_UI_FPS_LIMIT", "2147483648");
+  const auto config = qft::core::load_config(path);
+  ASSERT_FALSE(config);
+  EXPECT_EQ(config.error().code, qft::core::Status::config_parse_error);
+  EXPECT_NE(config.error().message.find("QFT_UI_FPS_LIMIT"), std::string::npos);
+  EXPECT_NE(config.error().message.find("范围"), std::string::npos);
+  unset_env("QFT_UI_FPS_LIMIT");
+  std::filesystem::remove(path);
+}
+
+TEST(Config, NumericRangesAreValidated) {
+  struct Case {
+    const char* name;
+    std::string toml;
+    const char* keyword;
+  };
+  const Case cases[] = {
+      {"fps_zero", "[ui]\nfps_limit = 0\n", "fps_limit"},
+      {"fps_too_high", "[ui]\nfps_limit = 241\n", "fps_limit"},
+      {"lod_zero", "[ui]\nlod_threshold = 0\n", "lod_threshold"},
+      {"lod_too_high", "[ui]\nlod_threshold = 100001\n", "lod_threshold"},
+  };
+  for (const auto& item : cases) {
+    const auto path = write_temp(std::string{"qft_config_range_"} + item.name + ".toml",
+                                 item.toml);
+    const auto config = qft::core::load_config(path);
+    ASSERT_FALSE(config) << item.name;
+    EXPECT_EQ(config.error().code, qft::core::Status::config_parse_error) << item.name;
+    EXPECT_NE(config.error().message.find(item.keyword), std::string::npos) << item.name;
+    EXPECT_NE(config.error().message.find("范围"), std::string::npos) << item.name;
+    EXPECT_NE(config.error().message.find("之间"), std::string::npos) << item.name;
+    std::filesystem::remove(path);
+  }
+}
+
+TEST(Config, BoundaryValuesAreAccepted) {
+  const auto path = write_temp("qft_config_boundary.toml",
+                               "[ui]\nfps_limit = 240\nlod_threshold = 100000\n");
+  const auto config = qft::core::load_config(path);
+  ASSERT_TRUE(config);
+  EXPECT_EQ(config->ui.fps_limit, qft::core::kMaxFpsLimit);
+  EXPECT_EQ(config->ui.lod_threshold, qft::core::kMaxLodThreshold);
+  std::filesystem::remove(path);
+}

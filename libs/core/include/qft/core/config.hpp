@@ -7,6 +7,11 @@
 
 namespace qft::core {
 
+inline constexpr int kMinFpsLimit = 1;
+inline constexpr int kMaxFpsLimit = 240;
+inline constexpr int kMinLodThreshold = 1;
+inline constexpr int kMaxLodThreshold = 100000;
+
 struct Config {
   struct General {
     std::string data_dir = "D:/qfterm-data";
@@ -25,7 +30,7 @@ struct Config {
   } ui;
 };
 
-// 缺省即可运行；未知键、类型不符、枚举非法均报错。
+// 缺省即可运行；未知键、类型不符、整数越界、枚举非法、数值超出范围均报错。
 // 所有已知键都支持 QFT_<SECTION>_<KEY> 环境变量覆盖（全大写），按目标类型严格解析。
 Result<Config> load_config(const std::filesystem::path& path);
 

@@ -75,8 +75,9 @@ vcpkg_installed/
 Testing/
 .cache/
 
-# 设计文档：本地维护，不纳入版本库
-docs/
+# docs/ 是项目设计基线，纳入版本库；不要再忽略。
+# 仅忽略文档工具可能生成的临时预览。
+docs/**/.cache/
 
 # 工具生成的本地记忆与缓存
 .workbuddy/

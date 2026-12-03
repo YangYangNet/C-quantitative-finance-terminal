@@ -16,3 +16,17 @@ add_executable(qft_core_tests
 )
 target_link_libraries(qft_core_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_core_tests)
+
+add_executable(qft_storage_tests test_storage.cpp)
+target_link_libraries(qft_storage_tests PRIVATE qft_storage GTest::gtest GTest::gtest_main)
+# 必须在 gtest_discover_tests 之前把 DuckDB DLL 放到 exe 旁边，
+# 否则构建期的测试发现阶段就会因缺 DLL 失败。
+if(WIN32 AND TARGET duckdb)
+    get_target_property(_qft_test_duckdb_type duckdb TYPE)
+    if(NOT _qft_test_duckdb_type STREQUAL "STATIC_LIBRARY")
+        add_custom_command(TARGET qft_storage_tests POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "$<TARGET_FILE:duckdb>" "$<TARGET_FILE_DIR:qft_storage_tests>")
+    endif()
+endif()
+gtest_discover_tests(qft_storage_tests)

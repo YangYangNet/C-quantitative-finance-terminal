@@ -1,14 +1,20 @@
 #include <qft/core/config.hpp>
+#include <qft/core/decimal.hpp>
 #include <qft/core/result.hpp>
 #include <qft/core/version.hpp>
+#include <qft/storage/bar_store.hpp>
+#include <qft/storage/replay_feed.hpp>
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -20,22 +26,217 @@ void print_usage() {
             << "用法:\n"
             << "  qft-cli --version\n"
             << "  qft-cli config check [--file <path>]\n"
-            << "  qft-cli config init  [--file <path>] [--force]\n";
+            << "  qft-cli config init  [--file <path>] [--force]\n"
+            << "  qft-cli import csv --file <csv> --tf <tf> --exchange <X> [--data-dir <dir>]\n"
+            << "  qft-cli verify --dataset bars --tf <tf> [--exchange <X>] [--symbol <S>]\n"
+            << "                 [--data-dir <dir>] [--expect-rows <n>] [--from <ts>] [--to <ts>]\n"
+            << "  qft-cli replay --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
+            << "                 [--data-dir <dir>] [--limit <n>]\n";
 }
 
-// 返回 nullopt 表示"未指定 --file"；返回 path{} 表示"--file 出现但没有值"（调用方报错）。
-std::optional<std::filesystem::path> option_file(const std::vector<std::string>& args) {
+// 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
+std::optional<std::string> option_value(const std::vector<std::string>& args,
+                                        std::string_view name,
+                                        std::string_view short_name = {}) {
   for (std::size_t i = 0; i < args.size(); ++i) {
-    if (args[i] == "--file" || args[i] == "-f") {
-      if (i + 1 >= args.size() || args[i + 1].starts_with("--")) return std::filesystem::path{};
-      return std::filesystem::path{args[i + 1]};
+    if (args[i] == name || (!short_name.empty() && args[i] == short_name)) {
+      if (i + 1 >= args.size() || args[i + 1].starts_with("--")) return std::string{};
+      return args[i + 1];
     }
   }
   return std::nullopt;
 }
 
+std::optional<std::string> option_file(const std::vector<std::string>& args) {
+  return option_value(args, "--file", "-f");
+}
+
 bool has_flag(const std::vector<std::string>& args, std::string_view flag) {
   return std::find(args.begin(), args.end(), flag) != args.end();
+}
+
+int report_error(const qft::core::Error& error) {
+  std::cerr << "错误（" << static_cast<int>(error.code) << "）：" << error.message << "\n";
+  return 1;
+}
+
+std::filesystem::path resolve_data_dir(const std::vector<std::string>& args) {
+  if (const auto value = option_value(args, "--data-dir"); value) {
+    return std::filesystem::path{*value};
+  }
+  std::error_code ec;
+  if (std::filesystem::exists(kDefaultConfigPath, ec)) {
+    const auto config = qft::core::load_config(kDefaultConfigPath);
+    if (config) return config->general.data_dir;
+  }
+  return std::filesystem::path{"data"};
+}
+
+int parse_int_option(const std::optional<std::string>& text, std::int64_t& out,
+                     std::string_view name) {
+  if (!text) return 0;
+  if (text->empty()) {
+    std::cerr << name << " 缺少值\n";
+    return 2;
+  }
+  const auto [end, ec] = std::from_chars(text->data(), text->data() + text->size(), out);
+  if (ec != std::errc{} || end != text->data() + text->size()) {
+    std::cerr << name << " 应为整数：" << *text << "\n";
+    return 2;
+  }
+  return 0;
+}
+
+int run_import(const std::vector<std::string>& args) {
+  const auto file = option_file(args);
+  if (!file || file->empty()) {
+    std::cerr << "import csv 需要 --file <csv>\n";
+    return 2;
+  }
+  qft::storage::ImportOptions options;
+  options.csv_file = *file;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("SHFE");
+  if (options.timeframe.empty() || options.exchange.empty()) {
+    std::cerr << "--tf 与 --exchange 不能为空\n";
+    return 2;
+  }
+
+  const auto result = qft::storage::import_bars_csv(options);
+  if (!result) return report_error(result.error());
+  std::cout << "导入完成：" << result->rows << " 行，重复跳过 " << result->duplicates
+            << " 行，文件 " << result->written.size() << " 个\n";
+  for (const auto& path : result->written) {
+    std::cout << "  " << path.generic_string() << "\n";
+  }
+  return 0;
+}
+
+int run_verify(const std::vector<std::string>& args) {
+  const auto dataset = option_value(args, "--dataset").value_or("bars");
+  if (dataset != "bars") {
+    std::cerr << "当前仅支持 --dataset bars\n";
+    return 2;
+  }
+  qft::storage::VerifyOptions options;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("");
+  options.symbol = option_value(args, "--symbol").value_or("");
+
+  if (const auto rc = parse_int_option(option_value(args, "--expect-rows"), options.expect_rows,
+                                       "--expect-rows");
+      rc != 0) {
+    return rc;
+  }
+  for (const auto [name, field] :
+       {std::pair<std::string_view, qft::storage::TimestampNs*>{
+            "--from", &options.from_ns},
+        std::pair<std::string_view, qft::storage::TimestampNs*>{"--to", &options.to_ns}}) {
+    const auto text = option_value(args, name);
+    if (!text) continue;
+    const auto parsed = qft::storage::parse_timestamp_ns(*text);
+    if (!parsed) return report_error(parsed.error());
+    *field = *parsed;
+  }
+
+  const auto result = qft::storage::verify_bars(options);
+  if (!result) return report_error(result.error());
+  std::cout << "校验通过：bars/tf=" << options.timeframe << "\n"
+            << "  行数：" << result->rows << "\n"
+            << "  时间范围：" << qft::storage::format_timestamp_ns(result->min_ts) << " ~ "
+            << qft::storage::format_timestamp_ns(result->max_ts) << "\n"
+            << "  high < low：" << result->high_low_violations << "\n"
+            << "  空值：" << result->null_violations << "\n";
+  return 0;
+}
+
+int run_replay(const std::vector<std::string>& args) {
+  const auto dataset = option_value(args, "--dataset").value_or("bars");
+  if (dataset != "bars") {
+    std::cerr << "当前仅支持 --dataset bars\n";
+    return 2;
+  }
+  qft::storage::ReplayOptions options;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("");
+  options.symbol = option_value(args, "--symbol").value_or("");
+  std::int64_t limit = 5;
+  if (const auto rc = parse_int_option(option_value(args, "--limit"), limit, "--limit");
+      rc != 0) {
+    return rc;
+  }
+  if (limit < 0) {
+    std::cerr << "--limit 不能为负数\n";
+    return 2;
+  }
+  options.limit = static_cast<std::size_t>(limit);
+
+  qft::storage::ReplayFeed feed;
+  if (const auto opened = feed.open(options); !opened) return report_error(opened.error());
+  std::cout << "回放准备完成：" << feed.size() << " 根 K 线，输出最多 " << options.limit
+            << " 根\n";
+  qft::storage::BarRow bar;
+  std::size_t printed = 0;
+  while (true) {
+    const auto next = feed.next(bar);
+    if (!next) return report_error(next.error());
+    if (!*next) break;
+    const auto price = [](std::int64_t raw) {
+      return qft::core::Decimal::from_raw(raw).to_string(4);
+    };
+    std::cout << qft::storage::format_timestamp_ns(bar.ts) << ' ' << bar.symbol << " O="
+              << price(bar.open) << " H=" << price(bar.high) << " L=" << price(bar.low)
+              << " C=" << price(bar.close) << " V=" << bar.volume << '\n';
+    ++printed;
+  }
+  std::cout << "回放结束，实际输出 " << printed << " 根\n";
+  return 0;
+}
+
+int run_config(const std::vector<std::string>& args) {
+  if (args.size() < 2) {
+    print_usage();
+    return 2;
+  }
+  const auto file_option = option_file(args);
+  if (file_option && file_option->empty()) {
+    std::cerr << "--file 缺少路径\n";
+    return 2;
+  }
+  const auto path = file_option.value_or(std::string{kDefaultConfigPath});
+  if (args[1] == "init") {
+    const bool force = has_flag(args, "--force");
+    std::error_code ec;
+    if (std::filesystem::exists(path, ec) && !force) {
+      std::cerr << "配置已存在：" << path << "。如确需覆盖，请加 --force。\n";
+      return 1;
+    }
+    std::filesystem::create_directories(std::filesystem::path{path}.parent_path(), ec);
+    if (ec) {
+      std::cerr << "无法创建目录 " << std::filesystem::path{path}.parent_path().string() << "\n";
+      return 1;
+    }
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::cerr << "无法写入 " << path << "\n";
+      return 1;
+    }
+    out << qft::core::default_config_toml();
+    std::cout << "已生成 " << path << "\n";
+    return 0;
+  }
+  if (args[1] == "check") {
+    const auto result = qft::core::load_config(path);
+    if (result) {
+      std::cout << "配置有效：" << path << "\n";
+      return 0;
+    }
+    return report_error(result.error());
+  }
+  return 2;
 }
 
 }  // namespace
@@ -51,52 +252,10 @@ int main(int argc, char* argv[]) {
     std::cout << "qft-cli " << qft::core::kVersion << " (" << qft::core::kBuildLabel << ")\n";
     return 0;
   }
-
-  if (args[0] == "config") {
-    if (args.size() < 2) {
-      print_usage();
-      return 2;
-    }
-    const auto file_option = option_file(args);
-    if (file_option && file_option->empty()) {
-      std::cerr << "--file 缺少路径\n";
-      return 2;
-    }
-    const auto path = file_option.value_or(std::filesystem::path{kDefaultConfigPath});
-    if (args[1] == "init") {
-      const bool force = has_flag(args, "--force");
-      std::error_code ec;
-      if (std::filesystem::exists(path, ec) && !force) {
-        std::cerr << "配置已存在：" << path.string()
-                  << "。如确需覆盖，请加 --force。\n";
-        return 1;
-      }
-      std::filesystem::create_directories(path.parent_path(), ec);
-      if (ec) {
-        std::cerr << "无法创建目录 " << path.parent_path().string() << "\n";
-        return 1;
-      }
-      std::ofstream out(path, std::ios::binary | std::ios::trunc);
-      if (!out) {
-        std::cerr << "无法写入 " << path.string() << "\n";
-        return 1;
-      }
-      out << qft::core::default_config_toml();
-      std::cout << "已生成 " << path.string() << "\n";
-      return 0;
-    }
-    if (args[1] == "check") {
-      const auto result = qft::core::load_config(path);
-      if (result) {
-        std::cout << "配置有效：" << path.string() << "\n";
-        return 0;
-      }
-      const auto& error = result.error();
-      std::cerr << "配置无效（错误码 " << static_cast<int>(error.code) << "）：" << error.message
-                << "\n";
-      return 1;
-    }
-  }
+  if (args[0] == "config") return run_config(args);
+  if (args[0] == "import") return run_import(args);
+  if (args[0] == "verify") return run_verify(args);
+  if (args[0] == "replay") return run_replay(args);
 
   print_usage();
   return 2;

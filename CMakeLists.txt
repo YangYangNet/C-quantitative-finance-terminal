@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.25)
+cmake_minimum_required(VERSION 3.28)
 
 project(qfterm
     VERSION 0.1.0
@@ -42,6 +42,10 @@ option(QFT_BUILD_DESKTOP "Build the Qt desktop application (qfterm)" ON)
 find_package(fmt CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
+find_package(DuckDB CONFIG QUIET)
+if(NOT DuckDB_FOUND)
+    find_package(duckdb CONFIG REQUIRED)
+endif()
 
 if(QFT_BUILD_DESKTOP)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg)
@@ -51,6 +55,7 @@ endif()
 # Build targets
 # ---------------------------------------------------------------------------
 add_subdirectory(libs/core)
+add_subdirectory(storage)
 if(QFT_BUILD_DESKTOP)
     add_subdirectory(apps/desktop)
 endif()
@@ -66,7 +71,7 @@ endif()
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
 
-set(_qft_install_targets qft_cli qft_core)
+set(_qft_install_targets qft_cli qft_core qft_storage)
 if(QFT_BUILD_DESKTOP)
     list(APPEND _qft_install_targets qfterm)
 endif()
@@ -76,9 +81,17 @@ install(TARGETS ${_qft_install_targets}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY storage/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/qft/core/version.hpp"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qft/core)
 install(FILES config/config.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/qfterm)
+
+if(WIN32 AND TARGET duckdb)
+    get_target_property(_qft_install_duckdb_type duckdb TYPE)
+    if(NOT _qft_install_duckdb_type STREQUAL "STATIC_LIBRARY")
+        install(FILES "$<TARGET_FILE:duckdb>" DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
+    endif()
+endif()
 
 if(WIN32 AND QFT_BUILD_DESKTOP AND QT6_INSTALL_PREFIX)
     # 发布包只带 Release 运行时：Debug DLL 依赖 VCRUNTIME140D.dll，不随系统分发。

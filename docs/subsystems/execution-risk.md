@@ -1,0 +1,218 @@
+# 交易执行与风控
+
+> 状态：设计基线 v0.1 · 实盘代码的第一原则：**假设每一条网络消息都会丢、会重、会迟到**。
+
+## 1. 执行链路
+
+```mermaid
+flowchart LR
+  S[Strategy] -->|OrderRequest| RE[RiskEngine<br/>事前检查]
+  RE -->|通过| OMS[OrderManager<br/>状态机]
+  RE -->|拒绝| N[Notify UI]
+  OMS -->|send| B[BrokerPort]
+  B --> CTP[CTP Trader]
+  B --> BIN[Binance REST]
+  CTP -->|OnRtnOrder/OnRtnTrade| OMS
+  BIN -->|executionReport| OMS
+  OMS --> P[Portfolio]
+  OMS -->|OrderUpdate/Fill| S
+  OMS --> AUDIT[AuditLog]
+```
+
+- 引擎线程：策略 → 风控 → OMS（全部在引擎线程，避免锁）。
+- Broker 适配器：自有 IO 线程，通过有界队列与引擎通信。
+- 任何一层阻塞都不能阻塞引擎线程；队列满时**拒绝新订单**并告警，而不是静默丢弃。
+
+## 2. BrokerPort
+
+```cpp
+class BrokerPort {
+public:
+  virtual Result<void> start() = 0;
+  virtual void stop() noexcept = 0;
+  virtual Result<void> send_order(const OrderRequest&) = 0;   // 返回本地受理结果，不代表成交
+  virtual Result<void> cancel_order(ClientOrderId) = 0;
+  virtual Result<void> query_positions() = 0;                 // 启动/对账时用
+  virtual void set_sink(ExecutionSink*) = 0;
+  [[nodiscard]] virtual BrokerState state() const noexcept = 0;
+};
+```
+
+`send_order` 必须**幂等**：同一个 `ClientOrderId` 重复提交，适配器返回"已存在"而不是重复下单。
+
+## 3. CTP 交易适配器
+
+### 3.1 启动流程
+
+```
+CreateFtdcTraderApi(flow_path)
+  → RegisterFront(tcp://...)
+  → RegisterSpi
+  → Init()
+  → OnFrontConnected
+  → ReqAuthenticate( AuthCode, AppID )        // 期货公司要求
+  → OnRspAuthenticate
+  → ReqUserLogin( BrokerID, UserID, Password )
+  → OnRspUserLogin                           // 拿 FrontID, SessionID, MaxOrderRef
+  → ReqSettlementInfoConfirm                 // 确认上一交易日结算单
+  → ReqQryInstrument (可选，用本地缓存更快)
+  → ReqQryTradingAccount / ReqQryInvestorPosition  // 对账
+  → 就绪
+```
+
+- `flow_path` 必须是**每个进程唯一**的目录，否则多个实例互相踩。
+- 断线重连后：重新认证/登录/确认结算单/查询持仓，然后才允许新单。
+- `OnRspUserLogin` 返回的 `MaxOrderRef` 是当日已用最大报单引用，本地 `OrderRef` 必须从它之后继续，**不能从 0 开始**。
+- 交易日切换（`OnRspUserLogin` 或 `OnRtnTradingNotice`）：重置 `OrderRef`、清理昨仓/今仓标记、重新查询持仓。
+
+### 3.2 报单
+
+```cpp
+CThostFtdcInputOrderField f{};
+std::strncpy(f.BrokerID, cfg.broker_id, ...);
+std::strncpy(f.InvestorID, cfg.user_id, ...);
+std::strncpy(f.InstrumentID, symbol.ctp_code(), ...);
+f.Direction = side == Side::Buy ? THOST_FTDC_D_Buy : THOST_FTDC_D_Sell;
+f.CombOffsetFlag[0] = offset_flag(order.offset);   // 开/平/平今
+f.CombHedgeFlag[0]  = THOST_FTDC_HF_Speculation;
+f.OrderPriceType    = limit ? THOST_FTDC_OPT_LimitPrice : THOST_FTDC_OPT_AnyPrice;
+f.LimitPrice        = price.to_double();
+f.VolumeTotalOriginal = qty;
+f.TimeCondition     = THOST_FTDC_TC_GFD;
+f.VolumeCondition   = THOST_FTDC_VC_AV;
+f.MinVolume         = 1;
+f.ContingentCondition = THOST_FTDC_CC_Immediately;
+f.ForceCloseReason  = THOST_FTDC_FCC_NotForceClose;
+f.IsAutoSuspend     = 0;
+f.UserForceClose    = 0;
+std::strncpy(f.OrderRef, next_order_ref(), ...);
+```
+
+- 上期所区分平今/平昨：`THOST_FTDC_OF_CloseToday` / `THOST_FTDC_OF_CloseYesterday`；其他交易所用 `Close` 即可。适配器根据交易所与持仓自动选择（见 [领域模型](../architecture/domain-model.md)）。
+- 报单引用 `OrderRef` 是本地字符串，配合 `FrontID`+`SessionID` 唯一标识一笔单；`OrderSysID` 是交易所编号，成交回报用它关联。
+- 流控：CTP 对报单/查询有每秒限制（通常查询 1 次/秒）。适配器内置令牌桶，超限排队，**不要**在回调里直接查询。
+- 错误处理：`OnRspOrderInsert` / `OnErrRtnOrderInsert` 返回错误码；`OnRtnOrder` 的 `OrderStatus` 是权威状态；`OnRtnTrade` 是成交。
+- 编码：所有 `char*` 错误信息是 GBK，转 UTF-8 后落日志。
+
+### 3.3 撤单与查询
+
+- 撤单用 `ReqOrderAction`，需要原单的 `FrontID/SessionID/OrderRef` 或 `OrderSysID`，二者都存。
+- 撤单失败常见：已成交、已撤、报单引用错误、非交易时段。
+- 持仓查询 `ReqQryInvestorPosition` 返回逐合约逐方向（多头/空头）逐日期（今仓/昨仓）；汇总后与本地持仓对账。
+- 资金查询 `ReqQryTradingAccount`：`Available`、`CurrMargin`、`Balance`。
+
+### 3.4 结算单确认
+
+- 每个交易日首次登录必须确认上一日结算单，否则无法交易。
+- 结算单内容（`ReqQrySettlementInfo`）保存到 `data/settlements/{date}.txt`，用于对账与税务核对。
+- 确认失败（如结算单未生成）时提示用户，**不要**循环重试。
+
+## 4. Binance 交易适配器
+
+- REST：`POST /fapi/v1/order`，参数 `symbol, side, type, quantity, price, timeInForce, newClientOrderId, timestamp, recvWindow`，签名 `HMAC-SHA256(secret, query)`，`X-MBX-APIKEY` 头。
+- 用户数据流：`POST /fapi/v1/listenKey` 获取 `listenKey`，连接 `wss://fstream.binance.com/private/ws/<listenKey>`；每 30 分钟 `PUT` 续期（60 分钟过期）。
+- 订单更新事件 `ORDER_TRADE_UPDATE`：`c`（clientOrderId）、`X`（状态）、`z`（累计成交量）、`ap`（均价）、`T`（成交时间）。
+- 账户更新 `ACCOUNT_UPDATE`：持仓与余额；用于对账。
+- 限频：`X-MBX-USED-WEIGHT-1M` 响应头，接近上限时降速；下单权重较高，避免高频撤改。
+- 精度：数量/价格按 `exchangeInfo` 的 `stepSize`/`tickSize` 截断（不是四舍五入），否则报 `-1111` 精度错误。
+- 测试网：`https://testnet.binancefuture.com`，API key 独立；**模拟盘必须先用测试网**。
+
+## 5. 订单管理（OMS）
+
+- 本地状态机与交易所状态机不完全一致（见 [领域模型 §6](../architecture/domain-model.md)）。OMS 以**交易所回报**为准，本地状态是投影。
+- 每个 `ClientOrderId` 全局唯一：`{strategy_id}-{yyyymmdd}-{seq}`，长度 ≤ 36；重启后从 `run.json` 恢复 `seq`。
+- 订单超时：`Submitted` 超过 3 秒未收到 `Accepted` → 查询/告警；`PendingCancel` 超过 3 秒 → 查询。
+- 部分成交：累计成交量只增不减；若收到减小，视为异常并熔断。
+- 重启恢复：启动时 `query_open_orders` + `query_positions`，与本地状态合并；无法确认的订单标记 `Unknown` 并告警，**不允许**盲目重发。
+
+## 6. 风控引擎
+
+### 6.1 事前检查（每单）
+
+| 检查 | 规则（默认） | 违反动作 |
+|---|---|---|
+| 实盘开关 | 全局开关关闭时只允许模拟 | 拒单 |
+| 单笔名义金额 | ≤ 账户权益 × 20% | 拒单 |
+| 单合约持仓 | ≤ 该合约限额（配置） | 拒单 |
+| 总杠杆 | 期货保证金占用 ≤ 权益 × 80% | 拒单 |
+| 价格偏离 | 限价与最新价偏离 > 5% | 拒单（防胖手指） |
+| 单量 | ≤ 合约最大单笔（如 CTP 500 手） | 拒单 |
+| 报单频率 | ≤ 10 笔/秒/账户 | 排队/拒单 |
+| 重复单 | 同 `ClientOrderId` 已存在 | 拒绝 |
+| 交易时段 | 非交易时段 | 拒单 |
+| 可用资金 | 保证金 + 手续费 ≤ 可用 | 拒单 |
+| 自成交 | 同账户反方向可成交价 | 拒单/改价 |
+
+所有阈值来自 `RiskLimits` 配置，可按策略/账户覆盖；拒单必须产生 `RiskReject` 事件并可追溯原因码。
+
+### 6.2 事中监控（每个 tick / 每秒）
+
+- 权益回撤：日内回撤 > 5% → 停止开仓；> 10% → 全部平仓并锁定。
+- 保证金率：< 130% → 告警；< 110% → 自动减仓。
+- 持仓集中度：单合约 > 权益 × 50% → 告警。
+- 行情延迟：p99 > 5 秒 → 停止开仓。
+- 连接状态：Broker 断线 → 停止开仓，恢复后需人工确认。
+- 订单异常：拒单率 > 30%（近 5 分钟）→ 熔断。
+
+### 6.3 熔断与急停
+
+```cpp
+enum class HaltReason { None, DailyLoss, Drawdown, MarginCall, FeedStale, BrokerDown, Manual, RiskBreach };
+```
+
+触发后：撤销全部挂单 → （可选）平掉全部持仓 → 停止策略调度 → 记录 `halt` 事件 → UI 红色横幅 + 声音。解除必须**人工**操作，并记录操作人（本机用户名）与时间。
+
+### 6.4 风控不可绕过
+
+- 风控在引擎线程内、下单路径上，**不是**可选的中间件。
+- 策略无法直接持有 `BrokerPort`；只能通过 `StrategyContext::submit(order)`，该函数内部先过风控。
+- 任何"临时放宽风控"的配置都需要修改配置文件 + 重启，不支持 UI 热改。
+
+## 7. 审计日志
+
+每个事件追加一行 JSONL：
+
+```json
+{"ts":"2026-12-03T09:30:01.123456789+08:00","run_id":"...","kind":"order","client_id":"ma-20261203-0007","symbol":"rb2601","side":"buy","qty":2,"price":"3521.0","status":"accepted","latency_us":842}
+```
+
+- 文件：`data/logs/audit-YYYYMMDD.jsonl`，只追加，不修改；每日轮转。
+- 内容：订单、成交、撤单、风控拒绝、熔断、配置变更、登录/登出。
+- 保留：至少 1 年；实盘账户建议 3 年。
+- 敏感信息：不记录密码、API secret、完整 token；账户号脱敏（保留后 4 位）。
+
+## 8. 延迟预算（实盘）
+
+| 环节 | 预算 |
+|---|---|
+| 行情到达 → 策略决策 | < 5 ms（本地） |
+| 决策 → 风控通过 | < 1 ms |
+| 风控 → 适配器发出 | < 2 ms |
+| 网络到柜台/交易所 | 5–50 ms（CTP 同城）、50–300 ms（Binance） |
+| 回报 → 状态更新 → UI | < 16 ms（下一帧） |
+
+端到端（行情到下单）目标 p99 < 100 ms（CTP）、< 500 ms（Binance）。不追求 HFT，追求"人类可感知的及时"。
+
+## 9. 实盘安全清单（上线前逐项打勾）
+
+- [ ] 模拟盘连续运行 ≥ 5 个交易日，无未解释的订单差异
+- [ ] 断线重连测试：拔网线、杀进程、柜台重启
+- [ ] 对账测试：本地持仓/资金与柜台完全一致
+- [ ] 风控测试：每一条规则都有单测，且能触发
+- [ ] 熔断测试：手动触发 → 撤单 → 平仓 → 解除
+- [ ] 小资金实盘：1 手、单策略、观察 ≥ 20 个交易日
+- [ ] 日志/审计可回放：任取一天，能还原每笔订单的完整链路
+- [ ] 备份：`data/` 与 `workspace.db` 已备份
+
+## 10. 对账
+
+每日收盘后自动执行：
+
+1. `ReqQryInvestorPosition` + `ReqQryTradingAccount`（CTP）或 `GET /fapi/v2/account` + `/positionRisk`（Binance）。
+2. 与本地 `Portfolio` 逐合约对比：数量、均价、保证金、可用资金。
+3. 差异 → 生成 `reconciliation-{date}.json`，UI 弹窗，**当日禁止新开仓**直到人工确认。
+4. 差异原因分类：漏单、重复单、成交未回报、手续费差异、结算价差异。
+
+---
+
+> 返回 [文档索引](../README.md)

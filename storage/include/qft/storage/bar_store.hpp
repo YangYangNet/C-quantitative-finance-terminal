@@ -1,0 +1,85 @@
+#pragma once
+
+#include <qft/core/result.hpp>
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace qft::storage {
+
+// 全链路时间单位：UTC epoch 纳秒。与 docs/subsystems/storage.md 的 bars schema 对齐。
+using TimestampNs = std::int64_t;
+
+struct BarRow {
+  TimestampNs ts{};
+  TimestampNs close_ts{};
+  std::string symbol;
+  // 定点 1e-8，与 core::Decimal 的 raw 表示一致。
+  std::int64_t open{};
+  std::int64_t high{};
+  std::int64_t low{};
+  std::int64_t close{};
+  std::int64_t settlement{};
+  std::int64_t volume{};
+  std::int64_t turnover{};
+  std::int64_t open_interest{};
+  std::int32_t bar_index{};
+};
+
+struct ImportOptions {
+  std::filesystem::path csv_file;
+  std::filesystem::path data_root;
+  std::string timeframe = "1m";
+  std::string exchange = "SHFE";
+};
+
+struct ImportStats {
+  std::int64_t rows = 0;
+  std::int64_t duplicates = 0;
+  std::vector<std::filesystem::path> written;
+};
+
+struct VerifyOptions {
+  std::filesystem::path data_root;
+  std::string timeframe = "1m";
+  std::string exchange;
+  std::string symbol;
+  std::int64_t expect_rows = -1;  // <0 表示不检查固定行数
+  TimestampNs from_ns = 0;        // 0 表示不限下界
+  TimestampNs to_ns = 0;          // 0 表示不限上界
+};
+
+struct BarVerification {
+  std::int64_t rows = 0;
+  TimestampNs min_ts = 0;
+  TimestampNs max_ts = 0;
+  std::int64_t high_low_violations = 0;
+  std::int64_t null_violations = 0;
+
+  [[nodiscard]] bool ok(std::int64_t expect_rows = -1) const noexcept {
+    if (rows <= 0 || high_low_violations != 0 || null_violations != 0) return false;
+    return expect_rows < 0 || rows == expect_rows;
+  }
+};
+
+// 支持：纯数字（13 位 epoch ms / 16 位 epoch us / 其余按 epoch ns）、
+// ISO8601 `YYYY-MM-DD[T ]HH:MM:SS[.fraction][Z|±HH:MM]`。无时区后缀按 UTC。
+[[nodiscard]] qft::core::Result<TimestampNs> parse_timestamp_ns(std::string_view text);
+[[nodiscard]] std::string format_timestamp_ns(TimestampNs ts);
+
+// CSV -> Hive 分区 Parquet：data_root/bars/tf=1m/exchange=SHFE/year=2026/*.parquet。
+// 导入使用 staging 目录 + 原子改名；重复 (symbol, ts) 被跳过并计数。
+[[nodiscard]] qft::core::Result<ImportStats> import_bars_csv(const ImportOptions& options);
+
+// 用 DuckDB 对 Parquet 数据湖做只读校验：行数、时间范围、high >= low、空值。
+[[nodiscard]] qft::core::Result<BarVerification> verify_bars(const VerifyOptions& options);
+
+// 返回匹配的数据文件（按路径排序）。
+[[nodiscard]] std::vector<std::filesystem::path> list_bar_files(
+    const std::filesystem::path& data_root, const std::string& timeframe,
+    const std::string& exchange);
+
+}  // namespace qft::storage

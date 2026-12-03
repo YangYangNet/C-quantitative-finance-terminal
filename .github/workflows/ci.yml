@@ -6,22 +6,48 @@ on:
   pull_request:
     branches: [main]
 
+# vcpkg 版本锁定的唯一 CI 入口。vcpkg.json 的 builtin-baseline 必须与它一致；
+# 升级依赖时改这里，并同步改 vcpkg.json，CI 会用下面的校验步骤阻止两处漂移。
+env:
+  VCPKG_COMMIT: aa51188912cc6622d21fef9663697914f94e2855
+
 jobs:
   build:
     name: windows-2022 / MSVC x64 / Qt 6.12.1
     runs-on: windows-2022
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache/binary
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.vcpkg-cache/downloads
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Verify vcpkg baseline matches workflow pin
+        shell: pwsh
+        run: |
+          $baseline = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          if ($baseline -ne $env:VCPKG_COMMIT) {
+            throw "vcpkg.json baseline ($baseline) 与 workflow VCPKG_COMMIT ($env:VCPKG_COMMIT) 不一致"
+          }
+          Write-Host "vcpkg baseline pinned: $baseline"
+
+      - name: Cache vcpkg downloads and binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vcpkg-cache/binary
+            .vcpkg-cache/downloads
+          key: ${{ runner.os }}-vcpkg-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-${{ env.VCPKG_COMMIT }}-
+
       # vcpkg.json 的 builtin-baseline 需要 git checkout 才能解析到对应 commit。
-      # 固定到与 vcpkg.json 相同的 commit（升级依赖时两处一起改）。
       - name: Checkout vcpkg at baseline commit
         uses: actions/checkout@v4
         with:
           repository: microsoft/vcpkg
-          ref: aa51188912cc6622d21fef9663697914f94e2855
+          ref: ${{ env.VCPKG_COMMIT }}
           path: vcpkg
           fetch-depth: 1
 
@@ -29,9 +55,17 @@ jobs:
         working-directory: vcpkg
         run: .\bootstrap-vcpkg.bat -disableMetrics
 
+      - name: Cache Qt 6.12.1 (msvc2022_64)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: Qt/6.12.1/msvc2022_64
+          key: ${{ runner.os }}-qt-6.12.1-msvc2022_64-202611180427-v1
+
       # Qt 预编译包走官方在线仓库的公开 7z 直链，无需 Qt 账号登录。
-      # qtbase 含 Core/Gui/Widgets/Network；qtsvg 单独下载。
+      # qtbase 含 Core/Gui/Widgets/Network；qtsvg 单独下载。缓存命中时跳过。
       - name: Install Qt 6.12.1 (msvc2022_64)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -50,7 +84,14 @@ jobs:
             Invoke-WebRequest -Uri $url -OutFile $out -MaximumRetryCount 5 -RetryIntervalSec 3
             7z x $out "-o$qtRoot" -y | Out-Null
           }
+
+      - name: Expose toolchain paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtRoot = "$env:GITHUB_WORKSPACE/Qt/6.12.1/msvc2022_64"
           & "$qtRoot/bin/qmake.exe" -v
+          if ($LASTEXITCODE -ne 0) { throw 'Qt 缓存不完整：qmake 无法运行' }
           "QT_ROOT=$qtRoot" >> $env:GITHUB_ENV
           "VCPKG_ROOT=$env:GITHUB_WORKSPACE/vcpkg" >> $env:GITHUB_ENV
 
