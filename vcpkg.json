@@ -1,0 +1,10 @@
+{
+  "name": "qfterm",
+  "version-string": "0.1.0",
+  "dependencies": [
+    "fmt",
+    "spdlog",
+    "tomlplusplus",
+    "gtest"
+  ]
+}
