@@ -23,6 +23,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # vcpkg 要求 VCPKG_DEFAULT_BINARY_CACHE / VCPKG_DOWNLOADS 指向的目录已存在，
+      # 否则启动即报 "must be a directory"。缓存步骤可能未命中，因此无条件先建目录。
+      - name: Prepare vcpkg cache directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+
       - name: Verify vcpkg baseline matches workflow pin
         shell: pwsh
         run: |
