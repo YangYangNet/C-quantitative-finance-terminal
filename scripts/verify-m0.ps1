@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     M0 验收：初始化 VS 环境 → 配置 → 构建 → 测试 → 启动 → 测增量构建耗时。
 
@@ -67,7 +67,8 @@ $sw = [Diagnostics.Stopwatch]::StartNew()
 cmake --build --preset debug | Out-Null
 $sw.Stop()
 $secs = $sw.Elapsed.TotalSeconds
-Write-Host ("    增量构建耗时：{0:N2}s" -f $secs) -ForegroundColor ($(if ($secs -lt 5) { 'Green' } else { 'Yellow' }))
+$color = if ($secs -lt 5) { 'Green' } else { 'Yellow' }
+Write-Host ("    增量构建耗时：{0:N2}s" -f $secs) -ForegroundColor $color
 if ($secs -lt 5) {
     Write-Host "    ✓ M0 验收通过：增量构建 < 5s" -ForegroundColor Green
 } else {
