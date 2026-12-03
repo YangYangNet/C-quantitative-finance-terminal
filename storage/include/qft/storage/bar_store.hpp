@@ -56,11 +56,17 @@ struct BarVerification {
   std::int64_t rows = 0;
   TimestampNs min_ts = 0;
   TimestampNs max_ts = 0;
-  std::int64_t high_low_violations = 0;
-  std::int64_t null_violations = 0;
+  std::int64_t high_low_violations = 0;   // high < low
+  std::int64_t null_violations = 0;       // 关键列空值
+  std::int64_t ohlc_violations = 0;       // open / close 落在 [low, high] 之外
+  std::int64_t duplicate_violations = 0;  // (symbol, ts) 重复行数
+  std::int64_t gap_violations = 0;        // 相邻 ts 间隔大于周期的行数
 
   [[nodiscard]] bool ok(std::int64_t expect_rows = -1) const noexcept {
-    if (rows <= 0 || high_low_violations != 0 || null_violations != 0) return false;
+    if (rows <= 0 || high_low_violations != 0 || null_violations != 0 ||
+        ohlc_violations != 0 || duplicate_violations != 0 || gap_violations != 0) {
+      return false;
+    }
     return expect_rows < 0 || rows == expect_rows;
   }
 };
@@ -71,10 +77,13 @@ struct BarVerification {
 [[nodiscard]] std::string format_timestamp_ns(TimestampNs ts);
 
 // CSV -> Hive 分区 Parquet：data_root/bars/tf=1m/exchange=SHFE/year=2026/*.parquet。
-// 导入使用 staging 目录 + 原子改名；重复 (symbol, ts) 被跳过并计数。
+// 导入使用 staging 目录 + 原子改名；重复 (symbol, ts) 既在文件内去重，也与目标
+// 分区已有数据做 anti-join，因此同一文件重复导入不会增加行数（幂等）。
+// CSV 价格列是 1e-8 定点整数：3500.5 必须写成 350050000000。
 [[nodiscard]] qft::core::Result<ImportStats> import_bars_csv(const ImportOptions& options);
 
-// 用 DuckDB 对 Parquet 数据湖做只读校验：行数、时间范围、high >= low、空值。
+// 用 DuckDB 对 Parquet 数据湖做只读质量校验：行数、时间范围、空值、
+// high>=low、open/close 落在 [low,high]、(symbol,ts) 重复、相邻 ts 缺口。
 [[nodiscard]] qft::core::Result<BarVerification> verify_bars(const VerifyOptions& options);
 
 // 返回匹配的数据文件（按路径排序）。

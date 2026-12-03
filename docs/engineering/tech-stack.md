@@ -82,7 +82,10 @@
 - **Qt 用官方 Online Installer**，不用 vcpkg 构建 Qt（源码编译 1–3 小时，且与安装器版本冲突）。
 - 其余 C++ 依赖用 **vcpkg manifest 模式**，`vcpkg.json` 固定 `builtin-baseline`，二进制缓存（`VCPKG_BINARY_SOURCES`）加速 CI。
 - CTP SDK 无法包管理：放 `third_party/ctp/`，在 `CMakeLists.txt` 里用 `QFT_ENABLE_CTP` 开关控制；CI 默认关闭。
-- DuckDB 2.0 若 vcpkg 基线未收录，在 `vcpkg.json` 用 `overrides` 固定版本，或临时使用官方预编译 `duckdb.lib`（备选方案，见 ADR-0004）。
+- DuckDB 用 vcpkg 固定版本；若基线未收录，在 `vcpkg.json` 用 `overrides` 固定。
+  **不要用官方预编译 `duckdb.lib` 混搭**：它通常只有 Release（`/MD`），Debug 可执行文件（`/MDd`）
+  跨 DLL 边界传递 `std::string` 会因 CRT/STL 布局不同而崩溃。Debug 与 Release 必须用
+  同一构建配置的 DuckDB（vcpkg 会分别构建两套，见 ADR-0004）。
 
 ### 4.3 编译选项
 

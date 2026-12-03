@@ -1,6 +1,7 @@
 add_library(qft_storage STATIC
     src/bar_store.cpp
     src/replay_feed.cpp
+    src/dataset.cpp
 )
 
 target_include_directories(qft_storage PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -21,4 +22,7 @@ else()
     message(FATAL_ERROR "DuckDB 已找到，但没有可链接的 CMake target")
 endif()
 
-target_link_libraries(qft_storage PUBLIC qft_core ${_qft_duckdb_target})
+# qft_core 的 Result 类型出现在公共头文件里，必须 PUBLIC；
+# duckdb 只在 .cpp 内部使用、公共头文件不暴露其类型，PRIVATE 即可
+# （静态库链接期 CMake 仍会以 LINK_ONLY 形式传递给消费者）。
+target_link_libraries(qft_storage PUBLIC qft_core PRIVATE ${_qft_duckdb_target})

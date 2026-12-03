@@ -237,7 +237,7 @@ CREATE TABLE note (
 CLI（`qft-cli`）承担批量操作，UI 只调用同一库：
 
 ```
-qft-cli import csv    --file bars.csv --tf 1m --symbol rb2601 --exchange SHFE
+qft-cli import csv    --file bars.csv --tf 1m --exchange SHFE   # symbol 取自 CSV 列
 qft-cli import parquet --src other_lake/ --dataset bars --tf 1m
 qft-cli export        --dataset bars --tf 1m --symbol rb2601 --from 2026-01-01 --to 2026-12-31 --out rb2601.parquet
 qft-cli verify        --dataset ticks --date 2026-12-03
@@ -249,7 +249,9 @@ qft-cli backup        --out D:\backup\qfterm-20261203.zip
 导入规则：
 
 - CSV 必须带表头，列名映射可配置；时间列支持 `yyyy-MM-dd HH:mm:ss`、epoch ms/ns、ISO8601。
-- 导入是**幂等**的：按 `(symbol, ts)` 去重，重复行计数并报告，不静默覆盖。
+- 导入是**幂等**的：按 `(symbol, ts)` 去重，既去文件内重复，也与目标分区已有数据做
+  anti-join；同一文件重复导入不会增加行数，重复行数计入报告，不静默覆盖。
+- CSV 价格列是 1e-8 定点整数：`3500.5` 必须写成 `350050000000`；报错时给出该样例。
 - 大批量导入前预估行数与磁盘占用，超阈值要求 `--yes`。
 - 导入完成后自动跑质量检查（[行情 §11](market-data.md#11-数据质量检查)），失败则输出错误报告且**不提交**（写临时分区，通过后 rename）。
 

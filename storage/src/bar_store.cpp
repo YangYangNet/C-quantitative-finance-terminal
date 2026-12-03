@@ -65,6 +65,22 @@ Result<std::int64_t> to_int64(std::string_view text, std::int64_t fallback = 0) 
   return Result<std::int64_t>::ok(parsed);
 }
 
+// 价格/数量列是 1e-8 定点整数，不接受小数。报错时给出可直接复制的正确样例。
+Result<std::int64_t> to_fixed_int64(std::string_view text, std::int64_t fallback,
+                                    std::string_view column) {
+  const auto value = trim(text);
+  if (value.empty()) return Result<std::int64_t>::ok(fallback);
+  std::int64_t parsed = 0;
+  const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+  if (ec != std::errc{} || end != value.data() + value.size()) {
+    return Result<std::int64_t>::fail(make_error(
+        Status::numeric_parse_error,
+        std::string{column} + " 必须是 1e-8 定点整数（如 3500.5 写成 350050000000）" +
+            "：非法值 " + std::string{value}));
+  }
+  return Result<std::int64_t>::ok(parsed);
+}
+
 Result<int> fixed_int(std::string_view text, std::size_t width) {
   if (text.size() != width || !is_digits(text)) {
     return Result<int>::fail(make_error(Status::numeric_parse_error, "时间格式非法"));
@@ -411,15 +427,19 @@ Result<ImportStats> import_bars_csv(const ImportOptions& options) {
     const auto read_int = [&](const char* name, std::int64_t fallback) -> Result<std::int64_t> {
       return to_int64(field_at(row, columns, name), fallback);
     };
-    const auto open = read_int("open", 0);
-    const auto high = read_int("high", 0);
-    const auto low = read_int("low", 0);
-    const auto close = read_int("close", 0);
+    const auto read_fixed = [&](const char* name) -> Result<std::int64_t> {
+      return to_fixed_int64(field_at(row, columns, name), 0, name);
+    };
+    const auto open = read_fixed("open");
+    const auto high = read_fixed("high");
+    const auto low = read_fixed("low");
+    const auto close = read_fixed("close");
     if (!open || !high || !low || !close) {
       cleanup();
+      const auto& bad = !open ? open : (!high ? high : (!low ? low : close));
       return Result<ImportStats>::fail(make_error(
           Status::numeric_parse_error,
-          "第 " + std::to_string(line_number) + " 行 OHLC 非法"));
+          "第 " + std::to_string(line_number) + " 行 OHLC 非法：" + bad.error().message));
     }
     if (*high < *low) {
       cleanup();
@@ -476,12 +496,52 @@ Result<ImportStats> import_bars_csv(const ImportOptions& options) {
       return Result<ImportStats>::fail(created.error("建立 CSV 临时表失败"));
     }
 
+    // 跨文件幂等：把目标分区已有 parquet 的 (symbol, ts) 作为 anti-join 来源，
+    // 与本次 normalized 做 NOT EXISTS，重复行不写出、计入 duplicates。
+    const auto existing_files =
+        list_bar_files(options.data_root, options.timeframe, options.exchange);
+    std::string source_sql = "SELECT * FROM normalized";
+    if (!existing_files.empty()) {
+      const auto existing_view = run_sql(
+          connection, "CREATE TEMP TABLE existing AS SELECT DISTINCT symbol, ts FROM read_parquet(" +
+                          path_list_sql(existing_files) + ", hive_partitioning=true)");
+      if (!existing_view.ok()) {
+        cleanup();
+        return Result<ImportStats>::fail(existing_view.error("读取已有分区去重失败"));
+      }
+      const auto skipped = run_sql(
+          connection,
+          "SELECT count(*) FROM normalized n WHERE EXISTS "
+          "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)");
+      if (!skipped.ok()) {
+        cleanup();
+        return Result<ImportStats>::fail(skipped.error("统计已有重复行失败"));
+      }
+      stats.duplicates += skipped.result->GetValue<std::int64_t>(0, 0);
+      source_sql =
+          "SELECT n.* FROM normalized n WHERE NOT EXISTS "
+          "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)";
+    }
+
+    // anti-join 后可能一行都不剩（重复导入同一文件），此时不写空 parquet。
+    const auto remaining = run_sql(connection, "SELECT count(*) FROM (" + source_sql + ")");
+    if (!remaining.ok()) {
+      cleanup();
+      return Result<ImportStats>::fail(remaining.error("统计待写行失败"));
+    }
+    const std::int64_t to_write = remaining.result->GetValue<std::int64_t>(0, 0);
+    stats.rows = to_write;  // 实际写入行数（重复导入时为 0）
+    if (to_write == 0) {
+      cleanup();
+      return Result<ImportStats>::ok(std::move(stats));
+    }
+
     const std::string copy_sql =
         "COPY (SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, "
         "turnover, open_interest, bar_index, " +
         sql_literal(options.timeframe) + " AS tf, " + sql_literal(options.exchange) +
-        " AS exchange, CAST(year AS VARCHAR) AS year FROM normalized ORDER BY ts, symbol) TO " +
-        sql_path(parquet_dir) +
+        " AS exchange, CAST(year AS VARCHAR) AS year FROM (" + source_sql +
+        ") ORDER BY ts, symbol) TO " + sql_path(parquet_dir) +
         " (FORMAT PARQUET, PARTITION_BY (tf, exchange, year), COMPRESSION ZSTD)";
     auto copied = run_sql(connection, copy_sql);
     if (!copied.ok()) {
@@ -569,16 +629,32 @@ Result<BarVerification> verify_bars(const VerifyOptions& options) {
     return Result<BarVerification>::fail(
         make_error(Status::data_dir_not_writable, "没有找到可校验的 bars Parquet 文件"));
   }
-  std::string sql =
-      "SELECT count(*) AS rows, coalesce(min(ts), 0) AS min_ts, coalesce(max(ts), 0) AS max_ts, "
+  const auto tf_ns = timeframe_ns(options.timeframe);
+  if (!tf_ns) return Result<BarVerification>::fail(tf_ns.error());
+
+  std::string where = " WHERE 1=1";
+  if (!options.symbol.empty()) where += " AND symbol = " + sql_literal(options.symbol);
+  if (options.from_ns != 0) where += " AND ts >= " + std::to_string(options.from_ns);
+  if (options.to_ns != 0) where += " AND ts <= " + std::to_string(options.to_ns);
+
+  // 四项质量检查 + 行数/范围。base 用 lag() 计算同 symbol 相邻 ts 间隔，
+  // 重复行数用分组 HAVING 的 sum(c-1)，避免依赖 count(DISTINCT struct) 的版本差异。
+  const std::string sql =
+      "WITH base AS ("
+      "SELECT ts, close_ts, symbol, open, high, low, close, "
+      "lag(ts) OVER (PARTITION BY symbol ORDER BY ts) AS prev_ts "
+      "FROM read_parquet(" +
+      path_list_sql(files) + ", hive_partitioning=true)" + where +
+      ") SELECT count(*) AS rows, coalesce(min(ts), 0) AS min_ts, coalesce(max(ts), 0) AS max_ts, "
       "count(*) FILTER (WHERE high < low) AS bad_hl, "
       "count(*) FILTER (WHERE ts IS NULL OR close_ts IS NULL OR symbol IS NULL OR open IS NULL "
-      "OR high IS NULL OR low IS NULL OR close IS NULL) AS bad_null "
-      "FROM read_parquet(" +
-      path_list_sql(files) + ", hive_partitioning=true) WHERE 1=1";
-  if (!options.symbol.empty()) sql += " AND symbol = " + sql_literal(options.symbol);
-  if (options.from_ns != 0) sql += " AND ts >= " + std::to_string(options.from_ns);
-  if (options.to_ns != 0) sql += " AND ts <= " + std::to_string(options.to_ns);
+      "OR high IS NULL OR low IS NULL OR close IS NULL) AS bad_null, "
+      "count(*) FILTER (WHERE open < low OR open > high OR close < low OR close > high) "
+      "AS bad_ohlc, "
+      "(SELECT coalesce(sum(c - 1), 0) FROM (SELECT count(*) AS c FROM base "
+      "GROUP BY symbol, ts HAVING count(*) > 1)) AS bad_dup, "
+      "count(*) FILTER (WHERE prev_ts IS NOT NULL AND ts - prev_ts > " +
+      std::to_string(*tf_ns) + ") AS bad_gap FROM base";
 
   try {
     duckdb::DuckDB db(nullptr);
@@ -593,13 +669,11 @@ Result<BarVerification> verify_bars(const VerifyOptions& options) {
     report.max_ts = queried.result->GetValue<std::int64_t>(2, 0);
     report.high_low_violations = queried.result->GetValue<std::int64_t>(3, 0);
     report.null_violations = queried.result->GetValue<std::int64_t>(4, 0);
-    if (!report.ok(options.expect_rows)) {
-      return Result<BarVerification>::fail(make_error(
-          Status::internal_error,
-          "数据校验失败：rows=" + std::to_string(report.rows) +
-              ", high<low=" + std::to_string(report.high_low_violations) +
-              ", 空值=" + std::to_string(report.null_violations)));
-    }
+    report.ohlc_violations = queried.result->GetValue<std::int64_t>(5, 0);
+    report.duplicate_violations = queried.result->GetValue<std::int64_t>(6, 0);
+    report.gap_violations = queried.result->GetValue<std::int64_t>(7, 0);
+    // 查询成功即返回完整报告（含各项异常计数），由调用方用 ok() 决定
+    // 是否视为验收失败，这样即使数据有问题也能拿到完整质量报告。
     return Result<BarVerification>::ok(std::move(report));
   } catch (const std::exception& error) {
     return Result<BarVerification>::fail(

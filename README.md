@@ -92,20 +92,53 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1
 
 ### 数据湖（M1）
 
-CSV 导入会先写 staging、校验 `high >= low` 并按 `(symbol, ts)` 去重，再原子提交到
-Hive 分区 `data/bars/tf=1m/exchange=SHFE/year=2026/part-000001.parquet`。时间列支持
-epoch ms/us/ns 与 ISO8601（可带 `Z` 或 `±HH:MM`）。
+CSV 导入会先写 staging、校验 `high >= low`、按 `(symbol, ts)` 去重并与目标分区已有数据
+做 anti-join（同一文件重复导入不会增加行数），再原子提交到 Hive 分区
+`data/bars/tf=1m/exchange=SHFE/year=2026/part-000001.parquet`。
+
+CSV 列契约（价格是 **1e-8 定点整数**，不能写小数）：
+
+| 列 | 类型 | 单位 / 说明 |
+|---|---|---|
+| `ts` | int64 | 时间：epoch ms(13位) / us(16位) / ns，或 ISO8601（可带 `Z`、`±HH:MM`），统一转 UTC ns |
+| `close_ts` | int64 | 可选，缺省为 `ts + 周期`；同上格式 |
+| `symbol` | string | 合约代码，如 `rb2601` |
+| `open` `high` `low` `close` | int64 | **1e-8 定点**：真实价 × 1e8，`3500.5` 必须写 `350050000000` |
+| `settlement` | int64 | 同上定点；缺省 0 |
+| `volume` `turnover` `open_interest` | int64 | 原始整数；缺省 0 |
+| `bar_index` | int32 | 缺省 0 |
+
+写成小数会直接报错并给出正确样例，例如 `open=3500.5` →
+`open 必须是 1e-8 定点整数（如 3500.5 写成 350050000000）：非法值 3500.5`。
 
 ```powershell
 $qft = '.\build\debug\apps\cli\qft-cli.exe'
 & $qft import csv --file D:\data\rb2601-1m.csv --tf 1m --exchange SHFE --data-dir D:\qfterm-data
 & $qft verify --dataset bars --tf 1m --exchange SHFE --symbol rb2601 --data-dir D:\qfterm-data
 & $qft replay --dataset bars --tf 1m --symbol rb2601 --limit 5 --data-dir D:\qfterm-data
+& $qft snapshot --tf 1m --exchange SHFE --data-dir D:\qfterm-data
+& $qft export --dataset bars --tf 1m --symbol rb2601 --data-dir D:\qfterm-data --out D:\out\rb2601.parquet
 ```
 
-`verify` 由 DuckDB 只读查询 Parquet，报告行数、UTC 时间范围、`high < low` 与空值数量；
-任一异常均返回非零退出码。也可以加 `--expect-rows 43200`、`--from`、`--to` 做精确验收。
-`replay` 走 `ReplayFeed` 端口，逐条按时间顺序吐出 `BarRow`，后续回测引擎复用同一接口。
+`verify` 由 DuckDB 只读查询 Parquet，报告行数、UTC 时间范围，以及四项质量异常的计数
+（均为 0 才通过）：`high < low`、关键列空值、`open/close` 越出 `[low,high]`、
+`(symbol,ts)` 重复、相邻 `ts` 间隔大于周期（缺口）。任一异常均返回非零退出码。
+也可以加 `--expect-rows 43200`、`--from`、`--to` 做精确验收。
+`replay` 走 `ReplayFeed` 端口，逐条按时间顺序吐出 `BarRow`；`--limit` 默认 5，
+显式写 `--limit 0` 表示全部，后续回测引擎复用同一接口。
+
+`snapshot` 对数据湖做内容寻址快照：`snapshot_id` 是规范化 JSON（每个 parquet 的相对路径、
+行数、字节 SHA-256）的 SHA-256 前 12 位，同一批数据无论何时计算都得到同一个 id，
+可用于回测输入的可复现校验。`export` 用 DuckDB 把匹配的数据导出为单个 Parquet，
+支持 `--symbol`、`--from`、`--to` 过滤。
+
+### DuckDB 构建配置（重要）
+
+**Debug 与 Release 必须用同一构建配置的 DuckDB**：Debug 可执行文件是 `/MDd`，若链接
+Release 版 DuckDB（`/MD`），`std::string` 等 STL 对象跨 DLL 边界时布局不一致，会崩溃。
+本项目用 vcpkg manifest 按 `builtin-baseline` 锁定 DuckDB，vcpkg 会分别构建 debug 与
+release 两套库，CMake 按当前配置自动选择 ABI 一致的那套。**不要**手动把某个预编译
+DuckDB 目录写进 `CMAKE_PREFIX_PATH` 来混搭不同配置。CI 全程使用 vcpkg 版本，无此问题。
 
 不装 Qt 也能构建 core + CLI + 测试：
 

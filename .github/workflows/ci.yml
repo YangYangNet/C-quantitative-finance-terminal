@@ -104,7 +104,12 @@ jobs:
         shell: pwsh
         run: |
           cmake --preset debug
-          if ($LASTEXITCODE -ne 0) { throw 'configure failed' }
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host '=== configure failed; vcpkg manifest log ==='
+            $log = 'build/debug/vcpkg-manifest-install.log'
+            if (Test-Path $log) { Get-Content $log -Tail 120 }
+            throw 'configure failed'
+          }
           cmake --build --preset debug
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
           ctest --preset debug --output-on-failure

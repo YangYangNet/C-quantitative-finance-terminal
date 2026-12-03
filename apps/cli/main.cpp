@@ -3,6 +3,7 @@
 #include <qft/core/result.hpp>
 #include <qft/core/version.hpp>
 #include <qft/storage/bar_store.hpp>
+#include <qft/storage/dataset.hpp>
 #include <qft/storage/replay_feed.hpp>
 
 #include <algorithm>
@@ -31,7 +32,10 @@ void print_usage() {
             << "  qft-cli verify --dataset bars --tf <tf> [--exchange <X>] [--symbol <S>]\n"
             << "                 [--data-dir <dir>] [--expect-rows <n>] [--from <ts>] [--to <ts>]\n"
             << "  qft-cli replay --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
-            << "                 [--data-dir <dir>] [--limit <n>]\n";
+            << "                 [--data-dir <dir>] [--limit <n>]  (默认 5，0 = 全部)\n"
+            << "  qft-cli snapshot --data-dir <dir> [--tf <tf>]   (数据集快照 ID)\n"
+            << "  qft-cli export --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
+            << "                 [--data-dir <dir>] --out <file.parquet> [--from <ts>] [--to <ts>]\n";
 }
 
 // 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
@@ -143,13 +147,18 @@ int run_verify(const std::vector<std::string>& args) {
 
   const auto result = qft::storage::verify_bars(options);
   if (!result) return report_error(result.error());
-  std::cout << "校验通过：bars/tf=" << options.timeframe << "\n"
+  const bool passed = result->ok(options.expect_rows);
+  std::cout << (passed ? "校验通过" : "校验未通过") << "：bars/tf=" << options.timeframe << "\n"
             << "  行数：" << result->rows << "\n"
             << "  时间范围：" << qft::storage::format_timestamp_ns(result->min_ts) << " ~ "
             << qft::storage::format_timestamp_ns(result->max_ts) << "\n"
-            << "  high < low：" << result->high_low_violations << "\n"
-            << "  空值：" << result->null_violations << "\n";
-  return 0;
+            << "  质量报告（均为异常计数，0 为正常）：\n"
+            << "    high < low：" << result->high_low_violations << "\n"
+            << "    空值：" << result->null_violations << "\n"
+            << "    OHLC 越界：" << result->ohlc_violations << "\n"
+            << "    重复 (symbol,ts)：" << result->duplicate_violations << "\n"
+            << "    缺口 (间隔>周期)：" << result->gap_violations << "\n";
+  return passed ? 0 : 1;
 }
 
 int run_replay(const std::vector<std::string>& args) {
@@ -193,6 +202,48 @@ int run_replay(const std::vector<std::string>& args) {
     ++printed;
   }
   std::cout << "回放结束，实际输出 " << printed << " 根\n";
+  return 0;
+}
+
+int run_snapshot(const std::vector<std::string>& args) {
+  qft::storage::SnapshotOptions options;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("");
+  const auto result = qft::storage::make_snapshot(options);
+  if (!result) return report_error(result.error());
+  std::cout << "snapshot_id=" << result->id << "\n"
+            << "行数=" << result->rows << "\n"
+            << "文件数=" << result->files.size() << "\n"
+            << "schema_version=" << result->schema_version << "\n";
+  return 0;
+}
+
+int run_export(const std::vector<std::string>& args) {
+  const auto out = option_value(args, "--out");
+  if (!out || out->empty()) {
+    std::cerr << "export 需要 --out <file.parquet>\n";
+    return 2;
+  }
+  qft::storage::ExportOptions options;
+  options.data_root = resolve_data_dir(args);
+  options.out_file = *out;
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("");
+  options.symbol = option_value(args, "--symbol").value_or("");
+  for (const auto [name, field] :
+       {std::pair<std::string_view, qft::storage::TimestampNs*>{
+            "--from", &options.from_ns},
+        std::pair<std::string_view, qft::storage::TimestampNs*>{"--to", &options.to_ns}}) {
+    const auto text = option_value(args, name);
+    if (!text) continue;
+    const auto parsed = qft::storage::parse_timestamp_ns(*text);
+    if (!parsed) return report_error(parsed.error());
+    *field = *parsed;
+  }
+  const auto result = qft::storage::export_bars(options);
+  if (!result) return report_error(result.error());
+  std::cout << "导出完成：" << *result << " 行 -> " << options.out_file.generic_string() << "\n";
   return 0;
 }
 
@@ -256,6 +307,8 @@ int main(int argc, char* argv[]) {
   if (args[0] == "import") return run_import(args);
   if (args[0] == "verify") return run_verify(args);
   if (args[0] == "replay") return run_replay(args);
+  if (args[0] == "snapshot") return run_snapshot(args);
+  if (args[0] == "export") return run_export(args);
 
   print_usage();
   return 2;
