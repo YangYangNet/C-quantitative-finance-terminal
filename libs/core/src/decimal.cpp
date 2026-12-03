@@ -21,7 +21,7 @@ std::int64_t pow10(int exponent) noexcept {
 
 Result<Decimal> Decimal::parse(std::string_view text) {
   if (text.empty()) {
-    return Result<Decimal>::fail(make_error(Status::config_parse_error, "空的价格字符串"));
+    return Result<Decimal>::fail(make_error(Status::numeric_parse_error, "空的价格字符串"));
   }
 
   std::size_t pos = 0;
@@ -31,7 +31,7 @@ Result<Decimal> Decimal::parse(std::string_view text) {
     ++pos;
   }
   if (pos >= text.size()) {
-    return Result<Decimal>::fail(make_error(Status::config_parse_error, "缺少数字部分"));
+    return Result<Decimal>::fail(make_error(Status::numeric_parse_error, "缺少数字部分"));
   }
 
   std::int64_t whole = 0;
@@ -41,7 +41,7 @@ Result<Decimal> Decimal::parse(std::string_view text) {
     ++whole_digits;
   }
   if (whole_digits == 0) {
-    return Result<Decimal>::fail(make_error(Status::config_parse_error, "整数部分不合法"));
+    return Result<Decimal>::fail(make_error(Status::numeric_parse_error, "整数部分不合法"));
   }
 
   std::int64_t fraction = 0;
@@ -51,14 +51,14 @@ Result<Decimal> Decimal::parse(std::string_view text) {
     for (; pos < text.size() && is_digit(text[pos]); ++pos) {
       if (fraction_digits >= 8) {
         return Result<Decimal>::fail(
-            make_error(Status::config_parse_error, "小数位超过 8 位"));
+            make_error(Status::numeric_parse_error, "小数位超过 8 位"));
       }
       fraction = fraction * 10 + (text[pos] - '0');
       ++fraction_digits;
     }
   }
   if (pos != text.size()) {
-    return Result<Decimal>::fail(make_error(Status::config_parse_error, "包含非法字符"));
+    return Result<Decimal>::fail(make_error(Status::numeric_parse_error, "包含非法字符"));
   }
 
   while (fraction_digits < 8) {

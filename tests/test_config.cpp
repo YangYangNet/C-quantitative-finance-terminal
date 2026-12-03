@@ -2,6 +2,7 @@
 
 #include <qft/core/config.hpp>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -13,6 +14,22 @@ std::filesystem::path write_temp(const std::string& name, const std::string& con
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   out << content;
   return path;
+}
+
+void set_env(const char* name, const std::string& value) {
+#ifdef _WIN32
+  _putenv_s(name, value.c_str());
+#else
+  setenv(name, value.c_str(), 1);
+#endif
+}
+
+void unset_env(const char* name) {
+#ifdef _WIN32
+  _putenv_s(name, "");
+#else
+  unsetenv(name);
+#endif
 }
 
 }  // namespace
@@ -65,6 +82,78 @@ TEST(Config, UnknownKeyIsRejected) {
 }
 
 TEST(Config, MissingFileIsAnError) {
-  const auto config = qft::core::load_config("D:/definitely-not-here-qft/config.toml");
-  EXPECT_FALSE(config);
+  // 用临时目录下的随机名，不硬编码其他盘符的路径。
+  const auto missing = std::filesystem::temp_directory_path() /
+                       "qft-definitely-missing-dir" / "config.toml";
+  std::filesystem::remove_all(missing.parent_path());
+  EXPECT_FALSE(qft::core::load_config(missing));
+}
+
+TEST(Config, WrongTypeIsAnError) {
+  // fps_limit 写成字符串，不得静默回落到整数默认值。
+  const auto path = write_temp("qft_config_type.toml", "[ui]\nfps_limit = \"60\"\n");
+  const auto config = qft::core::load_config(path);
+  ASSERT_FALSE(config);
+  EXPECT_NE(config.error().message.find("fps_limit"), std::string::npos);
+  EXPECT_NE(config.error().message.find("整数"), std::string::npos);
+  std::filesystem::remove(path);
+}
+
+TEST(Config, EnumValuesAreValidated) {
+  auto bad_broker = write_temp("qft_config_bad_broker.toml", "[general]\nbroker_mode = \"foo\"\n");
+  EXPECT_FALSE(qft::core::load_config(bad_broker));
+  std::filesystem::remove(bad_broker);
+
+  auto bad_level = write_temp("qft_config_bad_level.toml", "[logging]\nlevel = \"nonsense\"\n");
+  EXPECT_FALSE(qft::core::load_config(bad_level));
+  std::filesystem::remove(bad_level);
+}
+
+TEST(Config, EnvironmentOverridesAllKnownKeys) {
+  const auto path = write_temp("qft_config_env.toml", R"(
+[general]
+data_dir = "original"
+broker_mode = "paper"
+[logging]
+level = "info"
+dir = "origlogs"
+audit = false
+[ui]
+lod_threshold = 10
+fps_limit = 30
+)");
+  set_env("QFT_GENERAL_DATA_DIR", "from-env");
+  set_env("QFT_GENERAL_BROKER_MODE", "binance");
+  set_env("QFT_LOGGING_LEVEL", "warn");
+  set_env("QFT_LOGGING_DIR", "envlogs");
+  set_env("QFT_LOGGING_AUDIT", "true");
+  set_env("QFT_UI_LOD_THRESHOLD", "99");
+  set_env("QFT_UI_FPS_LIMIT", "120");
+
+  const auto config = qft::core::load_config(path);
+  ASSERT_TRUE(config);
+  EXPECT_EQ(config->general.data_dir, "from-env");
+  EXPECT_EQ(config->general.broker_mode, "binance");
+  EXPECT_EQ(config->logging.level, "warn");
+  EXPECT_EQ(config->logging.dir, "envlogs");
+  EXPECT_TRUE(config->logging.audit);
+  EXPECT_EQ(config->ui.lod_threshold, 99);
+  EXPECT_EQ(config->ui.fps_limit, 120);
+
+  for (const char* name : {"QFT_GENERAL_DATA_DIR", "QFT_GENERAL_BROKER_MODE", "QFT_LOGGING_LEVEL",
+                           "QFT_LOGGING_DIR", "QFT_LOGGING_AUDIT", "QFT_UI_LOD_THRESHOLD",
+                           "QFT_UI_FPS_LIMIT"}) {
+    unset_env(name);
+  }
+  std::filesystem::remove(path);
+}
+
+TEST(Config, InvalidEnvironmentValueIsAnError) {
+  const auto path = write_temp("qft_config_bad_env.toml", "");
+  set_env("QFT_UI_FPS_LIMIT", "not-a-number");
+  const auto config = qft::core::load_config(path);
+  ASSERT_FALSE(config);
+  EXPECT_NE(config.error().message.find("QFT_UI_FPS_LIMIT"), std::string::npos);
+  unset_env("QFT_UI_FPS_LIMIT");
+  std::filesystem::remove(path);
 }

@@ -2,25 +2,81 @@
 
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace qft::core {
 
 namespace {
 
-template <class T>
-T value_or(const toml::table& table, std::string_view key, T fallback) {
-  const auto node = table[key];
-  return node ? node.value_or(fallback) : fallback;
+std::string key_path(std::string_view section, std::string_view key) {
+  return "[" + std::string(section) + "]." + std::string(key);
 }
 
-std::string env_override(std::string_view section, std::string_view key) {
-  const std::string name = "QFT_" + std::string(section) + "_" + std::string(key);
+Error type_error(std::string_view section, std::string_view key, std::string_view expected) {
+  return make_error(Status::config_parse_error,
+                    key_path(section, key) + " 类型应为 " + std::string(expected));
+}
+
+// 严格取值：键缺失用默认值；键存在但类型不符是错误，绝不静默回落。
+template <class T>
+Result<T> typed_value(const toml::table& table, std::string_view section, std::string_view key,
+                      T fallback) {
+  const auto node = table[key];
+  if (!node) return Result<T>::ok(fallback);
+  if constexpr (std::is_same_v<T, std::string>) {
+    if (!node.is_string()) return Result<T>::fail(type_error(section, key, "字符串"));
+  } else if constexpr (std::is_same_v<T, bool>) {
+    if (!node.is_boolean()) return Result<T>::fail(type_error(section, key, "布尔值"));
+  } else if constexpr (std::is_integral_v<T>) {
+    if (!node.is_integer()) return Result<T>::fail(type_error(section, key, "整数"));
+  }
+  return Result<T>::ok(*node.value<T>());
+}
+
+std::string env_name(std::string_view section, std::string_view key) {
+  std::string name = "QFT_";
+  name.reserve(4 + section.size() + 1 + key.size());
+  for (const char c : section) name.push_back(static_cast<char>(std::toupper(c)));
+  name.push_back('_');
+  for (const char c : key) name.push_back(static_cast<char>(std::toupper(c)));
+  return name;
+}
+
+// 环境变量覆盖：字符串直接取；整数/布尔严格解析，非法值返回错误。
+template <class T>
+Result<void> env_override(std::string_view section, std::string_view key, T& out) {
+  const std::string name = env_name(section, key);
   const char* value = std::getenv(name.c_str());
-  return value ? std::string{value} : std::string{};
+  if (!value || !*value) return Result<void>::ok();
+  if constexpr (std::is_same_v<T, std::string>) {
+    out = value;
+  } else if constexpr (std::is_same_v<T, bool>) {
+    const std::string_view text{value};
+    if (text == "true" || text == "1") {
+      out = true;
+    } else if (text == "false" || text == "0") {
+      out = false;
+    } else {
+      return Result<void>::fail(make_error(Status::config_parse_error,
+                                           name + " 应为 true/false 或 1/0"));
+    }
+  } else if constexpr (std::is_integral_v<T>) {
+    const std::string_view text{value};
+    T parsed{};
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+    if (ec != std::errc{} || end != text.data() + text.size()) {
+      return Result<void>::fail(make_error(Status::config_parse_error, name + " 应为整数"));
+    }
+    out = parsed;
+  }
+  return Result<void>::ok();
 }
 
 Result<void> reject_unknown_keys(const toml::table& root) {
@@ -62,6 +118,22 @@ Result<void> reject_unknown_keys(const toml::table& root) {
   return Result<void>::ok();
 }
 
+Result<void> validate_enums(const Config& config) {
+  static constexpr std::array<std::string_view, 3> kBrokers{"paper", "ctp", "binance"};
+  static constexpr std::array<std::string_view, 8> kLevels{
+      "trace", "debug", "info", "warn", "warning", "error", "critical", "off"};
+  if (std::find(kBrokers.begin(), kBrokers.end(), config.general.broker_mode) == kBrokers.end()) {
+    return Result<void>::fail(make_error(Status::config_parse_error,
+                                         "broker_mode 非法：必须是 paper / ctp / binance"));
+  }
+  if (std::find(kLevels.begin(), kLevels.end(), config.logging.level) == kLevels.end()) {
+    return Result<void>::fail(make_error(Status::config_parse_error,
+                                         "logging.level 非法：必须是 trace/debug/info/warn/"
+                                         "warning/error/critical/off"));
+  }
+  return Result<void>::ok();
+}
+
 }  // namespace
 
 Result<Config> load_config(const std::filesystem::path& path) {
@@ -87,43 +159,82 @@ Result<Config> load_config(const std::filesystem::path& path) {
   const auto& logging = root["logging"].as_table();
   const auto& ui = root["ui"].as_table();
 
-  if (general) {
-    config.general.data_dir = value_or<std::string>(*general, "data_dir", config.general.data_dir);
-    config.general.broker_mode =
-        value_or<std::string>(*general, "broker_mode", config.general.broker_mode);
+  const toml::table empty{};
+  const auto& g = general ? *general : empty;
+  const auto& l = logging ? *logging : empty;
+  const auto& u = ui ? *ui : empty;
+
+  if (auto r = typed_value<std::string>(g, "general", "data_dir", config.general.data_dir); r) {
+    config.general.data_dir = std::move(r.value());
+  } else {
+    return Result<Config>::fail(r.error());
   }
-  if (logging) {
-    config.logging.level = value_or<std::string>(*logging, "level", config.logging.level);
-    config.logging.dir = value_or<std::string>(*logging, "dir", config.logging.dir);
-    config.logging.audit = value_or<bool>(*logging, "audit", config.logging.audit);
+  if (auto r = typed_value<std::string>(g, "general", "broker_mode", config.general.broker_mode);
+      r) {
+    config.general.broker_mode = std::move(r.value());
+  } else {
+    return Result<Config>::fail(r.error());
   }
-  if (ui) {
-    config.ui.lod_threshold = value_or<int>(*ui, "lod_threshold", config.ui.lod_threshold);
-    config.ui.fps_limit = value_or<int>(*ui, "fps_limit", config.ui.fps_limit);
+  if (auto r = typed_value<std::string>(l, "logging", "level", config.logging.level); r) {
+    config.logging.level = std::move(r.value());
+  } else {
+    return Result<Config>::fail(r.error());
+  }
+  if (auto r = typed_value<std::string>(l, "logging", "dir", config.logging.dir); r) {
+    config.logging.dir = std::move(r.value());
+  } else {
+    return Result<Config>::fail(r.error());
+  }
+  if (auto r = typed_value<bool>(l, "logging", "audit", config.logging.audit); r) {
+    config.logging.audit = r.value();
+  } else {
+    return Result<Config>::fail(r.error());
+  }
+  if (auto r = typed_value<int>(u, "ui", "lod_threshold", config.ui.lod_threshold); r) {
+    config.ui.lod_threshold = r.value();
+  } else {
+    return Result<Config>::fail(r.error());
+  }
+  if (auto r = typed_value<int>(u, "ui", "fps_limit", config.ui.fps_limit); r) {
+    config.ui.fps_limit = r.value();
+  } else {
+    return Result<Config>::fail(r.error());
   }
 
-  if (const auto value = env_override("GENERAL", "DATA_DIR"); !value.empty()) {
-    config.general.data_dir = value;
-  }
-  if (const auto value = env_override("GENERAL", "BROKER_MODE"); !value.empty()) {
-    config.general.broker_mode = value;
-  }
-  if (const auto value = env_override("LOGGING", "LEVEL"); !value.empty()) {
-    config.logging.level = value;
-  }
-  if (const auto value = env_override("UI", "FPS_LIMIT"); !value.empty()) {
-    try {
-      config.ui.fps_limit = std::stoi(value);
-    } catch (const std::exception&) {
-      return Result<Config>::fail(
-          make_error(Status::config_parse_error, "QFT_UI_FPS_LIMIT 不是整数"));
+  // 所有已知键都支持环境变量覆盖；覆盖值是字符串，按目标类型严格解析。
+  const std::array<std::pair<std::string_view, std::string_view>, 7> kEnvKeys{
+      {{"general", "data_dir"},    {"general", "broker_mode"}, {"logging", "level"},
+       {"logging", "dir"},        {"logging", "audit"},       {"ui", "lod_threshold"},
+       {"ui", "fps_limit"}}};
+  for (const auto& [section, key] : kEnvKeys) {
+    Result<void> applied;
+    if (section == "general" && key == "data_dir") {
+      applied = env_override(section, key, config.general.data_dir);
+    } else if (section == "general") {
+      applied = env_override(section, key, config.general.broker_mode);
+    } else if (key == "level") {
+      applied = env_override(section, key, config.logging.level);
+    } else if (key == "dir") {
+      applied = env_override(section, key, config.logging.dir);
+    } else if (key == "audit") {
+      applied = env_override(section, key, config.logging.audit);
+    } else if (key == "lod_threshold") {
+      applied = env_override(section, key, config.ui.lod_threshold);
+    } else {
+      applied = env_override(section, key, config.ui.fps_limit);
     }
+    if (!applied) return Result<Config>::fail(applied.error());
+  }
+
+  if (const auto valid = validate_enums(config); !valid) {
+    return Result<Config>::fail(valid.error());
   }
   return config;
 }
 
 std::string default_config_toml() {
   return R"(# qfterm 默认配置；所有键均可省略，缺省值即可运行。
+# 任意键都可用环境变量覆盖：QFT_<SECTION>_<KEY>（大写）。
 
 [general]
 data_dir = "D:/qfterm-data"

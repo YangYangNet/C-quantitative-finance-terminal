@@ -25,7 +25,8 @@ TEST(Decimal, RejectInvalidInput) {
   EXPECT_FALSE(Decimal::parse(""));
   EXPECT_FALSE(Decimal::parse("1.123456789"));
   EXPECT_FALSE(Decimal::parse("12abc"));
-  EXPECT_EQ(Decimal::parse("bad").error().code, Status::config_parse_error);
+  // 价格解析错误有独立错误码，不再复用配置错误码。
+  EXPECT_EQ(Decimal::parse("bad").error().code, Status::numeric_parse_error);
 }
 
 TEST(Decimal, RoundHalfAwayFromZero) {
@@ -44,4 +45,11 @@ TEST(Decimal, SaturatedArithmetic) {
 TEST(Decimal, MultiplyByRatio) {
   EXPECT_EQ(Decimal::parse("100.00")->mul_ratio(0.1).to_string(2), "10.00");
   EXPECT_EQ(Decimal::parse("10.00")->mul_ratio(0.015).to_string(2), "0.15");
+}
+
+TEST(Decimal, NegateMinSaturatesWithDocumentedSignFlip) {
+  // 饱和语义：-INT64_MIN = +2^63 超出范围，饱和到 max（负→正是预期行为）。
+  const auto minimum = Decimal::from_raw(std::numeric_limits<std::int64_t>::min());
+  EXPECT_EQ((-minimum).raw(), std::numeric_limits<std::int64_t>::max());
+  EXPECT_EQ((-Decimal::parse("1.25").value()).raw(), -1'2500'0000LL);
 }

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "qft/core/decimal.hpp"
+#include "qft/core/overflow.hpp"
 
 namespace qft::core {
 
@@ -27,15 +28,15 @@ struct Qty {
 inline Price price_from_raw(std::int64_t raw) noexcept { return Price{Decimal::from_raw(raw)}; }
 inline Money money_from_raw(std::int64_t raw) noexcept { return Money{Decimal::from_raw(raw)}; }
 
-// 名义金额；饱和语义，避免 int64 溢出变成负数。
+// 名义金额；饱和语义，并在溢出时置算术错误标志（arithmetic_overflow()）。
+// 需要严格错误的路径应先检查标志，或使用 Decimal::parse 等 Result 接口。
 inline Money operator*(Price p, Qty q) noexcept {
+  if (mul_overflows(p.v.raw(), q.v)) detail::arithmetic_overflow_flag = true;
   return money_from_raw(saturated_mul(p.v.raw(), q.v));
 }
 
 // 仅用于费用/滑点，内部定点化；禁止用 double 累加余额。
-inline Money operator*(Money m, double ratio) noexcept {
-  return Money{m.v.mul_ratio(ratio)};
-}
+inline Money operator*(Money m, double ratio) noexcept { return Money{m.v.mul_ratio(ratio)}; }
 
 inline Money operator+(Money a, Money b) noexcept { return Money{a.v + b.v}; }
 inline Money operator-(Money a, Money b) noexcept { return Money{a.v - b.v}; }

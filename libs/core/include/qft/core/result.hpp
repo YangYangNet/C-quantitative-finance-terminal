@@ -12,6 +12,10 @@ enum class Status : int {
   config_parse_error = 1001,
   data_dir_not_writable = 1002,
   instrument_not_found = 2001,
+  // 新增错误码（文档约定只增不改）：数值格式与算术溢出和"配置解析"分开，
+  // 调用方据此区分"配置写错"和"数据内容非法"。
+  numeric_parse_error = 1005,
+  arithmetic_overflow = 1006,
   internal_error = 9001,
 };
 

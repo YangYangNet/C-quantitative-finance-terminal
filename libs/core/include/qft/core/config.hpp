@@ -25,7 +25,8 @@ struct Config {
   } ui;
 };
 
-// 缺省即可运行；未知键报错；环境变量 QFT_<SECTION>_<KEY> 覆盖文件值。
+// 缺省即可运行；未知键、类型不符、枚举非法均报错。
+// 所有已知键都支持 QFT_<SECTION>_<KEY> 环境变量覆盖（全大写），按目标类型严格解析。
 Result<Config> load_config(const std::filesystem::path& path);
 
 // 生成一份带注释的默认配置，供 qft-cli config init 使用。
