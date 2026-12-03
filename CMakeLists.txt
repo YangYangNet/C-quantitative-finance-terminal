@@ -53,9 +53,13 @@ install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES config/config.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/qfterm)
 
 if(WIN32 AND QT6_INSTALL_PREFIX)
+    # MSVC 套件同时有 Release/Debug 两套 DLL，install 目录两套都带上，
+    # 这样 Debug 和 Release 的 exe 都能在相同安装目录运行。
     foreach(_module Core Gui Widgets Network Svg SvgWidgets)
-        install(FILES "${QT6_INSTALL_PREFIX}/bin/Qt6${_module}.dll"
-                DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
+        foreach(_suffix "" "d")
+            install(FILES "${QT6_INSTALL_PREFIX}/bin/Qt6${_module}${_suffix}.dll"
+                    DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
+        endforeach()
     endforeach()
     foreach(_plugin_dir platforms styles imageformats)
         install(DIRECTORY "${QT6_INSTALL_PREFIX}/plugins/${_plugin_dir}/"

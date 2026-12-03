@@ -31,23 +31,31 @@ set_target_properties(qfterm PROPERTIES
 # Copy Qt runtime DLLs + the Windows platform plugin next to the exe so it
 # launches from a plain shell without patching PATH.
 if(WIN32 AND QT6_INSTALL_PREFIX)
-    # Only the modules we actually link, not every Qt6*.dll in the install tree.
-    foreach(_module Core Gui Widgets Network Svg)
-        set(_dll "${QT6_INSTALL_PREFIX}/bin/Qt6${_module}.dll")
-        if(EXISTS "${_dll}")
+    # 只拷实际链接的模块。Qt 的 MSVC 套件同时提供 Release (Qt6Widgets.dll) 和
+    # Debug (Qt6Widgetsd.dll) 两套 DLL；用导入目标的 TARGET_FILE 让 CMake 按
+    # 当前构建配置自动选对版本，避免 Debug exe 找不到 Release DLL。
+    foreach(_target Qt6::Core Qt6::Gui Qt6::Widgets Qt6::Network Qt6::Svg)
+        if(TARGET ${_target})
             add_custom_command(TARGET qfterm POST_BUILD
                 COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                        "${_dll}" "$<TARGET_FILE_DIR:qfterm>"
+                        "$<TARGET_FILE:${_target}>" "$<TARGET_FILE_DIR:qfterm>"
                 VERBATIM
             )
         endif()
     endforeach()
+    # 平台插件同样有 Debug 变体 (qwindowsd.dll)，优先按配置选择；套件里没有
+    # Debug 变体时（如 MinGW）退回 Release 插件。
+    if(EXISTS "${QT6_INSTALL_PREFIX}/plugins/platforms/qwindowsd.dll")
+        set(_qft_qwindows "qwindows$<$<CONFIG:Debug>:d>.dll")
+    else()
+        set(_qft_qwindows "qwindows.dll")
+    endif()
     add_custom_command(TARGET qfterm POST_BUILD
         COMMAND "${CMAKE_COMMAND}" -E make_directory
                 "$<TARGET_FILE_DIR:qfterm>/platforms"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "${QT6_INSTALL_PREFIX}/plugins/platforms/qwindows.dll"
-                "$<TARGET_FILE_DIR:qfterm>/platforms/qwindows.dll"
+                "${QT6_INSTALL_PREFIX}/plugins/platforms/${_qft_qwindows}"
+                "$<TARGET_FILE_DIR:qfterm>/platforms/${_qft_qwindows}"
         VERBATIM
     )
     # 这些插件在用到时才会加载；不拷贝会静默失效（图标、样式、剪贴板图片等）。
