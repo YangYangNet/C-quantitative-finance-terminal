@@ -1,6 +1,7 @@
 add_executable(qfterm main.cpp)
 
-target_compile_definitions(qfterm PRIVATE QFT_VERSION=\"${PROJECT_VERSION}-m0\")
+# qfterm now loads config and writes logs through qft_core.
+target_link_libraries(qfterm PRIVATE qft_core)
 
 # Qt headers dominate the incremental build (~4s on MSVC). Keep them in a PCH
 # so touching main.cpp only recompiles the handful of lines that changed.
@@ -15,6 +16,7 @@ target_link_libraries(qfterm PRIVATE
     Qt6::Network
     Qt6::Svg
 )
+
 
 # VS generators append a per-config subdir to the runtime output unless every
 # config-specific variable is pinned. Keep the exe at:

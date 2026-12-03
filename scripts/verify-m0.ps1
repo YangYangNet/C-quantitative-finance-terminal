@@ -23,7 +23,11 @@ foreach ($name in @('https_proxy', 'http_proxy', 'no_proxy')) {
 function Initialize-MsvcEnvironment {
     if (-not $env:VCToolsInstallDir) {
         $msvcRoot = Join-Path $VsInstall 'VC\Tools\MSVC'
-        $latest = Get-ChildItem $msvcRoot -Directory | Sort-Object Name | Select-Object -Last 1
+        # 按数值版本排序：字符串排序会把 14.9 排在 14.44 之后，选错工具集。
+        $latest = Get-ChildItem $msvcRoot -Directory |
+                  Where-Object { $_.Name -match '^\d+\.\d+' } |
+                  Sort-Object { [version]($_.Name -replace '^(\d+\.\d+\.\d+\.\d+).*', '$1') } |
+                  Select-Object -Last 1
         if (-not $latest) { throw "找不到 MSVC 工具集：$msvcRoot" }
         $env:VCToolsInstallDir = $latest.FullName + '\'
     }
@@ -31,7 +35,8 @@ function Initialize-MsvcEnvironment {
     if (-not $env:WindowsSDKVersion) {
         $sdkRoot = Join-Path $env:WindowsSdkDir 'Include'
         $latest = Get-ChildItem $sdkRoot -Directory | Where-Object { $_.Name -match '^\d+\.' } |
-                  Sort-Object Name | Select-Object -Last 1
+                  Sort-Object { [version]($_.Name -replace '^(\d+\.\d+\.\d+\.\d+).*', '$1') } |
+                  Select-Object -Last 1
         if (-not $latest) { throw "找不到 Windows SDK：$sdkRoot" }
         $env:WindowsSDKVersion = $latest.Name + '\'
     }

@@ -9,8 +9,6 @@
       "binaryDir": "${sourceDir}/build/${presetName}",
       "cacheVariables": {
         "CMAKE_CXX_STANDARD": "23",
-        "CMAKE_C_COMPILER": "$env{VCToolsInstallDir}bin/Hostx64/x64/cl.exe",
-        "CMAKE_CXX_COMPILER": "$env{VCToolsInstallDir}bin/Hostx64/x64/cl.exe",
         "CMAKE_PREFIX_PATH": "$env{QT_ROOT}",
         "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
         "VCPKG_TARGET_TRIPLET": "x64-windows",
@@ -28,11 +26,19 @@
       "displayName": "Release - MSVC x64 / Qt 6.12 (Ninja)",
       "inherits": "base",
       "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "core-only",
+      "displayName": "Debug - core + cli only (no Qt)",
+      "inherits": "debug",
+      "binaryDir": "${sourceDir}/build/core-only",
+      "cacheVariables": { "QFT_BUILD_DESKTOP": "OFF" }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
-    { "name": "release", "configurePreset": "release" }
+    { "name": "release", "configurePreset": "release" },
+    { "name": "core-only", "configurePreset": "core-only" }
   ],
   "testPresets": [
     {
@@ -43,6 +49,11 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    },
+    {
+      "name": "core-only",
+      "configurePreset": "core-only",
       "output": { "outputOnFailure": true, "verbosity": "default" }
     }
   ]

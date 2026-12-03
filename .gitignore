@@ -18,9 +18,10 @@
 *.pdb
 
 # Compiled Dynamic libraries
+# 注意：不要全局忽略 *.dll —— M6 需要把 CTP SDK 的 thosttraderapi_se.dll
+# 作为第三方二进制入库。构建产物 DLL 已由 [Bb]uild/ 规则覆盖。
 *.so
 *.dylib
-*.dll
 *.so.*
 
 # Fortran module files
@@ -62,6 +63,10 @@ CMakeUserPresets.json
 
 # vcpkg
 vcpkg_installed/
+
+# Visual Studio 用户文件；保留团队共享的 launch.vs.json
+.vs/*
+!.vs/launch.vs.json
 
 # debug information files
 *.dwo

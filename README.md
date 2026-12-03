@@ -37,7 +37,7 @@
 前置条件：
 
 - Windows 10/11 x64，Visual Studio 2022（MSVC 14.4x，含 C++ 桌面开发工作负载）
-- CMake ≥ 3.25（推荐 3.28+）、Ninja 1.12+
+- CMake ≥ 3.28、Ninja 1.12+
 - Qt 6.12 LTS，套件 `msvc2022_64`，组件 Qt Base、Qt Network、Qt Svg
 - vcpkg（manifest 模式）
 
@@ -71,10 +71,21 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1
 ```powershell
 .\build\debug\apps\cli\qft-cli.exe --version
 .\build\debug\apps\cli\qft-cli.exe config check --file config\config.toml
-.\build\debug\apps\cli\qft-cli.exe config init  --file config\config.toml
+.\build\debug\apps\cli\qft-cli.exe config init  --file D:\qfterm-data\config.toml
+# 覆盖已有文件必须显式加 --force
+.\build\debug\apps\cli\qft-cli.exe config init --file config\config.toml --force
 ```
 
-非法 TOML 会输出错误码、行号与列号并返回非零退出码；未知配置项同样会报错。
+非法 TOML 会输出错误码、行号与列号并返回非零退出码；未知配置项、类型不符、枚举非法
+同样会报错。所有键都支持 `QFT_<SECTION>_<KEY>` 环境变量覆盖（全大写）。
+
+不装 Qt 也能构建 core + CLI + 测试：
+
+```powershell
+cmake --preset core-only
+cmake --build --preset core-only
+ctest --preset core-only
+```
 
 ## 安装与调试
 

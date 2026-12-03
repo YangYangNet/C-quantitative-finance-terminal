@@ -7,31 +7,53 @@ project(qfterm
 )
 
 # ---------------------------------------------------------------------------
-# Language: C++23, no compiler extensions
+# Language: C++23, no compiler extensions. One warning policy for every target.
 # ---------------------------------------------------------------------------
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 # MSVC interprets source as GBK unless told otherwise; /utf-8 keeps Chinese
-# comments and string literals byte-for-byte as UTF-8.
+# comments and string literals byte-for-byte as UTF-8. /WX makes every target
+# honour the engineering doc's "warnings are errors" rule.
 if(MSVC)
-    add_compile_options(/utf-8)
+    add_compile_options(/W4 /permissive- /utf-8 /WX)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+else()
+    add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()
 
 # ---------------------------------------------------------------------------
-# Qt (Widgets lives in Qt Base; Network and Svg are explicit components)
+# Single source of truth for the version: project(VERSION) -> generated header.
 # ---------------------------------------------------------------------------
-find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg)
+set(QFT_BUILD_LABEL "m0")
+configure_file(
+    "${CMAKE_CURRENT_SOURCE_DIR}/libs/core/include/qft/core/version.hpp.in"
+    "${CMAKE_CURRENT_BINARY_DIR}/generated/qft/core/version.hpp"
+    @ONLY
+)
+
+# ---------------------------------------------------------------------------
+# Dependencies. Qt is only needed by the desktop app; qft-cli and the tests
+# must build without it.
+# ---------------------------------------------------------------------------
+option(QFT_BUILD_DESKTOP "Build the Qt desktop application (qfterm)" ON)
+
 find_package(fmt CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
 find_package(tomlplusplus CONFIG REQUIRED)
+
+if(QFT_BUILD_DESKTOP)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg)
+endif()
 
 # ---------------------------------------------------------------------------
 # Build targets
 # ---------------------------------------------------------------------------
 add_subdirectory(libs/core)
-add_subdirectory(apps/desktop)
+if(QFT_BUILD_DESKTOP)
+    add_subdirectory(apps/desktop)
+endif()
 add_subdirectory(apps/cli)
 
 include(CTest)
@@ -44,26 +66,33 @@ endif()
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
 
-install(TARGETS qfterm qft_cli qft_core
+set(_qft_install_targets qft_cli qft_core)
+if(QFT_BUILD_DESKTOP)
+    list(APPEND _qft_install_targets qfterm)
+endif()
+install(TARGETS ${_qft_install_targets}
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
     LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/qft/core/version.hpp"
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qft/core)
 install(FILES config/config.toml DESTINATION ${CMAKE_INSTALL_DATADIR}/qfterm)
 
-if(WIN32 AND QT6_INSTALL_PREFIX)
-    # MSVC 套件同时有 Release/Debug 两套 DLL，install 目录两套都带上，
-    # 这样 Debug 和 Release 的 exe 都能在相同安装目录运行。
+if(WIN32 AND QFT_BUILD_DESKTOP AND QT6_INSTALL_PREFIX)
+    # 发布包只带 Release 运行时：Debug DLL 依赖 VCRUNTIME140D.dll，不随系统分发。
     foreach(_module Core Gui Widgets Network Svg SvgWidgets)
-        foreach(_suffix "" "d")
-            install(FILES "${QT6_INSTALL_PREFIX}/bin/Qt6${_module}${_suffix}.dll"
-                    DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
-        endforeach()
+        install(FILES "${QT6_INSTALL_PREFIX}/bin/Qt6${_module}.dll"
+                DESTINATION ${CMAKE_INSTALL_BINDIR} OPTIONAL)
     endforeach()
-    foreach(_plugin_dir platforms styles imageformats)
-        install(DIRECTORY "${QT6_INSTALL_PREFIX}/plugins/${_plugin_dir}/"
-                DESTINATION ${CMAKE_INSTALL_BINDIR}/${_plugin_dir}
-                FILES_MATCHING PATTERN "*.dll")
+    # 只装 release 插件；按文件名列出，避免把 qwindowsd.dll 等 debug 插件带进发布包。
+    foreach(_plugin platforms/qwindows.dll platforms/qminimal.dll platforms/qoffscreen.dll
+                    platforms/qdirect2d.dll styles/qmodernwindowsstyle.dll
+                    imageformats/qgif.dll imageformats/qico.dll imageformats/qjpeg.dll
+                    imageformats/qsvg.dll)
+        get_filename_component(_plugin_dir "${_plugin}" DIRECTORY)
+        install(FILES "${QT6_INSTALL_PREFIX}/plugins/${_plugin}"
+                DESTINATION ${CMAKE_INSTALL_BINDIR}/${_plugin_dir} OPTIONAL)
     endforeach()
 endif()

@@ -1,0 +1,11 @@
+#pragma once
+
+#include <string_view>
+
+// 由顶层 CMakeLists.txt 的 project(VERSION) 生成，唯一版本来源。
+namespace qft::core {
+
+inline constexpr std::string_view kVersion = "@PROJECT_VERSION@";
+inline constexpr std::string_view kBuildLabel = "@QFT_BUILD_LABEL@";
+
+}  // namespace qft::core

@@ -6,20 +6,16 @@ add_library(qft_core STATIC
     src/config.cpp
 )
 
+# 生成的 version.hpp 与手写头文件同一 include 根。
 target_include_directories(qft_core PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/generated>
     $<INSTALL_INTERFACE:include>
 )
 
-target_link_libraries(qft_core PUBLIC
+# 第三方依赖不向上传播：公共头文件只暴露标准库类型与 QFT 自己的类型。
+target_link_libraries(qft_core PRIVATE
     fmt::fmt
     spdlog::spdlog
     tomlplusplus::tomlplusplus
 )
-
-if(MSVC)
-    target_compile_options(qft_core PRIVATE /W4 /permissive- /utf-8)
-    target_compile_definitions(qft_core PRIVATE _CRT_SECURE_NO_WARNINGS)
-else()
-    target_compile_options(qft_core PRIVATE -Wall -Wextra -Wpedantic)
-endif()
