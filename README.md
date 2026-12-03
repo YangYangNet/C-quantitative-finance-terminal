@@ -39,13 +39,13 @@
 - Windows 10/11 x64，Visual Studio 2022（MSVC 14.4x，含 C++ 桌面开发工作负载）
 - CMake ≥ 3.28、Ninja 1.12+
 - Qt 6.12 LTS，套件 `msvc2022_64`，组件 Qt Base、Qt Network、Qt Svg
-- vcpkg（manifest 模式）
+- **git 版** vcpkg（`vcpkg.json` 的 `builtin-baseline` 需要能解析到对应 commit；二进制分发版无 `.git`，不可用）
 
 `CMakePresets.json` 只引用环境变量，不含本机路径：
 
 ```powershell
 $env:QT_ROOT    = 'D:\Qt\6.12.1\msvc2022_64'
-$env:VCPKG_ROOT = 'D:\Visual Studio\vcpkg'
+$env:VCPKG_ROOT = 'D:\Tools\vcpkg'   # git clone https://github.com/microsoft/vcpkg
 
 cmake --preset debug
 cmake --build --preset debug
@@ -57,8 +57,16 @@ ctest --preset debug
 也可以运行 `powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1`，它会一次性完成
 配置、构建、测试、启动与增量构建耗时验收（目标 < 5s）。
 
+老机器若仍用二进制分发版 vcpkg，验收脚本会检测到并跳过 manifest install、复用已装依赖；
+要按 baseline 全新安装依赖，请 clone git 版 vcpkg 并设 `$env:QFT_VCPKG_ROOT` 指向它。
+
 本机专属路径和临时验证 preset 放在不入库的 `CMakeUserPresets.json`。首次配置会由 vcpkg
-按 manifest 安装依赖，需要几分钟；之后增量构建应低于 5 秒。
+按 baseline 锁定版本安装依赖，需要几分钟；之后增量构建应低于 5 秒。
+
+CI：`.github/workflows/ci.yml` 在 windows-2022 上固定 vcpkg 到与 `builtin-baseline` 相同的
+commit，并直链下载 Qt 6.12.1 预编译包（无需 Qt 账号），跑 debug 与 core-only 两条链路的
+configure / build / ctest。升级依赖时须同步更新 `vcpkg.json` 的 baseline 与 workflow 的
+`VCPKG_COMMIT`。
 
 一键验收（含增量构建计时）：
 

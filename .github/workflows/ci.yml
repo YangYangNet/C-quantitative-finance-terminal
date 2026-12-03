@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# 依赖版本必须与 vcpkg.json 的 builtin-baseline 一致。
+# 升级依赖时：改 vcpkg.json 的 baseline，同时把这里的 ref 改成同一个 commit。
+env:
+  VCPKG_COMMIT: aa51188912cc6622d21fef9663697914f94e2855
+  QT_VERSION: 6.12.1
+  QT_ARCHIVE_STAMP: 6.12.1-0-202611180427
+  QT_BASE_URL: https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64
+
+jobs:
+  build:
+    name: windows-2022 / MSVC x64 / Qt ${{ env.QT_VERSION }}
+    runs-on: windows-2022
+
+    env:
+      QT_ROOT: ${{ github.workspace }}/Qt/${{ env.QT_VERSION }}/msvc2022_64
+      VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # vcpkg.json 的 builtin-baseline 需要 git checkout 能解析到对应 commit。
+      # windows-2022 runner 自带的 vcpkg 是浅克隆，这里固定到 baseline commit。
+      - name: Checkout vcpkg at baseline commit
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
+          path: vcpkg
+          fetch-depth: 1
+
+      - name: Bootstrap vcpkg
+        working-directory: vcpkg
+        run: .\bootstrap-vcpkg.bat -disableMetrics
+
+      # Qt 预编译包走官方在线仓库的公开 7z 直链，不需要 Qt 账号登录。
+      # qtbase 含 Core/Gui/Widgets/Network；qtsvg 单独下载。
+      - name: Install Qt ${{ env.QT_VERSION }} (msvc2022_64)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:QT_ROOT | Out-Null
+          $suffix = 'Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64'
+          $archives = @(
+            "qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z",
+            "qtsvg-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z"
+          )
+          foreach ($archive in $archives) {
+            $url = "$env:QT_BASE_URL/$($env:QT_ARCHIVE_STAMP)$archive"
+            $out = Join-Path $env:RUNNER_TEMP $archive
+            Write-Host "Downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile $out -MaximumRetryCount 5 -RetryIntervalSec 3
+            7z x $out "-o$env:QT_ROOT" -y | Out-Null
+          }
+          & "$env:QT_ROOT/bin/qmake.exe" -v
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure (debug, Qt + vcpkg)
+        run: cmake --preset debug
+
+      - name: Build (debug)
+        run: cmake --build --preset debug
+
+      - name: Test (debug)
+        run: ctest --preset debug --output-on-failure
+
+      - name: Smoke test qft-cli
+        shell: pwsh
+        run: |
+          & ./build/debug/apps/cli/qft-cli.exe --version
+          if ($LASTEXITCODE -ne 0) { throw 'qft-cli --version failed' }
+
+      # 无 Qt 链路：保证 core + cli + 测试在不装 Qt 的机器上也能构建。
+      - name: Configure (core-only, no Qt)
+        env:
+          QT_ROOT: ''
+        run: cmake --preset core-only
+
+      - name: Build (core-only)
+        run: cmake --build --preset core-only
+
+      - name: Test (core-only)
+        run: ctest --preset core-only --output-on-failure

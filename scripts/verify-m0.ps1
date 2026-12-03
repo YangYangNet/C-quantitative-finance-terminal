@@ -79,12 +79,22 @@ if ($env:QFT_QT_ROOT)    { $env:QT_ROOT    = $env:QFT_QT_ROOT }    else { $env:Q
 if ($env:QFT_VCPKG_ROOT) { $env:VCPKG_ROOT = $env:QFT_VCPKG_ROOT } else { $env:VCPKG_ROOT = 'D:/Visual Studio/vcpkg' }
 if (Test-Path 'D:/Tools/Ninja/ninja.exe') { $env:PATH = 'D:\Tools\Ninja;' + $env:PATH }
 
+# vcpkg.json 的 builtin-baseline 需要 git checkout 才能解析。二进制分发版 vcpkg
+# （无 .git）无法解析 baseline；若本机已有 vcpkg_installed 缓存，跳过 manifest
+# install 即可继续验证，baseline 不会被解析。干净环境请装 git 版 vcpkg 并设
+# QFT_VCPKG_ROOT 指向它，让 CMake 正常按 baseline 装依赖（CI 就是这么做的）。
+$extraConfigureArgs = @()
+if (-not (Test-Path (Join-Path $env:VCPKG_ROOT '.git'))) {
+    $extraConfigureArgs = @('-DVCPKG_MANIFEST_INSTALL=OFF')
+    Write-Host "    ! 二进制版 vcpkg：跳过 manifest install，复用已装依赖。要按 baseline 全新安装请切 git 版 vcpkg。" -ForegroundColor Yellow
+}
+
 Write-Host "    cl=$((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)" -ForegroundColor DarkGray
 if (-not $env:INCLUDE -or -not $env:LIB) { throw 'MSVC 环境初始化失败：INCLUDE/LIB 未设置。' }
 
 Set-Location $ProjectDir
 
-Invoke-Step 'cmake --preset debug' { cmake --preset debug }
+Invoke-Step 'cmake --preset debug' { cmake --preset debug @extraConfigureArgs }
 Invoke-Step 'cmake --build --preset debug' { cmake --build --preset debug }
 Invoke-Step 'ctest --preset debug' { ctest --preset debug }
 
