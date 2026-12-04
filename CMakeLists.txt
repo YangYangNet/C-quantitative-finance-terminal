@@ -96,13 +96,14 @@ elseif(TARGET duckdb::duckdb_static)
 endif()
 
 if(QFT_BUILD_DESKTOP)
-    find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg Concurrent)
 endif()
 
 # ---------------------------------------------------------------------------
 # Build targets
 # ---------------------------------------------------------------------------
 add_subdirectory(libs/core)
+add_subdirectory(libs/indicators)
 add_subdirectory(storage)
 if(QFT_BUILD_DESKTOP)
     add_subdirectory(apps/desktop)
@@ -119,7 +120,7 @@ endif()
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
 
-set(_qft_install_targets qft_cli qft_core qft_storage)
+set(_qft_install_targets qft_cli qft_core qft_indicators qft_storage)
 if(QFT_BUILD_DESKTOP)
     list(APPEND _qft_install_targets qfterm)
 endif()
@@ -129,6 +130,7 @@ install(TARGETS ${_qft_install_targets}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY libs/indicators/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY storage/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/generated/qft/core/version.hpp"
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qft/core)

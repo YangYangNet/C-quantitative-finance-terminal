@@ -17,6 +17,15 @@ add_executable(qft_core_tests
 target_link_libraries(qft_core_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_core_tests)
 
+add_executable(qft_chart_math_tests test_chart_math.cpp)
+target_include_directories(qft_chart_math_tests PRIVATE "${CMAKE_SOURCE_DIR}/apps/desktop")
+target_link_libraries(qft_chart_math_tests PRIVATE GTest::gtest GTest::gtest_main)
+gtest_discover_tests(qft_chart_math_tests)
+
+add_executable(qft_indicators_tests test_indicators.cpp)
+target_link_libraries(qft_indicators_tests PRIVATE qft_indicators GTest::gtest GTest::gtest_main)
+gtest_discover_tests(qft_indicators_tests)
+
 add_executable(qft_storage_tests test_storage.cpp)
 target_link_libraries(qft_storage_tests PRIVATE qft_storage GTest::gtest GTest::gtest_main)
 # 测试要自己造带重复行的 Parquet 源文件，直接用同一套 DuckDB 导入目标，避免 ABI 混搭。
