@@ -3,6 +3,7 @@
 #include <qft/core/result.hpp>
 #include <qft/core/version.hpp>
 #include <qft/engine/engine.hpp>
+#include <qft/engine/report.hpp>
 #include <qft/storage/bar_store.hpp>
 #include <qft/storage/dataset.hpp>
 #include <qft/storage/replay_feed.hpp>
@@ -53,7 +54,8 @@ void print_usage() {
             << "                      [--data-dir <dir>]  (只计时，不打印每行)\n"
             << "  qft-cli backtest --tf <tf> --symbol <S> [--exchange <X>] [--data-dir <dir>]\n"
             << "                   [--fast <n>] [--slow <n>] [--cash <yuan>] [--fee <rate>]\n"
-            << "                   [--out <equity.csv>]  (双均线 → equity 曲线)\n";
+            << "                   [--out <equity.csv>] [--report <metrics.json>]\n"
+            << "                   [--html <equity.html>]  (双均线 → equity 曲线 + 绩效指标)\n";
 }
 
 // 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
@@ -543,14 +545,22 @@ int run_backtest(const std::vector<std::string>& args) {
     return qft::core::Decimal::from_raw(raw).to_string(2);
   };
 
+  const auto metrics = qft::engine::compute_metrics(result, config.initial_cash_raw);
   std::cout << "BACKTEST symbol=" << feed_options.symbol << " tf=" << feed_options.timeframe
-            << " bars=" << result.bars_processed << " trades=" << result.trades.size()
+            << " bars=" << result.bars_processed << " trades=" << metrics.trade_count
             << " initial=" << money(config.initial_cash_raw)
             << " final=" << money(result.final_equity_raw)
-            << " max_drawdown=" << result.max_drawdown << '\n';
+            << " total_return=" << metrics.total_return << " cagr=" << metrics.cagr
+            << " max_drawdown=" << metrics.max_drawdown
+            << " win_rate=" << metrics.win_rate << '\n';
   if (result.arithmetic_saturated) {
-    std::cerr << "警告：定点权益接近 int64 上限，已停止开新仓；结果仅供流程验证，"
-                 "不代表真实收益。请降低 --cash 或缩短区间。\n";
+    std::cerr << "警告：第 " << result.termination_bar << " 根 ("
+              << qft::storage::format_timestamp_ns(result.termination_ts)
+              << ") 因定点溢出终止；仅回测了 " << result.bars_processed << " 根，"
+              << "结果仅供流程验证，不代表真实收益。请降低 --cash 或缩短区间。\n";
+  }
+  if (result.invalid_bars > 0) {
+    std::cerr << "提示：" << result.invalid_bars << " 根 bar 价格非法(<=0)，未撮合、按上一有效价盯市。\n";
   }
 
   if (const auto out = option_value(args, "--out")) {
@@ -565,6 +575,20 @@ int run_backtest(const std::vector<std::string>& args) {
           << point.position << '\n';
     }
     std::cout << "equity 曲线已写入 " << *out << " (" << result.equity_curve.size() << " 行)\n";
+  }
+  if (const auto report = option_value(args, "--report")) {
+    if (!qft::engine::write_metrics_json(metrics, *report)) {
+      std::cerr << "无法写入 --report: " << *report << '\n';
+      return 2;
+    }
+    std::cout << "绩效报告已写入 " << *report << '\n';
+  }
+  if (const auto html = option_value(args, "--html")) {
+    if (!qft::engine::write_equity_html(result, *html)) {
+      std::cerr << "无法写入 --html: " << *html << '\n';
+      return 2;
+    }
+    std::cout << "equity 曲线 HTML 已写入 " << *html << '\n';
   }
   return 0;
 }

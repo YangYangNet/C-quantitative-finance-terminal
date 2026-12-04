@@ -1,5 +1,6 @@
 add_library(qft_engine STATIC
     src/engine.cpp
+    src/report.cpp
 )
 
 target_include_directories(qft_engine PUBLIC
