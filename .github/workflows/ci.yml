@@ -18,6 +18,10 @@ jobs:
     env:
       VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache/binary
       VCPKG_DOWNLOADS: ${{ github.workspace }}/.vcpkg-cache/downloads
+      # DuckDB 源码目录很深；仓库嵌套路径 + build/debug/vcpkg_installed 会把 obj
+      # 路径推过 Windows MAX_PATH(260)。把 vcpkg 构建树挪到短路径，缓存 miss
+      # 时从源码构建也不会再触发 cl.exe C1083 'Cannot open compiler generated file'。
+      VCPKG_INSTALLED_DIR: C:/vcpkg-inst
 
     steps:
       - name: Checkout repository
@@ -30,6 +34,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_INSTALLED_DIR | Out-Null
 
       - name: Verify vcpkg baseline matches workflow pin
         shell: pwsh
@@ -111,7 +116,7 @@ jobs:
       - name: Configure / Build / Test (debug)
         shell: pwsh
         run: |
-          cmake --preset debug
+          cmake --preset debug "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
           if ($LASTEXITCODE -ne 0) {
             # 把关键错误行以 ::error:: 输出到 annotation，便于在无日志下载权限时诊断。
             $log = 'build/debug/vcpkg-manifest-install.log'
@@ -138,7 +143,7 @@ jobs:
         shell: pwsh
         run: |
           $env:QT_ROOT = ''
-          cmake --preset core-only
+          cmake --preset core-only "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
           if ($LASTEXITCODE -ne 0) { throw 'core-only configure failed' }
           cmake --build --preset core-only
           if ($LASTEXITCODE -ne 0) { throw 'core-only build failed' }
