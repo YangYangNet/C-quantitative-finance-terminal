@@ -47,6 +47,18 @@ TEST(Decimal, MultiplyByRatio) {
   EXPECT_EQ(Decimal::parse("10.00")->mul_ratio(0.015).to_string(2), "0.15");
 }
 
+// 回归：raw 已带 1e-8 标度，旧实现再乘 ratio*1e8 放大 1e16 倍后饱和，
+// 任何 > 922 元的金额乘比率都会错成 922.33720369。
+TEST(Decimal, MulRatioDoesNotSaturateOnLargeAmounts) {
+  EXPECT_EQ(Decimal::parse("93796.35")->mul_ratio(1.0002).to_string(8), "93815.10927000");
+  EXPECT_EQ(Decimal::parse("100.00")->mul_ratio(0.0005).to_string(8), "0.05000000");
+  EXPECT_EQ(Decimal::parse("100.00")->mul_ratio(0.01).to_string(8), "1.00000000");
+  EXPECT_EQ(Decimal::parse("115.112")->mul_ratio(0.0005).to_string(8), "0.05755600");
+  // 仍保留饱和语义：极端比率超出 int64 时裁剪，不回绕。
+  EXPECT_EQ(Decimal::parse("100.00")->mul_ratio(1e18).raw(),
+            std::numeric_limits<std::int64_t>::max());
+}
+
 TEST(Decimal, NegateMinSaturatesWithDocumentedSignFlip) {
   // 饱和语义：-INT64_MIN = +2^63 超出范围，饱和到 max（负→正是预期行为）。
   const auto minimum = Decimal::from_raw(std::numeric_limits<std::int64_t>::min());
