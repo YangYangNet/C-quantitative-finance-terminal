@@ -76,23 +76,28 @@ Write-Host '==> 初始化 MSVC x64 环境' -ForegroundColor Cyan
 Initialize-MsvcEnvironment
 
 if ($env:QFT_QT_ROOT)    { $env:QT_ROOT    = $env:QFT_QT_ROOT }    else { $env:QT_ROOT    = 'D:/Qt/6.12.1/msvc2022_64' }
-if ($env:QFT_VCPKG_ROOT) { $env:VCPKG_ROOT = $env:QFT_VCPKG_ROOT } else { $env:VCPKG_ROOT = 'D:/Visual Studio/vcpkg' }
+# DuckDB 必须来自同一套 vcpkg（Debug/Release 双份）。本机那套在 D:/Tools/vcpkg，
+# baseline 与 vcpkg.json 一致；旧的 D:/Visual Studio/vcpkg 只有部分依赖、不含 duckdb。
+if ($env:QFT_VCPKG_ROOT) { $env:VCPKG_ROOT = $env:QFT_VCPKG_ROOT } else { $env:VCPKG_ROOT = 'D:/Tools/vcpkg' }
 if (Test-Path 'D:/Tools/Ninja/ninja.exe') { $env:PATH = 'D:\Tools\Ninja;' + $env:PATH }
 
-# vcpkg.json 的 builtin-baseline 需要 git checkout 才能解析。二进制分发版 vcpkg
-# （无 .git）无法解析 baseline；若本机已有 vcpkg_installed 缓存，跳过 manifest
-# install 即可继续验证，baseline 不会被解析。干净环境请装 git 版 vcpkg 并设
-# QFT_VCPKG_ROOT 指向它，让 CMake 正常按 baseline 装依赖（CI 就是这么做的）。
+# 本机默认复用 D:/Tools/vcpkg/installed 里同一 baseline 的预装库：duckdb 同时有
+# Debug/Release 两套，fmt/spdlog/tomlplusplus/gtest 也都在同一棵树里。manifest 模式
+# 会把安装目录改到 build/<preset>/vcpkg_installed 并重新构建 duckdb（30–60 分钟），
+# 因此这里显式关闭；CI 仍按 baseline 走 manifest 全新安装。
+# 想在本机验证 manifest 可复现性，设 $env:QFT_VCPKG_MANIFEST='ON'。
 #
-# 关键：显式传 ON/OFF，不能依赖默认值。否则 CMakeCache 里残留的 OFF 会让切到
-# git 版 vcpkg 后仍不安装依赖、不校验 baseline，且必须手动删 build 才能恢复。
-$extraConfigureArgs = @()
-if (Test-Path (Join-Path $env:VCPKG_ROOT '.git')) {
-    $extraConfigureArgs = @('-DVCPKG_MANIFEST_INSTALL=ON')
-    Write-Host '    git 版 vcpkg：强制启用 manifest install，按 baseline 校验依赖。' -ForegroundColor DarkGray
+# 关键：显式传 ON/OFF，不能依赖 CMakeCache 里的残留值。切模式时若报依赖找不到，
+# 删除 build/<preset>/CMakeCache.txt 后重新 configure。
+$extraConfigureArgs = @('-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_MANIFEST_INSTALL=OFF')
+if ($env:QFT_VCPKG_MANIFEST -eq 'ON') {
+    if (-not (Test-Path (Join-Path $env:VCPKG_ROOT '.git'))) {
+        throw 'manifest 模式需要 git 版 vcpkg（带 .git 才能解析 builtin-baseline）。'
+    }
+    $extraConfigureArgs = @('-DVCPKG_MANIFEST_MODE=ON', '-DVCPKG_MANIFEST_INSTALL=ON')
+    Write-Host '    manifest 模式：按 vcpkg.json baseline 全新安装依赖（首次 duckdb 较慢）。' -ForegroundColor DarkGray
 } else {
-    $extraConfigureArgs = @('-DVCPKG_MANIFEST_INSTALL=OFF')
-    Write-Host '    ! 二进制版 vcpkg：跳过 manifest install，复用已装依赖。要按 baseline 全新安装请切 git 版 vcpkg。' -ForegroundColor Yellow
+    Write-Host '    复用 vcpkg 全局已装依赖：duckdb Debug/Release 双配置，避免 ABI 混搭。' -ForegroundColor DarkGray
 }
 
 Write-Host "    cl=$((Get-Command cl.exe -ErrorAction SilentlyContinue).Source)" -ForegroundColor DarkGray
@@ -115,10 +120,18 @@ Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n==> 增量构建测试（touch main.cpp -> rebuild）" -ForegroundColor Cyan
 $main = Join-Path $ProjectDir 'apps\desktop\main.cpp'
-(Get-Item $main).LastWriteTime = Get-Date
+# 先做一次不计时的预热：configure 后的首次重编还要生成 dyndep/PCH，
+# 那不是稳态增量构建。显式递增 mtime，避免 NTFS 时间分辨率导致 Ninja 看不到变化。
+$item = Get-Item $main
+$item.LastWriteTime = $item.LastWriteTime.AddSeconds(1)
+cmake --build --preset debug | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "预热构建失败（exit $LASTEXITCODE）" }
+$item = Get-Item $main
+$item.LastWriteTime = $item.LastWriteTime.AddSeconds(1)
 $sw = [Diagnostics.Stopwatch]::StartNew()
 cmake --build --preset debug | Out-Null
 $sw.Stop()
+if ($LASTEXITCODE -ne 0) { throw "增量构建失败（exit $LASTEXITCODE）" }
 $secs = $sw.Elapsed.TotalSeconds
 $color = if ($secs -lt 5) { 'Green' } else { 'Yellow' }
 Write-Host ("    增量构建耗时：{0:N2}s" -f $secs) -ForegroundColor $color

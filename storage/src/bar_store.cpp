@@ -214,6 +214,94 @@ std::string path_list_sql(const std::vector<std::filesystem::path>& files) {
   return result;
 }
 
+// CSV 与 Parquet 导入共用这一段：跨文件 anti-join 去重 -> 写 staging -> 原子提交。
+// source_sql 必须输出 bars schema 的 12 列 + year（BIGINT），不输出 Hive 分区列。
+Result<ImportStats> commit_normalized(duckdb::Connection& connection,
+                                      const ImportOptions& options,
+                                      const std::string& source_sql,
+                                      const std::filesystem::path& parquet_dir,
+                                      ImportStats stats) {
+  const auto existing_files =
+      list_bar_files(options.data_root, options.timeframe, options.exchange);
+  std::string effective_source = "SELECT * FROM (" + source_sql + ") n";
+  if (!existing_files.empty()) {
+    const auto existing_view = run_sql(
+        connection, "CREATE TEMP TABLE existing AS SELECT DISTINCT symbol, ts FROM read_parquet(" +
+                        path_list_sql(existing_files) + ", hive_partitioning=true)");
+    if (!existing_view.ok()) return Result<ImportStats>::fail(existing_view.error("读取已有分区去重失败"));
+
+    const auto skipped = run_sql(
+        connection,
+        "SELECT count(*) FROM (" + source_sql + ") n WHERE EXISTS "
+        "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)");
+    if (!skipped.ok()) return Result<ImportStats>::fail(skipped.error("统计已有重复行失败"));
+    stats.duplicates += skipped.result->GetValue<std::int64_t>(0, 0);
+    effective_source =
+        "SELECT n.* FROM (" + source_sql + ") n WHERE NOT EXISTS "
+        "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)";
+  }
+
+  const auto remaining = run_sql(connection, "SELECT count(*) FROM (" + effective_source + ")");
+  if (!remaining.ok()) return Result<ImportStats>::fail(remaining.error("统计待写行失败"));
+  const std::int64_t to_write = remaining.result->GetValue<std::int64_t>(0, 0);
+  stats.rows = to_write;  // 实际写入行数（重复导入时为 0）
+  if (to_write == 0) return Result<ImportStats>::ok(std::move(stats));
+
+  const std::string copy_sql =
+      "COPY (SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, "
+      "turnover, open_interest, bar_index, " +
+      sql_literal(options.timeframe) + " AS tf, " + sql_literal(options.exchange) +
+      " AS exchange, CAST(year AS VARCHAR) AS year FROM (" + effective_source +
+      ") ORDER BY ts, symbol) TO " + sql_path(parquet_dir) +
+      " (FORMAT PARQUET, PARTITION_BY (tf, exchange, year), COMPRESSION ZSTD)";
+  auto copied = run_sql(connection, copy_sql);
+  if (!copied.ok()) return Result<ImportStats>::fail(copied.error("写出 Parquet 失败"));
+
+  std::error_code ec;
+  std::vector<std::filesystem::path> candidates;
+  std::filesystem::recursive_directory_iterator it(parquet_dir, ec), end;
+  while (!ec && it != end) {
+    if (it->is_regular_file(ec) && it->path().extension() == ".parquet") {
+      candidates.push_back(it->path());
+    }
+    it.increment(ec);
+  }
+  if (ec) {
+    return Result<ImportStats>::fail(
+        make_error(Status::data_dir_not_writable, "扫描 staging Parquet 失败：" + ec.message()));
+  }
+  std::sort(candidates.begin(), candidates.end());
+
+  const auto bars_root = options.data_root / "bars";
+  std::size_t part = 0;
+  for (const auto& source : candidates) {
+    const auto relative = std::filesystem::relative(source, parquet_dir, ec);
+    if (ec) {
+      return Result<ImportStats>::fail(
+          make_error(Status::internal_error, "计算相对路径失败：" + ec.message()));
+    }
+    const auto destination_dir = bars_root / relative.parent_path();
+    std::filesystem::create_directories(destination_dir, ec);
+    if (ec) {
+      return Result<ImportStats>::fail(
+          make_error(Status::data_dir_not_writable, "创建分区目录失败：" + ec.message()));
+    }
+    std::filesystem::path destination;
+    do {
+      std::ostringstream name;
+      name << "part-" << std::setw(6) << std::setfill('0') << ++part << ".parquet";
+      destination = destination_dir / name.str();
+    } while (std::filesystem::exists(destination, ec));
+    std::filesystem::rename(source, destination, ec);
+    if (ec) {
+      return Result<ImportStats>::fail(
+          make_error(Status::data_dir_not_writable, "提交 Parquet 失败：" + ec.message()));
+    }
+    stats.written.push_back(destination);
+  }
+  return Result<ImportStats>::ok(std::move(stats));
+}
+
 }  // namespace
 
 Result<TimestampNs> parse_timestamp_ns(std::string_view text) {
@@ -496,111 +584,92 @@ Result<ImportStats> import_bars_csv(const ImportOptions& options) {
       return Result<ImportStats>::fail(created.error("建立 CSV 临时表失败"));
     }
 
-    // 跨文件幂等：把目标分区已有 parquet 的 (symbol, ts) 作为 anti-join 来源，
-    // 与本次 normalized 做 NOT EXISTS，重复行不写出、计入 duplicates。
-    const auto existing_files =
-        list_bar_files(options.data_root, options.timeframe, options.exchange);
-    std::string source_sql = "SELECT * FROM normalized";
-    if (!existing_files.empty()) {
-      const auto existing_view = run_sql(
-          connection, "CREATE TEMP TABLE existing AS SELECT DISTINCT symbol, ts FROM read_parquet(" +
-                          path_list_sql(existing_files) + ", hive_partitioning=true)");
-      if (!existing_view.ok()) {
-        cleanup();
-        return Result<ImportStats>::fail(existing_view.error("读取已有分区去重失败"));
-      }
-      const auto skipped = run_sql(
-          connection,
-          "SELECT count(*) FROM normalized n WHERE EXISTS "
-          "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)");
-      if (!skipped.ok()) {
-        cleanup();
-        return Result<ImportStats>::fail(skipped.error("统计已有重复行失败"));
-      }
-      stats.duplicates += skipped.result->GetValue<std::int64_t>(0, 0);
-      source_sql =
-          "SELECT n.* FROM normalized n WHERE NOT EXISTS "
-          "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)";
-    }
-
-    // anti-join 后可能一行都不剩（重复导入同一文件），此时不写空 parquet。
-    const auto remaining = run_sql(connection, "SELECT count(*) FROM (" + source_sql + ")");
-    if (!remaining.ok()) {
-      cleanup();
-      return Result<ImportStats>::fail(remaining.error("统计待写行失败"));
-    }
-    const std::int64_t to_write = remaining.result->GetValue<std::int64_t>(0, 0);
-    stats.rows = to_write;  // 实际写入行数（重复导入时为 0）
-    if (to_write == 0) {
-      cleanup();
-      return Result<ImportStats>::ok(std::move(stats));
-    }
-
-    const std::string copy_sql =
-        "COPY (SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, "
-        "turnover, open_interest, bar_index, " +
-        sql_literal(options.timeframe) + " AS tf, " + sql_literal(options.exchange) +
-        " AS exchange, CAST(year AS VARCHAR) AS year FROM (" + source_sql +
-        ") ORDER BY ts, symbol) TO " + sql_path(parquet_dir) +
-        " (FORMAT PARQUET, PARTITION_BY (tf, exchange, year), COMPRESSION ZSTD)";
-    auto copied = run_sql(connection, copy_sql);
-    if (!copied.ok()) {
-      cleanup();
-      return Result<ImportStats>::fail(copied.error("写出 Parquet 失败"));
-    }
+    auto committed = commit_normalized(connection, options, "SELECT * FROM normalized",
+                                       parquet_dir, std::move(stats));
+    cleanup();
+    if (!committed) return Result<ImportStats>::fail(committed.error());
+    return Result<ImportStats>::ok(std::move(*committed));
   } catch (const std::exception& error) {
     cleanup();
     return Result<ImportStats>::fail(
         make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));
   }
+}
 
-  std::vector<std::filesystem::path> candidates;
-  std::filesystem::recursive_directory_iterator it(parquet_dir, ec), end;
-  while (!ec && it != end) {
-    if (it->is_regular_file(ec) && it->path().extension() == ".parquet") {
-      candidates.push_back(it->path());
-    }
-    it.increment(ec);
+Result<ImportStats> import_bars_parquet(const ParquetImportOptions& options) {
+  const auto tf_ns = timeframe_ns(options.timeframe);
+  if (!tf_ns) return Result<ImportStats>::fail(tf_ns.error());
+
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(options.parquet_file, ec)) {
+    return Result<ImportStats>::fail(make_error(
+        Status::data_dir_not_writable, "Parquet 不存在：" + options.parquet_file.string()));
   }
+
+  const auto staging = options.data_root / "staging" / staging_suffix();
+  const auto parquet_dir = staging / "parquet";
+  std::filesystem::create_directories(parquet_dir, ec);
   if (ec) {
+    return Result<ImportStats>::fail(
+        make_error(Status::data_dir_not_writable, "无法创建 staging 目录：" + ec.message()));
+  }
+  const auto cleanup = [&staging]() {
+    std::error_code cleanup_ec;
+    std::filesystem::remove_all(staging, cleanup_ec);
+  };
+
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection connection(db);
+
+    // 显式选 bars schema 的 12 列：源文件的 Hive 分区列（tf/exchange/year）一律忽略，
+    // 避免把导出文件拷回数据湖后 replay 出现重复 bar。
+    const std::string source_sql =
+        "SELECT CAST(ts AS BIGINT) AS ts, "
+        "CAST(COALESCE(close_ts, ts + " + std::to_string(*tf_ns) + ") AS BIGINT) AS close_ts, "
+        "CAST(symbol AS VARCHAR) AS symbol, "
+        "CAST(open AS BIGINT) AS open, CAST(high AS BIGINT) AS high, "
+        "CAST(low AS BIGINT) AS low, CAST(close AS BIGINT) AS close, "
+        "CAST(COALESCE(settlement, 0) AS BIGINT) AS settlement, "
+        "CAST(COALESCE(volume, 0) AS BIGINT) AS volume, "
+        "CAST(COALESCE(turnover, 0) AS BIGINT) AS turnover, "
+        "CAST(COALESCE(open_interest, 0) AS BIGINT) AS open_interest, "
+        "CAST(COALESCE(bar_index, 0) AS INTEGER) AS bar_index, "
+        "CAST(strftime(to_timestamp(ts / 1000000000.0), '%Y') AS BIGINT) AS year "
+        "FROM read_parquet(" + sql_path(options.parquet_file) + ", hive_partitioning=true)";
+    auto created = run_sql(connection, "CREATE TEMP TABLE normalized AS " + source_sql);
+    if (!created.ok()) {
+      cleanup();
+      return Result<ImportStats>::fail(created.error("读取 Parquet schema 失败"));
+    }
+    const auto checked = run_sql(
+        connection,
+        "SELECT count(*) FROM normalized WHERE ts IS NULL OR symbol IS NULL OR open IS NULL "
+        "OR high IS NULL OR low IS NULL OR close IS NULL OR high < low");
+    if (!checked.ok()) {
+      cleanup();
+      return Result<ImportStats>::fail(checked.error("校验 Parquet 行失败"));
+    }
+    if (checked.result->GetValue<std::int64_t>(0, 0) != 0) {
+      cleanup();
+      return Result<ImportStats>::fail(make_error(
+          Status::numeric_parse_error, "Parquet 含空值或 high < low 的行，拒绝导入"));
+    }
+
+    ImportOptions lake;
+    lake.data_root = options.data_root;
+    lake.timeframe = options.timeframe;
+    lake.exchange = options.exchange;
+    auto committed = commit_normalized(connection, lake, "SELECT * FROM normalized", parquet_dir,
+                                       ImportStats{});
+    cleanup();
+    if (!committed) return Result<ImportStats>::fail(committed.error());
+    return Result<ImportStats>::ok(std::move(*committed));
+  } catch (const std::exception& error) {
     cleanup();
     return Result<ImportStats>::fail(
-        make_error(Status::data_dir_not_writable, "扫描 staging Parquet 失败：" + ec.message()));
+        make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));
   }
-  std::sort(candidates.begin(), candidates.end());
-
-  const auto bars_root = options.data_root / "bars";
-  std::size_t part = 0;
-  for (const auto& source : candidates) {
-    const auto relative = std::filesystem::relative(source, parquet_dir, ec);
-    if (ec) {
-      cleanup();
-      return Result<ImportStats>::fail(
-          make_error(Status::internal_error, "计算相对路径失败：" + ec.message()));
-    }
-    const auto destination_dir = bars_root / relative.parent_path();
-    std::filesystem::create_directories(destination_dir, ec);
-    if (ec) {
-      cleanup();
-      return Result<ImportStats>::fail(
-          make_error(Status::data_dir_not_writable, "创建分区目录失败：" + ec.message()));
-    }
-    std::filesystem::path destination;
-    do {
-      std::ostringstream name;
-      name << "part-" << std::setw(6) << std::setfill('0') << ++part << ".parquet";
-      destination = destination_dir / name.str();
-    } while (std::filesystem::exists(destination, ec));
-    std::filesystem::rename(source, destination, ec);
-    if (ec) {
-      cleanup();
-      return Result<ImportStats>::fail(
-          make_error(Status::data_dir_not_writable, "提交 Parquet 失败：" + ec.message()));
-    }
-    stats.written.push_back(destination);
-  }
-  cleanup();
-  return Result<ImportStats>::ok(std::move(stats));
 }
 
 std::vector<std::filesystem::path> list_bar_files(const std::filesystem::path& data_root,

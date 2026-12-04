@@ -5,6 +5,7 @@
 #include <qft/storage/bar_store.hpp>
 #include <qft/storage/dataset.hpp>
 #include <qft/storage/replay_feed.hpp>
+#include <qft/storage/reference_data.hpp>
 
 #include <algorithm>
 #include <charconv>
@@ -28,14 +29,21 @@ void print_usage() {
             << "  qft-cli --version\n"
             << "  qft-cli config check [--file <path>]\n"
             << "  qft-cli config init  [--file <path>] [--force]\n"
-            << "  qft-cli import csv --file <csv> --tf <tf> --exchange <X> [--data-dir <dir>]\n"
+            << "  qft-cli import csv     --file <csv> --tf <tf> --exchange <X> [--data-dir <dir>]\n"
+            << "  qft-cli import parquet --file <parquet> --tf <tf> --exchange <X> [--data-dir <dir>]\n"
             << "  qft-cli verify --dataset bars --tf <tf> [--exchange <X>] [--symbol <S>]\n"
             << "                 [--data-dir <dir>] [--expect-rows <n>] [--from <ts>] [--to <ts>]\n"
             << "  qft-cli replay --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
             << "                 [--data-dir <dir>] [--limit <n>]  (默认 5，0 = 全部)\n"
             << "  qft-cli snapshot --data-dir <dir> [--tf <tf>]   (数据集快照 ID)\n"
             << "  qft-cli export --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
-            << "                 [--data-dir <dir>] --out <file.parquet> [--from <ts>] [--to <ts>]\n";
+            << "                 [--data-dir <dir>] --out <file.parquet> [--from <ts>] [--to <ts>]\n"
+            << "  qft-cli reference import --kind instruments|calendar|actions --file <csv>\n"
+            << "                 [--data-dir <dir>]     (写入 data_root/reference/ 全量快照)\n"
+            << "  qft-cli reference show --kind instruments|calendar|actions [--data-dir <dir>]\n"
+            << "                 [--exchange <X>] [--symbol <S>]\n"
+            << "  qft-cli calendar check --date YYYY-MM-DD [--exchange <X>] [--data-dir <dir>]\n"
+            << "  qft-cli action factor --symbol <S> --as-of YYYY-MM-DD [--data-dir <dir>]\n";
 }
 
 // 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
@@ -91,7 +99,38 @@ int parse_int_option(const std::optional<std::string>& text, std::int64_t& out,
   return 0;
 }
 
+int run_import_parquet(const std::vector<std::string>& args) {
+  const auto file = option_file(args);
+  if (!file || file->empty()) {
+    std::cerr << "import parquet 需要 --file <parquet>\n";
+    return 2;
+  }
+  qft::storage::ParquetImportOptions options;
+  options.parquet_file = *file;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("SHFE");
+  if (options.timeframe.empty() || options.exchange.empty()) {
+    std::cerr << "--tf 与 --exchange 不能为空\n";
+    return 2;
+  }
+  const auto result = qft::storage::import_bars_parquet(options);
+  if (!result) return report_error(result.error());
+  std::cout << "导入完成：" << result->rows << " 行，重复跳过 " << result->duplicates
+            << " 行，文件 " << result->written.size() << " 个\n";
+  for (const auto& path : result->written) {
+    std::cout << "  " << path.generic_string() << "\n";
+  }
+  return 0;
+}
+
 int run_import(const std::vector<std::string>& args) {
+  if (args.size() < 2 || (args[1] != "csv" && args[1] != "parquet")) {
+    std::cerr << "用法：qft-cli import csv|parquet --file <path> [--tf <tf>] [--exchange <X>]\n";
+    return 2;
+  }
+  if (args[1] == "parquet") return run_import_parquet(args);
+
   const auto file = option_file(args);
   if (!file || file->empty()) {
     std::cerr << "import csv 需要 --file <csv>\n";
@@ -157,7 +196,7 @@ int run_verify(const std::vector<std::string>& args) {
             << "    空值：" << result->null_violations << "\n"
             << "    OHLC 越界：" << result->ohlc_violations << "\n"
             << "    重复 (symbol,ts)：" << result->duplicate_violations << "\n"
-            << "    缺口 (间隔>周期)：" << result->gap_violations << "\n";
+            << "    间隔>周期（仅报告，不参与判定）：" << result->gap_violations << "\n";
   return passed ? 0 : 1;
 }
 
@@ -247,6 +286,120 @@ int run_export(const std::vector<std::string>& args) {
   return 0;
 }
 
+bool parse_reference_kind(const std::string& text, qft::storage::ReferenceKind& kind) {
+  if (text == "instruments") {
+    kind = qft::storage::ReferenceKind::instruments;
+  } else if (text == "calendar" || text == "calendars") {
+    kind = qft::storage::ReferenceKind::calendars;
+  } else if (text == "actions" || text == "corporate_actions") {
+    kind = qft::storage::ReferenceKind::actions;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+int run_reference(const std::vector<std::string>& args) {
+  if (args.size() < 2 || (args[1] != "import" && args[1] != "show")) {
+    std::cerr << "用法：qft-cli reference import|show --kind <kind> ...\n";
+    return 2;
+  }
+  const auto kind_text = option_value(args, "--kind");
+  if (!kind_text || kind_text->empty()) {
+    std::cerr << "reference 需要 --kind instruments|calendar|actions\n";
+    return 2;
+  }
+  qft::storage::ReferenceKind kind{};
+  if (!parse_reference_kind(*kind_text, kind)) {
+    std::cerr << "未知 --kind：" << *kind_text << "\n";
+    return 2;
+  }
+  const auto data_root = resolve_data_dir(args);
+
+  if (args[1] == "import") {
+    const auto file = option_file(args);
+    if (!file || file->empty()) {
+      std::cerr << "reference import 需要 --file <csv>\n";
+      return 2;
+    }
+    const auto result = qft::storage::import_reference_csv(kind, *file, data_root);
+    if (!result) return report_error(result.error());
+    std::cout << "参考数据已写入：" << qft::storage::reference_file_name(kind) << "\n";
+    return 0;
+  }
+
+  const auto exchange = option_value(args, "--exchange").value_or("");
+  const auto symbol = option_value(args, "--symbol").value_or("");
+  switch (kind) {
+    case qft::storage::ReferenceKind::instruments: {
+      const auto rows = qft::storage::load_instruments(data_root);
+      if (!rows) return report_error(rows.error());
+      std::cout << "合约 " << rows->size() << " 条\n";
+      for (const auto& row : *rows) {
+        std::cout << "  " << row.symbol << ' ' << row.exchange << " x" << row.multiplier
+                  << " tick=" << row.tick_size << " " << row.valid_from << " ~ "
+                  << row.valid_to << "\n";
+      }
+      return 0;
+    }
+    case qft::storage::ReferenceKind::calendars: {
+      const auto rows = qft::storage::load_calendar(data_root, exchange);
+      if (!rows) return report_error(rows.error());
+      std::size_t trading = 0;
+      for (const auto& row : *rows) trading += row.is_trading_day ? 1U : 0U;
+      std::cout << "日历 " << rows->size() << " 条，交易日 " << trading << " 条\n";
+      return 0;
+    }
+    case qft::storage::ReferenceKind::actions: {
+      const auto rows = qft::storage::load_corporate_actions(data_root, symbol);
+      if (!rows) return report_error(rows.error());
+      std::cout << "公司行动 " << rows->size() << " 条\n";
+      for (const auto& row : *rows) {
+        std::cout << "  " << row.symbol << ' ' << row.ex_date << ' ' << row.kind
+                  << " value=" << row.value << " ratio=" << row.ratio << "\n";
+      }
+      return 0;
+    }
+  }
+  return 2;
+}
+
+int run_calendar(const std::vector<std::string>& args) {
+  if (args.size() < 2 || args[1] != "check") {
+    std::cerr << "用法：qft-cli calendar check --date YYYY-MM-DD [--exchange <X>]\n";
+    return 2;
+  }
+  const auto date = option_value(args, "--date");
+  if (!date || date->empty()) {
+    std::cerr << "calendar check 需要 --date YYYY-MM-DD\n";
+    return 2;
+  }
+  const auto exchange = option_value(args, "--exchange").value_or("SHFE");
+  const auto result = qft::storage::is_trading_day(resolve_data_dir(args), exchange, *date);
+  if (!result) return report_error(result.error());
+  std::cout << exchange << ' ' << *date << "：" << (*result ? "交易日" : "非交易日") << "\n";
+  return 0;
+}
+
+int run_action(const std::vector<std::string>& args) {
+  if (args.size() < 2 || args[1] != "factor") {
+    std::cerr << "用法：qft-cli action factor --symbol <S> --as-of YYYY-MM-DD\n";
+    return 2;
+  }
+  const auto symbol = option_value(args, "--symbol");
+  const auto as_of = option_value(args, "--as-of");
+  if (!symbol || symbol->empty() || !as_of || as_of->empty()) {
+    std::cerr << "action factor 需要 --symbol 与 --as-of YYYY-MM-DD\n";
+    return 2;
+  }
+  const auto result =
+      qft::storage::adjustment_info(resolve_data_dir(args), *symbol, *as_of);
+  if (!result) return report_error(result.error());
+  std::cout << *symbol << " 截至 " << *as_of << "：拆分因子=" << result->split_factor
+            << "，累计现金分红=" << result->cash_dividend << "\n";
+  return 0;
+}
+
 int run_config(const std::vector<std::string>& args) {
   if (args.size() < 2) {
     print_usage();
@@ -309,6 +462,9 @@ int main(int argc, char* argv[]) {
   if (args[0] == "replay") return run_replay(args);
   if (args[0] == "snapshot") return run_snapshot(args);
   if (args[0] == "export") return run_export(args);
+  if (args[0] == "reference") return run_reference(args);
+  if (args[0] == "calendar") return run_calendar(args);
+  if (args[0] == "action") return run_action(args);
 
   print_usage();
   return 2;

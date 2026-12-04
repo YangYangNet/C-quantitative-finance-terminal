@@ -60,11 +60,14 @@ struct BarVerification {
   std::int64_t null_violations = 0;       // 关键列空值
   std::int64_t ohlc_violations = 0;       // open / close 落在 [low, high] 之外
   std::int64_t duplicate_violations = 0;  // (symbol, ts) 重复行数
-  std::int64_t gap_violations = 0;        // 相邻 ts 间隔大于周期的行数
+  // 相邻 ts 间隔大于周期的行数。仅作报告指标：午休、夜盘断开、周末都会产生
+  // 这种间隔，按物理时钟判定会把真实数据误判为失败。等交易日历落地后，
+  // 再按交易时段做缺口判定；在此之前 ok() 不把它当异常。
+  std::int64_t gap_violations = 0;
 
   [[nodiscard]] bool ok(std::int64_t expect_rows = -1) const noexcept {
     if (rows <= 0 || high_low_violations != 0 || null_violations != 0 ||
-        ohlc_violations != 0 || duplicate_violations != 0 || gap_violations != 0) {
+        ohlc_violations != 0 || duplicate_violations != 0) {
       return false;
     }
     return expect_rows < 0 || rows == expect_rows;
@@ -82,8 +85,21 @@ struct BarVerification {
 // CSV 价格列是 1e-8 定点整数：3500.5 必须写成 350050000000。
 [[nodiscard]] qft::core::Result<ImportStats> import_bars_csv(const ImportOptions& options);
 
+struct ParquetImportOptions {
+  std::filesystem::path parquet_file;  // 外部 Parquet（bars schema 或本项目的导出文件）
+  std::filesystem::path data_root;
+  std::string timeframe = "1m";
+  std::string exchange = "SHFE";
+};
+
+// Parquet -> Hive 分区 Parquet：按 bars schema 显式选列，忽略源文件的 Hive 分区列；
+// 复用 CSV 导入的 staging + 跨文件 anti-join 幂等提交流程。
+[[nodiscard]] qft::core::Result<ImportStats> import_bars_parquet(
+    const ParquetImportOptions& options);
+
 // 用 DuckDB 对 Parquet 数据湖做只读质量校验：行数、时间范围、空值、
-// high>=low、open/close 落在 [low,high]、(symbol,ts) 重复、相邻 ts 缺口。
+// high>=low、open/close 落在 [low,high]、(symbol,ts) 重复；相邻 ts 间隔
+// 只作为 gap_violations 报告，不参与 ok() 判定（午休/夜盘/周末属正常）。
 [[nodiscard]] qft::core::Result<BarVerification> verify_bars(const VerifyOptions& options);
 
 // 返回匹配的数据文件（按路径排序）。

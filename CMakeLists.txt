@@ -47,6 +47,48 @@ if(NOT DuckDB_FOUND)
     find_package(duckdb CONFIG REQUIRED)
 endif()
 
+# ---------------------------------------------------------------------------
+# ABI guard: MSVC's /MD (Release) and /MDd (Debug) runtimes are not compatible
+# across a DLL boundary. A hand-written DuckDBConfig that only ships the
+# official Release duckdb.dll must never be used to build the Debug preset --
+# it silently links and then crashes inside ctest. vcpkg installs both
+# configurations, so require a configuration-specific imported location.
+# ---------------------------------------------------------------------------
+function(qft_assert_duckdb_config target_name)
+  if(NOT TARGET "${target_name}")
+    return()
+  endif()
+  get_target_property(_qft_imported "${target_name}" IMPORTED)
+  if(NOT _qft_imported)
+    return()  # built in-tree: no ABI ambiguity
+  endif()
+  string(TOUPPER "${CMAKE_BUILD_TYPE}" _qft_config)
+  get_target_property(_qft_location "${target_name}" IMPORTED_LOCATION_${_qft_config})
+  get_target_property(_qft_implib "${target_name}" IMPORTED_IMPLIB_${_qft_config})
+  if(NOT _qft_location AND NOT _qft_implib)
+    get_target_property(_qft_location "${target_name}" IMPORTED_LOCATION)
+    get_target_property(_qft_implib "${target_name}" IMPORTED_IMPLIB)
+    message(FATAL_ERROR
+      "DuckDB 目标 ${target_name} 没有 ${CMAKE_BUILD_TYPE} 专用库"
+      "（找到的只有：${_qft_location} ${_qft_implib}）。\n"
+      "MSVC 的 /MD 与 /MDd 不能混用：用只有 Release 的官方预编译 DLL 构建 Debug "
+      "会在运行时崩溃。请让 VCPKG_ROOT 指向包含 duckdb 的 vcpkg（本项目基线 "
+      "aa51188912cc6622d21fef9663697914f94e2855），删除 build/${CMAKE_BUILD_TYPE}"
+      " 的 CMakeCache.txt 后重新 configure；不要把 D:/DuckDB 之类的目录放进 "
+      "CMAKE_PREFIX_PATH。")
+  endif()
+endfunction()
+
+if(TARGET duckdb)
+  qft_assert_duckdb_config(duckdb)
+elseif(TARGET duckdb::duckdb)
+  qft_assert_duckdb_config(duckdb::duckdb)
+elseif(TARGET duckdb_static)
+  qft_assert_duckdb_config(duckdb_static)
+elseif(TARGET duckdb::duckdb_static)
+  qft_assert_duckdb_config(duckdb::duckdb_static)
+endif()
+
 if(QFT_BUILD_DESKTOP)
     find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets Network Svg)
 endif()

@@ -2,6 +2,7 @@ add_library(qft_storage STATIC
     src/bar_store.cpp
     src/replay_feed.cpp
     src/dataset.cpp
+    src/reference_data.cpp
 )
 
 target_include_directories(qft_storage PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

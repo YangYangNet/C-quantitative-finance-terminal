@@ -59,8 +59,14 @@ ctest --preset debug
 也可以运行 `powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1`，它会一次性完成
 配置、构建、测试、启动与增量构建耗时验收（目标 < 5s）。
 
-老机器若仍用二进制分发版 vcpkg，验收脚本会检测到并跳过 manifest install、复用已装依赖；
-要按 baseline 全新安装依赖，请 clone git 版 vcpkg 并设 `$env:QFT_VCPKG_ROOT` 指向它。
+验收脚本默认使用 git 版 vcpkg：`D:/Tools/vcpkg`（baseline 与 `vcpkg.json` 一致，
+全局 `installed/` 里 DuckDB 同时装有 Debug/Release 两套）。为避免本机重复编译
+DuckDB（30–60 分钟），脚本默认以 `VCPKG_MANIFEST_MODE=OFF` 复用这套已装依赖；CI
+仍按 baseline 走 manifest 全新安装。想在本机验证依赖可复现性，设
+`$env:QFT_VCPKG_MANIFEST='ON'`。其他机器请设 `$env:QFT_VCPKG_ROOT` 指向自己的
+git 版 vcpkg；二进制分发版（无 `.git`）无法解析 baseline，也无法提供 ABI 匹配的
+DuckDB Debug 库，旧路径 `D:/Visual Studio/vcpkg` 已不再作为默认。切换模式后若报
+依赖找不到，删除 `build/<preset>/CMakeCache.txt` 重新 configure。
 
 本机专属路径和临时验证 preset 放在不入库的 `CMakeUserPresets.json`。首次配置会由 vcpkg
 按 baseline 锁定版本安装依赖，需要几分钟；之后增量构建应低于 5 秒。
@@ -118,14 +124,30 @@ $qft = '.\build\debug\apps\cli\qft-cli.exe'
 & $qft replay --dataset bars --tf 1m --symbol rb2601 --limit 5 --data-dir D:\qfterm-data
 & $qft snapshot --tf 1m --exchange SHFE --data-dir D:\qfterm-data
 & $qft export --dataset bars --tf 1m --symbol rb2601 --data-dir D:\qfterm-data --out D:\out\rb2601.parquet
+# 把外部 Parquet（或上面的导出文件）导入数据湖，同样按 (symbol,ts) 幂等去重
+& $qft import parquet --file D:\out\rb2601.parquet --tf 1m --exchange SHFE --data-dir D:\qfterm-data-copy
 ```
 
 `verify` 由 DuckDB 只读查询 Parquet，报告行数、UTC 时间范围，以及四项质量异常的计数
 （均为 0 才通过）：`high < low`、关键列空值、`open/close` 越出 `[low,high]`、
-`(symbol,ts)` 重复、相邻 `ts` 间隔大于周期（缺口）。任一异常均返回非零退出码。
-也可以加 `--expect-rows 43200`、`--from`、`--to` 做精确验收。
+`(symbol,ts)` 重复。相邻 `ts` 间隔大于周期只作为 `gap_violations` **报告**，不参与
+通过判定——真实期货数据有午休、夜盘断开和周末，按物理时钟判缺口会误报；等交易日历
+落地后再按交易时段判定。也可以加 `--expect-rows 43200`、`--from`、`--to` 做精确验收。
 `replay` 走 `ReplayFeed` 端口，逐条按时间顺序吐出 `BarRow`；`--limit` 默认 5，
 显式写 `--limit 0` 表示全部，后续回测引擎复用同一接口。
+
+参考数据（M1）：三张全量快照写在 `data_root/reference/`，从 CSV 导入并原子替换。
+
+```powershell
+& $qft reference import --kind instruments --file D:\data\instruments.csv --data-dir D:\qfterm-data
+& $qft reference import --kind calendar    --file D:\data\calendar.csv    --data-dir D:\qfterm-data
+& $qft reference import --kind actions     --file D:\data\actions.csv     --data-dir D:\qfterm-data
+& $qft calendar check --date 2026-01-05 --exchange SHFE --data-dir D:\qfterm-data
+& $qft action factor --symbol rb2601 --as-of 2026-03-01 --data-dir D:\qfterm-data
+```
+
+合约表含 SCD2 的 `valid_from/valid_to`；日历表可按交易所/日期查交易日；公司行动表
+汇总截至指定日期的拆分因子与累计现金分红，供 M3 回测复权使用。
 
 `snapshot` 对数据湖做内容寻址快照：`snapshot_id` 是规范化 JSON（每个 parquet 的相对路径、
 行数、字节 SHA-256）的 SHA-256 前 12 位，同一批数据无论何时计算都得到同一个 id，
@@ -138,7 +160,10 @@ $qft = '.\build\debug\apps\cli\qft-cli.exe'
 Release 版 DuckDB（`/MD`），`std::string` 等 STL 对象跨 DLL 边界时布局不一致，会崩溃。
 本项目用 vcpkg manifest 按 `builtin-baseline` 锁定 DuckDB，vcpkg 会分别构建 debug 与
 release 两套库，CMake 按当前配置自动选择 ABI 一致的那套。**不要**手动把某个预编译
-DuckDB 目录写进 `CMAKE_PREFIX_PATH` 来混搭不同配置。CI 全程使用 vcpkg 版本，无此问题。
+DuckDB 目录写进 `CMAKE_PREFIX_PATH` 来混搭不同配置。CMake 现在会主动检查导入的
+DuckDB 目标是否带当前构建配置（Debug/Release）的专用库，缺少时直接配置失败并提示
+如何切换 vcpkg，不会再出现"Release 库被 Debug 悄悄链接、ctest 崩溃"的情况。CI 全程
+使用 vcpkg 版本，本机默认用 `D:/Tools/vcpkg`，两边一致。
 
 不装 Qt 也能构建 core + CLI + 测试：
 

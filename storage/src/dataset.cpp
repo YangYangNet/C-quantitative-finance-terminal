@@ -39,13 +39,22 @@ class Sha256 {
     }
   }
 
-  void update_file(const std::filesystem::path& path) {
+  Result<void> update_file(const std::filesystem::path& path) {
     std::ifstream in(path, std::ios::binary);
+    if (!in) {
+      return Result<void>::fail(
+          make_error(Status::data_dir_not_writable, "无法打开文件计算哈希：" + path.string()));
+    }
     std::array<char, 8192> chunk{};
     while (in) {
       in.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
       update(std::string_view{chunk.data(), static_cast<std::size_t>(in.gcount())});
     }
+    if (in.bad()) {
+      return Result<void>::fail(
+          make_error(Status::internal_error, "读取文件计算哈希失败：" + path.string()));
+    }
+    return Result<void>::ok();
   }
 
   std::string hex() {
@@ -157,6 +166,12 @@ std::string sql_path(const std::filesystem::path& path) {
   return sql_literal(path.generic_string());
 }
 
+// 导出文件属于 bars schema 本身，不能带上 Hive 分区列（tf / exchange / year）。
+// 否则把导出文件拷回数据湖会被当成新分区，replay 出现重复 bar。
+constexpr std::string_view kBarColumns =
+    "ts, close_ts, symbol, open, high, low, close, settlement, volume, turnover, "
+    "open_interest, bar_index";
+
 }  // namespace
 
 std::string DataSnapshot::to_json() const {
@@ -203,7 +218,9 @@ Result<DataSnapshot> make_snapshot(const SnapshotOptions& options) {
       entry.rows = counted->GetValue<std::int64_t>(0, 0);
 
       Sha256 hasher;
-      hasher.update_file(file);
+      if (const auto hashed = hasher.update_file(file); !hashed) {
+        return Result<DataSnapshot>::fail(hashed.error());
+      }
       entry.sha256 = hasher.hex();
 
       snapshot.rows += entry.rows;
@@ -271,8 +288,9 @@ Result<std::int64_t> export_bars(const ExportOptions& options) {
     const std::int64_t rows = counted->GetValue<std::int64_t>(0, 0);
 
     const std::string copy_sql =
-        "COPY (SELECT * FROM read_parquet(" + paths + ", hive_partitioning=true)" + where +
-        " ORDER BY ts, symbol) TO " + sql_path(options.out_file) + " (FORMAT PARQUET, COMPRESSION ZSTD)";
+        "COPY (SELECT " + std::string{kBarColumns} + " FROM read_parquet(" + paths +
+        ", hive_partitioning=true)" + where + " ORDER BY ts, symbol) TO " +
+        sql_path(options.out_file) + " (FORMAT PARQUET, COMPRESSION ZSTD)";
     const auto copied = connection.Query(copy_sql);
     if (!copied || copied->HasError()) {
       return Result<std::int64_t>::fail(make_error(

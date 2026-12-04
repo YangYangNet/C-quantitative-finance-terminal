@@ -100,9 +100,16 @@ runs/run_id=.../run.json         # RunManifest 完整副本
 ### 3.4 参考数据
 
 - `instruments.parquet`：全量快照，含 `valid_from`、`valid_to`（SCD2），退市合约保留。
-- `calendars.parquet`：`exchange, date, is_trading_day, sessions_json, note`。
-- `corporate_actions.parquet`：`symbol, ex_date, kind(split|dividend), value, ratio`。
-- `roll_schedule.parquet`：`continuous_symbol, date, from, to, ratio, method`。
+  列：`symbol, exchange, name, product, multiplier, tick_size(1e-8 定点), valid_from, valid_to`。
+- `calendars.parquet`：列 `exchange, trade_date, is_trading_day, sessions_json, note`；
+  `qft-cli calendar check --date YYYY-MM-DD` 查询，日历未覆盖的日期按非交易日处理。
+- `corporate_actions.parquet`：列 `symbol, ex_date, kind(split|dividend), value(1e-8 定点), ratio, note`；
+  `qft-cli action factor` 汇总截至指定日期的拆分因子与累计现金分红。
+- `roll_schedule.parquet`：`continuous_symbol, date, from, to, ratio, method`（待实现）。
+
+三张表均由 `qft-cli reference import --kind instruments|calendar|actions --file <csv>`
+从 CSV 全量重建，写 staging 后原子替换；非法行（空键、乘数/报价单位非正、未知
+`kind`）直接拒绝，不会提交半张表。
 
 ## 4. 写入路径
 
@@ -238,7 +245,12 @@ CLI（`qft-cli`）承担批量操作，UI 只调用同一库：
 
 ```
 qft-cli import csv    --file bars.csv --tf 1m --exchange SHFE   # symbol 取自 CSV 列
-qft-cli import parquet --src other_lake/ --dataset bars --tf 1m
+qft-cli import parquet --file other_bars.parquet --tf 1m --exchange SHFE
+qft-cli reference import --kind instruments --file instruments.csv
+qft-cli reference import --kind calendar    --file calendar.csv
+qft-cli reference import --kind actions     --file actions.csv
+qft-cli calendar check --date 2026-01-05 --exchange SHFE
+qft-cli action factor --symbol rb2601 --as-of 2026-03-01
 qft-cli export        --dataset bars --tf 1m --symbol rb2601 --from 2026-01-01 --to 2026-12-31 --out rb2601.parquet
 qft-cli verify        --dataset ticks --date 2026-12-03
 qft-cli compact       --dataset ticks --before 2026-11-01
@@ -252,6 +264,10 @@ qft-cli backup        --out D:\backup\qfterm-20261203.zip
 - 导入是**幂等**的：按 `(symbol, ts)` 去重，既去文件内重复，也与目标分区已有数据做
   anti-join；同一文件重复导入不会增加行数，重复行数计入报告，不静默覆盖。
 - CSV 价格列是 1e-8 定点整数：`3500.5` 必须写成 `350050000000`；报错时给出该样例。
+- `import parquet` 显式按 bars schema 选列，忽略源文件的 Hive 分区列；`export` 也只写
+  schema 内的 12 列，因此导出文件拷回数据湖不会造成重复 bar。
+- 质量报告里的 `gap_violations` 只统计相邻 `ts` 的物理间隔，午休、夜盘断开和周末都会
+  计入；在交易日历落地前它只是报告指标，不参与 `ok()` / CLI 退出码判定。
 - 大批量导入前预估行数与磁盘占用，超阈值要求 `--yes`。
 - 导入完成后自动跑质量检查（[行情 §11](market-data.md#11-数据质量检查)），失败则输出错误报告且**不提交**（写临时分区，通过后 rename）。
 

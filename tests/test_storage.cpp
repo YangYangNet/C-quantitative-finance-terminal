@@ -4,6 +4,7 @@
 #include <qft/storage/bar_store.hpp>
 #include <qft/storage/dataset.hpp>
 #include <qft/storage/replay_feed.hpp>
+#include <qft/storage/reference_data.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -238,6 +239,127 @@ TEST(Storage, ImportRejectsDecimalPriceWithSampleHint) {
   EXPECT_NE(result.error().message.find("350050000000"), std::string::npos);
 }
 
+TEST(Storage, ReferenceTablesLoadAndQuery) {
+  TempDir temp;
+  const auto instruments_csv = temp.path / "instruments.csv";
+  {
+    std::ofstream out(instruments_csv, std::ios::binary | std::ios::trunc);
+    out << "symbol,exchange,name,product,multiplier,tick_size,valid_from,valid_to\n"
+        << "rb2601,SHFE,螺纹钢2601,rb,10,50000000,2025-01-01,2026-12-31\n";
+  }
+  ASSERT_TRUE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::instruments,
+                                                instruments_csv, temp.path));
+
+  const auto instruments = qft::storage::load_instruments(temp.path);
+  ASSERT_TRUE(instruments) << (instruments ? "" : instruments.error().message);
+  ASSERT_EQ(instruments->size(), 1U);
+  EXPECT_EQ(instruments->front().symbol, "rb2601");
+  EXPECT_EQ(instruments->front().multiplier, 10);
+  EXPECT_EQ(instruments->front().tick_size, 50'000'000);
+
+  const auto calendar_csv = temp.path / "calendar.csv";
+  {
+    std::ofstream out(calendar_csv, std::ios::binary | std::ios::trunc);
+    out << "exchange,trade_date,is_trading_day,sessions_json,note\n"
+        << "SHFE,2026-01-05,true,\"[[\"\"09:00\"\",\"\"11:30\"\"]]\",\n"
+        << "SHFE,2026-01-06,false,,周末\n"
+        << "DCE,2026-01-05,true,,大连\n";
+  }
+  ASSERT_TRUE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::calendars,
+                                                calendar_csv, temp.path));
+  const auto shfe = qft::storage::load_calendar(temp.path, "SHFE");
+  ASSERT_TRUE(shfe);
+  EXPECT_EQ(shfe->size(), 2U);
+  const auto trading = qft::storage::is_trading_day(temp.path, "SHFE", "2026-01-05");
+  ASSERT_TRUE(trading);
+  EXPECT_TRUE(*trading);
+  const auto closed = qft::storage::is_trading_day(temp.path, "SHFE", "2026-01-06");
+  ASSERT_TRUE(closed);
+  EXPECT_FALSE(*closed);
+  const auto missing = qft::storage::is_trading_day(temp.path, "SHFE", "2026-01-07");
+  ASSERT_TRUE(missing);
+  EXPECT_FALSE(*missing);  // 日历未覆盖的日期按非交易日处理，不报错
+
+  const auto actions_csv = temp.path / "actions.csv";
+  {
+    std::ofstream out(actions_csv, std::ios::binary | std::ios::trunc);
+    out << "symbol,ex_date,kind,value,ratio,note\n"
+        << "rb2601,2026-02-01,split,0,2,拆股\n"
+        << "rb2601,2026-03-01,dividend,100000000,0,分红\n";
+  }
+  ASSERT_TRUE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::actions,
+                                                actions_csv, temp.path));
+  const auto before = qft::storage::adjustment_info(temp.path, "rb2601", "2026-01-31");
+  ASSERT_TRUE(before);
+  EXPECT_DOUBLE_EQ(before->split_factor, 1.0);
+  EXPECT_EQ(before->cash_dividend, 0);
+  const auto after = qft::storage::adjustment_info(temp.path, "rb2601", "2026-03-01");
+  ASSERT_TRUE(after);
+  EXPECT_DOUBLE_EQ(after->split_factor, 2.0);
+  EXPECT_EQ(after->cash_dividend, 100'000'000);
+
+  const auto bad_actions = temp.path / "bad-actions.csv";
+  {
+    std::ofstream out(bad_actions, std::ios::binary | std::ios::trunc);
+    out << "symbol,ex_date,kind,value,ratio\n"
+        << "rb2601,2026-02-01,unknown,0,2\n";
+  }
+  EXPECT_FALSE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::actions,
+                                                  bad_actions, temp.path));
+}
+
+TEST(Storage, ExportThenImportParquetIsIdempotent) {
+  TempDir temp;
+  const auto csv = temp.path / "bars.csv";
+  std::vector<std::string> rows;
+  for (int i = 0; i < 60; ++i) {
+    rows.push_back(bar_csv_row(1'767'225'600'000'000'000LL + i * kNsPerMinute));
+  }
+  write_csv(csv, rows);
+
+  qft::storage::ImportOptions import;
+  import.csv_file = csv;
+  import.data_root = temp.path / "lake";
+  import.timeframe = "1m";
+  import.exchange = "SHFE";
+  ASSERT_TRUE(qft::storage::import_bars_csv(import));
+
+  const auto out = temp.path / "export.parquet";
+  qft::storage::ExportOptions export_options;
+  export_options.data_root = import.data_root;
+  export_options.out_file = out;
+  export_options.timeframe = "1m";
+  export_options.exchange = "SHFE";
+  ASSERT_TRUE(qft::storage::export_bars(export_options));
+
+  // 导出文件回灌到全新数据湖：只带 schema 列，不带 tf/exchange/year 分区列。
+  qft::storage::ParquetImportOptions parquet;
+  parquet.parquet_file = out;
+  parquet.data_root = temp.path / "lake-copy";
+  parquet.timeframe = "1m";
+  parquet.exchange = "SHFE";
+  const auto imported = qft::storage::import_bars_parquet(parquet);
+  ASSERT_TRUE(imported) << (imported ? "" : imported.error().message);
+  EXPECT_EQ(imported->rows, 60);
+  EXPECT_EQ(imported->duplicates, 0);
+
+  qft::storage::VerifyOptions verify;
+  verify.data_root = parquet.data_root;
+  verify.timeframe = "1m";
+  verify.exchange = "SHFE";
+  verify.expect_rows = 60;
+  const auto report = qft::storage::verify_bars(verify);
+  ASSERT_TRUE(report) << (report ? "" : report.error().message);
+  EXPECT_TRUE(report->ok(60));
+  EXPECT_EQ(report->duplicate_violations, 0);
+
+  // 同一 Parquet 再导入一次：跨文件 anti-join 应整批跳过。
+  const auto again = qft::storage::import_bars_parquet(parquet);
+  ASSERT_TRUE(again) << (again ? "" : again.error().message);
+  EXPECT_EQ(again->rows, 0);
+  EXPECT_EQ(again->duplicates, 60);
+}
+
 TEST(Storage, VerifyDetectsOhlcDuplicateAndGap) {
   TempDir temp;
   const auto csv = temp.path / "quality.csv";
@@ -295,6 +417,46 @@ TEST(Storage, VerifyDetectsOhlcDuplicateAndGap) {
   const auto gap_report = qft::storage::verify_bars(gap_verify);
   ASSERT_TRUE(gap_report) << (gap_report ? "" : gap_report.error().message);
   EXPECT_EQ(gap_report->gap_violations, 1);
+}
+
+TEST(Storage, LunchBreakAndNightSessionAreNotQualityFailures) {
+  TempDir temp;
+  const auto start_result = qft::storage::parse_timestamp_ns("2026-01-05T00:00:00Z");
+  ASSERT_TRUE(start_result);
+  const auto day = *start_result;
+
+  // 真实期货一天的三个交易时段（UTC）：上午 09:00、下午 13:30、夜盘 21:00，
+  // 次日再回到 09:00。时段之间物理时间不连续，但数据本身是完整的。
+  std::vector<std::string> rows;
+  const auto add_session = [&](TimestampNs first) {
+    for (int i = 0; i < 5; ++i) rows.push_back(bar_csv_row(first + i * kNsPerMinute));
+  };
+  add_session(day + (1 * 60 + 0) * kNsPerMinute);     // 09:00
+  add_session(day + (5 * 60 + 30) * kNsPerMinute);    // 13:30
+  add_session(day + (13 * 60 + 0) * kNsPerMinute);    // 21:00
+  add_session(day + (24 * 60 + 60) * kNsPerMinute);   // 次日 09:00
+  write_csv(temp.path / "sessions.csv", rows);
+
+  qft::storage::ImportOptions import;
+  import.csv_file = temp.path / "sessions.csv";
+  import.data_root = temp.path / "lake";
+  import.timeframe = "1m";
+  import.exchange = "SHFE";
+  const auto imported = qft::storage::import_bars_csv(import);
+  ASSERT_TRUE(imported) << (imported ? "" : imported.error().message);
+  EXPECT_EQ(imported->rows, 20);
+
+  qft::storage::VerifyOptions verify;
+  verify.data_root = import.data_root;
+  verify.timeframe = "1m";
+  verify.exchange = "SHFE";
+  verify.expect_rows = 20;
+  const auto report = qft::storage::verify_bars(verify);
+  ASSERT_TRUE(report) << (report ? "" : report.error().message);
+  EXPECT_EQ(report->rows, 20);
+  // 三个时段边界 + 隔夜，共 3 个物理间隔；只报告，不判失败。
+  EXPECT_EQ(report->gap_violations, 3);
+  EXPECT_TRUE(report->ok(20));
 }
 
 TEST(Storage, SnapshotIsContentAddressedAndExportWorks) {
