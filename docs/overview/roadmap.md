@@ -97,7 +97,9 @@
   `run_backtest` / `run_backtest_summary`，Feed 复用 `storage::ReplayFeed`。
 - [已落地] 事件驱动回测引擎（Bar 模式），`SimBroker` 事件队列撮合
   （[回测](../subsystems/backtest.md)、ADR-017）。
-- [已落地] 单层组合会计、手续费/整数基点滑点模型；保证金仍待开发。
+- [已落地] 单层组合会计、手续费/整数基点滑点模型、**小数手 sizing**（1e-8 定点，
+  默认 step 0.0001 / 预留 1% / 最低名义额 10 元）与 `insufficient_cash` 显式终态
+  （ADR-019）；`expired_orders` 按原因拆分；保证金仍待开发。
 - [待开发] 主力连续与换月点、数据集快照（manifest 引用快照 ID）。
 - [已落地] 绩效指标 `metrics.json`、交易明细 CSV、叠加 buy & hold 的 HTML 报告。
 - [已落地] CLI 参数扫描 `optimize --fast 3-20 --slow 20-60 --walk` 与样本外结果表。
@@ -106,9 +108,12 @@
 
 验收：
 
-- 双均线策略在真实 BTCUSDT 1m 525600 根上跑完，1828 条成交全部 `fill_ts > signal_ts`、
-  滑点偏差恰为 2 bps（`--slippage 2`，修复 `mul_ratio` 大数溢出后的正确口径）。
-- 5 年 1m < 30 秒仍是目标；当前 1 年 1m 实测约 2 秒，参数扫描 737 组合 × 2 折。
+- 双均线策略在真实 BTCUSDT 1m 上所有成交 `fill_ts > signal_ts`、滑点偏差恰为
+  2 bps（`--slippage 2`）。小数手修复后，`--fee 0 --slippage 0` 跑满 525600 根、
+  33302 行交易覆盖 12 个月、`expired_orders=0`；带真实成本时策略在 6 月亏到
+  `--min-notional` 而 `insufficient_cash` 终止（非引擎空转），CAGR 写 `null`。
+- 5 年 1m < 30 秒仍是目标；当前 1 年 1m 实测约 2 秒，参数扫描 737 组合 × 2 折
+  约 25 秒；两折 `train_ret=-0.9099/-0.9920` 不再相同。
 - 手算用例完全一致；同输入两次运行 trades 与 metrics 哈希一致。
 - 报告含全部费率与滑点假设；样本外指标并列展示（walk-forward 表）。
 

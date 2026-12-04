@@ -305,8 +305,11 @@ Feed 复用 M1 的 `storage::ReplayFeed`。策略在 bar 收口产生信号，
 
 - `backtest` 输出 equity CSV、交易明细 CSV、`metrics.json` 与叠加 buy & hold 的 HTML 曲线。
 - `optimize` 做网格搜索与 walk-forward 样本外验证，输出可复现结果表。
+- 数量按 **1e-8 定点小数** 计算（`--step` 默认 0.0001、`--reserve` 默认 1%、
+  `--min-notional` 默认 10 元），不再要求整手；现金不足时以
+  `ended_reason=insufficient_cash` **显式终止**，不再逐根空转刷无效订单。
 
-**真实数据（推荐，跑满一年 1m，不饱和）**：
+**真实数据（含真实成本）**：
 
 ```powershell
 $qft backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
@@ -315,16 +318,22 @@ $qft backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-d
   --report metrics-btcusdt.json --html equity-btcusdt.html
 ```
 
-实测（修复 `Decimal::mul_ratio` 大数溢出后的正确口径）：
-`bars=525600 closed_trades=914`（交易明细 1828 行，含双边）、
-`final=75706.95 total_return=-0.621465 cagr=-0.621466 max_drawdown=0.624778 win_rate=0.1554`，
-`lookahead_violations=0`、`ended_reason=end_of_feed`。
-1828 条成交全部满足 `fill_ts > signal_ts`，且成交价相对当根 `open` 的偏差恰为 2 bps
-（≤0.02%）；0 滑点基线 `total_return=-0.619779`、`win_rate=0.2127`，二者同量级。
-注意：`Decimal::mul_ratio` 曾把 raw（已带 1e-8 标度）再乘 `ratio*1e8` 放大 1e16 倍，
-导致 >922 元的金额饱和成 `922.33720369`、虚假亏到 -99.5%；现已用 128 位中间量修复。
-目标仓位策略在资金不足以买 1 手时会逐根重试，`expired_orders≈498076` 是 GTC-1
-撤销计数的可解释结果，不是 bug。
+实测：`bars=228045 closed_trades=7265`（交易明细 14530 行，含双边）、
+`final=10.65 total_return=-0.999947 max_drawdown=0.999947 win_rate=0.15031`，
+`expired_orders=1`（其中资金不足 1 张）、`lookahead_violations=0`、
+`ended_reason=insufficient_cash`、终止于 `2025-06-08T08:44:00Z`，`cagr=null`。
+样例中 14530 条成交全部满足 `fill_ts > signal_ts`，成交价相对当根 `open`
+的偏差恰为 2 bps（≤0.02%）；同参数重跑两次 trades/metrics 的 SHA-256 完全一致。
+
+**这里必须说清楚**：小数手修好后，双均线在 1m 上每 6~8 根就换仓一次，
+200000 元、0.05% 双边费率下光手续费就吃掉 70% 初始资金；策略在 6 月真正亏到
+低于最低名义额而终止。此前"2 bps 只让收益从 -0.62 略降到 -0.62"的说法
+**不成立**——那是整数手在 4 月买不起 1 枚 BTC、后续 8 个月没有交易造成的假象。
+0 滑点基线同样在 8 月因资金不足终止（`total_return=-0.999939`），
+说明主导因素是手续费频率，不是滑点。要跑满 12 个月，需要降低换手或费率，
+例如 `--fee 0 --slippage 0` 时 `bars=525600 closed_trades=16651`、
+`final=124542.10 total_return=-0.37729`、`ended_reason=end_of_feed`，
+交易明细 33302 行覆盖 2025 年 1~12 月全部 12 个月，`expired_orders=0`。
 
 **合成数据（流程验证，会定点溢出终止）**：
 
@@ -333,11 +342,10 @@ $qft backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-da
   --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --slippage 2 --report metrics.json
 ```
 
-实测：第 **433590** 根因定点溢出终止，`bars=433590`、equity CSV 同行数，
-`total_return=46116.9`、`cagr=null`（附 `cagr_note`）、`lookahead_violations=0`。
-BENCH1M 是合成大幅震荡数据，满仓复利撞 `int64` 上限，数字只用于验证流程，
-不可当作策略收益展示。定点溢出的显式终止语义由单测覆盖；提前终止时
-`cagr` 写 `null` 并附 `cagr_note`。
+实测：第 **434811** 根因定点溢出终止，`bars=434811`、equity CSV 同行数，
+`total_return=46116.9`、`cagr=null`（附 `cagr_note`）、`lookahead_violations=0`、
+`expired_orders=0`。BENCH1M 是合成大幅震荡数据，满仓复利撞 `int64` 上限，
+数字只用于验证流程，不可当作策略收益展示。
 
 **参数扫描与样本外**：
 
@@ -348,10 +356,11 @@ $qft optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-d
 ```
 
 实测 737 组合（`fast < slow`，已排除 fast==slow 的零交易退化组合）、2 折
-walk-forward：fold1 OOS `-0.4952`、fold2 OOS `-0.5752`，样本外同样亏损，
-说明高频双均线在真实费用+滑点下无稳定正收益，不可只看训练期最优参数。
-`optimize` 用 `vector<BarRow>` 全量载入（1M 根约 64MB），网格再大需注意内存。
-详见 [回测子系统](docs/subsystems/backtest.md)。
+walk-forward：fold1 训练窗 `2025-01-01~2025-05-02` 的 `train_ret=-0.9099`、
+OOS `-0.9112`；fold2 训练窗 `2025-01-01~2025-09-01` 的 `train_ret=-0.9920`、
+OOS `-0.9272`。两折训练结果不再相同（旧版整数手 sizing 让差异窗口没有交易）。
+输出表含 `train_window/oos_window` 起止日期，`optimize` 用 `vector<BarRow>`
+全量载入（1M 根约 64MB），网格再大需注意内存。详见 [回测子系统](docs/subsystems/backtest.md)。
 
 ## 目录结构
 

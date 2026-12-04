@@ -315,7 +315,9 @@ UI 直接读这些文件，不重新计算。
 每根 bar 严格按三步处理：
 
 1. 若上一根收口的信号仍在队列，且本根 `open > 0`，在 `bar.open` 施加滑点后成交；
-   成交记录同时带 `signal_ts` 与 `fill_ts`。
+   成交记录同时带 `signal_ts` 与 `fill_ts`。买入数量按**小数手**算：
+   `quantity = floor(cash*(1-reserve) / (price*(1+fee)) / step) * step`，
+   `quantity`/`position` 均为 1e-8 定点；`--step` 默认 0.0001、`--reserve` 默认 0.01。
 2. 用 `bar.close` 调用 `strategy.on_bar`，产生的新信号**只入队，不当根成交**。
 3. 用 `bar.close` 盯市，产生 equity 点并计数；`equity_curve.size() == bars_processed` 恒成立。
 
@@ -326,9 +328,9 @@ UI 直接读这些文件，不重新计算。
 保证 Debug/Release 行为一致且单测可覆盖。
 ADR-016（同根 close）已标记 **Superseded by ADR-017**；不要再按旧口径写回测。
 
-### 15.2 终止原因与挂单有效期
+### 15.2 终止原因、挂单有效期与资金下限
 
-终止原因 `EndReason` 有三类，互不复用：
+终止原因 `EndReason` 有四类，互不复用：
 
 - `EndOfFeed`：正常跑完。
 - `ArithmeticSaturated`：定点金额 `int64` + 1e-8 标度（上限约 922 亿元）越界。
@@ -336,23 +338,30 @@ ADR-016（同根 close）已标记 **Superseded by ADR-017**；不要再按旧�
   `termination_bar/ts`，CLI 打印"第 N 根因定点溢出终止"。**绝不静默 `continue`**。
 - `LookaheadViolation`：成交 `ts <= 信号 ts`（未来函数），结果无效，
   `metrics.json` 写 `cagr: null` + `cagr_note`，与溢出分开报告。
+- `InsufficientCash`：现金低于 `--min-notional`（默认 10 元），或按当前价格
+  可买数量不足一个 `--step`。继续跑只会每根 bar 重复"提交→撤销"，因此**显式终止**
+  并写入 `termination_bar/ts`、`cagr: null`。旧版整数手 sizing 因此产生了
+  `expired_orders≈498076` 的无效订单、且从 4 月起静默停摆 8 个月。
 
 `open/close<=0` 的 bar 计入 `invalid_bars`，不撮合、不调用策略，用上一有效价盯市，
 照常产生 equity 点（`equity_curve.size() == bars_processed` 恒成立）。
+所有终止都在本根 equity 点记录之后发生，因此 `termination_bar == bars_processed`。
 
 **挂单有效期（GTC-1）**：`BacktestConfig::max_pending_bars` 默认 1，即信号在 bar 收口
-入队后，只在**下一根 open** 尝试撮合一次。若 `fill_on_open` 返回 `nullopt`
-（资金不足、价格非法、已有持仓等），挂单立即撤销并计入 `expired_orders`，
-不会一直挂到目标变化；`pending_at_end` 只会在 feed 恰在信号后结束时为 1。
+入队后，只在**下一根 open** 尝试撮合一次。若 `fill_on_open` 返回 `nullopt`，
+挂单立即撤销并计入 `expired_orders`，按原因拆分到
+`expired_insufficient_cash` / `expired_invalid_price` / `expired_already_held`，
+CLI 打印分类明细；`metrics.json` 也含这三个字段。
 设 `max_pending_bars=0` 可回到"持续有效直到目标变化"的旧语义（不推荐）。
 
-定点溢出或未来函数违规时，`metrics.json` 的 `cagr` 写 `null` 并附 `cagr_note`，
+提前终止时，`metrics.json` 的 `cagr` 写 `null` 并附 `cagr_note`，
 不再用 `finite()` 静默写成 `0` 冒充年化收益。
 
 **金额乘比率**：`Money × double` / `Decimal::mul_ratio` 用 128 位中间量算
 `raw × ratio` 后四舍五入再判饱和。旧实现先 `saturated_mul(raw, ratio×1e8)` 再除
 `1e8`，由于 raw 已带 1e-8 标度被放大 1e16 倍，任何 > 922 元的金额乘比率都会
 错成 `922.33720369`（滑点/手续费全部失真）。现已修复并有大数回归测试。
+`mul_fixed8(a_raw,b_raw)` 把同一套 128 位中间量用于 `价格 × 小数数量 = 名义金额`。
 
 ### 15.3 绩效指标口径
 
@@ -366,14 +375,16 @@ ADR-016（同根 close）已标记 **Superseded by ADR-017**；不要再按旧�
   `trades.csv` 行数约为其两倍（含开仓与平仓）。
 - `profit_factor`/`payoff_ratio` 在无亏损笔时写 `null`；`cagr` 提前终止时写 `null`。
 - 换手 = 累计成交额 / 初始权益；费用占比 = 累计手续费 / 初始权益。
-- 真实 BTC 一年 1m 数据在 `--fee 0.0005 --slippage 2` 下 `fee_ratio≈0.449`、
-  `total_return≈-0.621`，与 0 滑点的 `-0.620` 同量级——2 bps 只小幅变差。
-  高频双均线在真实成本下无稳定正收益，是**合理结果**。
-  （曾因 `mul_ratio` 大数溢出虚假亏到 -99.5%，该 bug 已修复并有回归测试。）
+- 真实 BTC 1m 数据在 `--fee 0.0005 --slippage 2` 下 `fee_ratio≈0.696`、
+  `total_return≈-0.999947`，6 月因资金低于下限终止；0 滑点基线 `-0.999939`，
+  8 月终止。两者都接近亏光，主导因素是万五双边费率下的高频换手，不是滑点。
+  **不要再用旧版"整数手 4 月停摆"的 -0.62 与 2bps 做同量级比较**——那是 sizing
+  假象。`--fee 0 --slippage 0` 跑到年底为 `-0.37729`，可用于对比纯策略损失。
+  （历史上 `mul_ratio` 大数溢出曾虚假亏到 -99.5%，该 bug 已修复并有回归测试。）
 
 ### 15.4 复现命令与实测
 
-**真实数据（推荐，跑满一年 1m，不饱和）**：
+**真实数据（含真实成本；策略会因费用亏到下限而提前终止）**：
 
 ```powershell
 qft-cli backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
@@ -382,14 +393,26 @@ qft-cli backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfter
   --report metrics-btcusdt.json --html equity-btcusdt.html
 ```
 
-实测（`mul_ratio` 修复后）：`bars=525600 closed_trades=914`（trades CSV 1828 行，含双边）、
-`final=75706.95 total_return=-0.621465 cagr=-0.621466 max_drawdown=0.624778 win_rate=0.1554`、
-`ended_reason=end_of_feed`、`lookahead_violations=0`、`expired_orders=498076`。
-交易明细中 1828 条成交全部满足 `fill_ts > signal_ts`，且每笔成交价相对当根
-`open` 的偏差恰为 2 bps（≤0.02%）；0 滑点基线 `total_return=-0.619779 win_rate=0.2127`，
-二者同量级。`expired_orders` 高是目标仓位策略在资金不足以买 1 手时逐根重试、
-GTC-1 到期撤销的计数，属可解释行为。
-同参数重跑两次，`trades.csv` 与 `metrics.json` 的 SHA-256 完全一致。
+实测：`bars=228045 closed_trades=7265`（trades CSV 14530 行，含双边）、
+`final=10.65 total_return=-0.999947 max_drawdown=0.999947 win_rate=0.15031`、
+`fee_ratio=0.6959`、`ended_reason=insufficient_cash`、终止于
+`2025-06-08T08:44:00Z`、`lookahead_violations=0`、`expired_orders=1`
+（资金不足 1 张）。14530 条成交全部满足 `fill_ts > signal_ts`，且每笔成交价相对
+当根 `open` 的偏差恰为 2 bps（≤0.02%）。同参数重跑两次，
+`trades.csv` 与 `metrics.json` 的 SHA-256 完全一致。
+
+**溶剂样本（验证"全年覆盖不再被 sizing 卡住"）**：
+
+```powershell
+qft-cli backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
+  --fast 5 --slow 20 --cash 200000 --fee 0 --slippage 0 --trades trades-nocost.csv
+```
+
+实测：`bars=525600 closed_trades=16651`（trades CSV 33302 行，覆盖 2025 年
+1~12 月全部 12 个月）、`final=124542.10 total_return=-0.37729`、
+`ended_reason=end_of_feed`、`expired_orders=0`。这证明整数手导致的
+"4 月后停摆 8 个月"已消除；带成本时提前终止是**策略真的亏到资金下限**，
+不是引擎空转。
 
 **合成数据（流程验证，会定点溢出终止）**：
 
@@ -398,11 +421,11 @@ qft-cli backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm
   --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --slippage 2 --report metrics.json
 ```
 
-实测：第 **433590** 根因定点溢出终止，`bars=433590`（与 equity CSV 行数一致），
+实测：第 **434811** 根因定点溢出终止，`bars=434811`（与 equity CSV 行数一致），
 `closed_trades=125`、`total_return=46116.9`、`cagr=null`（附 `cagr_note`）、
-`max_drawdown=0.00282776`、`lookahead_violations=0`。BENCH1M 是合成大幅震荡数据，
-满仓复利撞 `int64` 上限，数字只说明流程能跑满、终止显式，不可当作策略收益展示。
-定点溢出的终止语义由单测 `SaturationTerminatesExplicitlyWithReasonAndPosition` 覆盖。
+`max_drawdown=0.0028`、`lookahead_violations=0`、`expired_orders=0`。
+BENCH1M 是合成大幅震荡数据，满仓复利撞 `int64` 上限，数字只说明终止显式，
+不可当作策略收益展示。终止语义由单测 `SaturationTerminatesExplicitlyWithReasonAndPosition` 覆盖。
 
 **参数扫描与样本外**：
 
@@ -413,11 +436,14 @@ qft-cli optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfter
 ```
 
 实测：737 个组合（`fast < slow`，已排除 `fast==slow` 零交易退化组合）、
-2 折 walk-forward（扩展窗口），输出每折训练参数、
-`train_return/train_dd` 与 `oos_return/oos_dd/oos_trades/oos_fee_ratio`。
-本例两折训练参数均为 `fast=20 slow=60`，fold1 OOS `-0.4952`、fold2 OOS `-0.5752`，
-样本外同样亏损，说明高频双均线在真实费用+滑点下无稳定正收益。
-`optimize` 用 `vector<BarRow>` 全量载入（1M 根约 64MB），网格再大需注意内存。
+2 折 walk-forward（扩展窗口），输出每折训练参数、`train_return/train_dd`、
+`oos_return/oos_dd/oos_trades/oos_fee_ratio` 以及 `train_window/oos_window` 起止日期。
+本例两折训练参数均为 `fast=20 slow=60`，但训练区间不同：
+fold1 `2025-01-01~2025-05-02` 的 `train_return=-0.9099`、OOS `-0.9112`；
+fold2 `2025-01-01~2025-09-01` 的 `train_return=-0.9920`、OOS `-0.9272`。
+两折训练结果不再相同（旧版整数手 sizing 让差异窗口完全无交易，
+导致 `train_ret` 恒为 `-0.618426`）。`optimize` 用 `vector<BarRow>` 全量载入
+（1M 根约 64MB），网格再大需注意内存。
 
 ### 15.5 已知限制与后续
 
@@ -427,8 +453,14 @@ qft-cli optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfter
 - 仍不建模成交量、排队位置、涨跌停、保证金与主力连续；完整 HTML 报告的
   回撤曲线/月度热力图见 §12，尚未实现。
 - 参数扫描是单进程；蒙特卡洛重排与 Sharpe/Calmar 目标见 §10，尚未实现。
+- 小数手默认 `--step 0.0001`、`--min-notional 10`；费用高到亏穿下限时以
+  `insufficient_cash` 终止，样本不覆盖完整区间。想跑满全年需降低换手/费率，
+  或显式调小这两个参数（`--min-notional 0.00000001 --step 0.00000001` 可把
+  终止推迟到 11 月，但此时权益已接近 0，只是数值延命，不是有效样本）。
 
-M3 到此收尾，下一步进入 M4（CTP/Binance 实时行情）。
+M3 到此收尾，下一步进入 M4（CTP/Binance 实时行情）；在此之前还可补
+SimBroker 成交约束（participation、涨跌停/一字板）、多合约组合层、
+把一次回测的 equity/trades/metrics/html 收进 `runs/{run_id}/`。
 
 ---
 

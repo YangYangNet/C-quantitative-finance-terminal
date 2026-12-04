@@ -291,7 +291,7 @@
 
 **决策**：引入 `SimBroker` + 单事件队列：`Strategy::on_bar` 只在 bar 收口后调用并输出目标仓位，信号带 `signal_ts/signal_bar` 进入队列；下一根 bar 的 `open` 按保守滑点成交（买 `open×(1+bps/10000)`，卖 `open×(1-bps/10000)`），成交记录同时保留 `signal_ts` 与 `fill_ts`。`fill_is_causal()` 要求 `fill_ts > signal_ts`，违规时以独立原因 `EndReason::LookaheadViolation` 显式终止（不用 `assert` 中止进程，Debug/Release 行为一致），与定点溢出 `ArithmeticSaturated` 分开报告。挂单默认 GTC-1：只在下一根 open 尝试一次，失败即撤销并计入 `expired_orders`，不永久挂起。费用按成交额单边收取，经 `Decimal::mul_ratio` 的 128 位定点乘法计算。
 
-**后果**：正面——消除同根收盘价信号同根成交的 look-ahead，滑点/费用可复现（同一输入两次运行 trades/metrics 哈希一致），交易明细可审计信号与成交时间；负面——实现复杂度上升，且 bar 内路径未知仍使"下一根 open 必成交"是保守近似，不建模成交量/排队。真实 BTCUSDT 1m 双均线（`--fee 0.0005 --slippage 2`）实测 525600 根、`lookahead_violations=0`、1828 条成交均满足 `fill_ts > signal_ts`，成交价相对当根 open 偏差恰为 2 bps。修复 `Decimal::mul_ratio` 大数溢出后 `total_return=-0.621465`，与 0 滑点 `-0.619779` 同量级（此前 bug 虚假亏到 -99.5%）。
+**后果**：正面——消除同根收盘价信号同根成交的 look-ahead，滑点/费用可复现（同一输入两次运行 trades/metrics 哈希一致），交易明细可审计信号与成交时间；负面——实现复杂度上升，且 bar 内路径未知仍使"下一根 open 必成交"是保守近似，不建模成交量/排队。真实 BTCUSDT 1m 双均线（`--fee 0.0005 --slippage 2`）实测 `lookahead_violations=0`，成交价相对当根 open 偏差恰为 2 bps；小数量化手数修复后 14530 条成交全部满足 `fill_ts > signal_ts`。**早期"2 bps 与 0 滑点同量级（-0.621 vs -0.620）"的实测数字已被证伪**：那是整数手在 4 月买不起 1 枚 BTC、后续 8 个月无交易造成的假象；修复 sizing 后策略真的被高频手续费亏穿（`insufficient_cash`），详见 ADR-019。此前 bug `Decimal::mul_ratio` 大数溢出导致虚假亏到 -99.5%，已由 ADR-018 修复。
 
 **替代**：继续用同根 close（ADR-016，已被取代）；用 tick 级订单簿重建（超出 v1 范围，见回测 §4.4）。
 
@@ -308,7 +308,22 @@
 
 **决策**：MSVC 无 `__int128`，用 32 位 limbs 手写 64×64→128 乘法与 128/64 长除法，先算 `raw × ratio` 的 128 位中间量、四舍五入后再判 int64 饱和。补回归用例：`93796.35×1.0002=93815.10927`、`100×0.0005=0.05`、`100×0.01=1.00`，以及引擎集成用例"价格 > 1000 且带滑点"。
 
-**后果**：正面——所有 >922 元的金额乘比率（滑点、手续费）恢复正确，实测 2 bps 与 0 滑点收益同量级；负面——`mul_ratio` 从一次乘法变为 limbs 循环，但该路径不在 UI 热路径，实测无影响。饱和语义保留（极端 ratio 仍裁剪到 int64 边界）。
+**后果**：正面——所有 >922 元的金额乘比率（滑点、手续费）恢复正确；负面——`mul_ratio` 从一次乘法变为 limbs 循环，但该路径不在 UI 热路径，实测无影响。饱和语义保留（极端 ratio 仍裁剪到 int64 边界）。同一套 128 位中间量后来抽成 `mul_fixed8(a_raw,b_raw)`，供小数手数 × 价格使用。
+
+---
+
+## ADR-019 · 小数手 sizing 与资金不足显式终态
+
+- 日期：2026-12-04
+- 状态：Accepted
+
+**背景**：ADR-017 的撮合器沿用整数手 `quantity = floor(cash/(price*(1+fee))) * lot_size`。BTC 约 9.3 万元时，权益跌到 7.5 万后再也买不起 1 枚，目标仓位策略于是每根 bar "提交→无法成交→GTC-1 撤销"，525600 根里刷出 498076 张无效订单；按月份统计成交只到 2025-04-09，之后 8.5 个月为零，但 `bars=525600` 仍显示"跑满一年"年化/回撤/胜率。更严重的是 walk-forward 两折差异都落在 4 月之后，导致两折 `train_ret` 完全相同（`-0.618426`），参数寻优在拿同一段交易自我比较。
+
+**决策**：`quantity`/`position` 一律改为 1e-8 定点小数，默认最小变动 `--step 0.0001`、现金预留 1%、`--min-notional 10` 元。`fill_on_open` 全程整数计算：`cost_per_step = mul_fixed8(price*(1+fee), step)`、`steps = budget / cost_per_step`、`quantity = steps*step`，再逐 step 回退保证 `notional+fee <= cash`。若 `cash < min_notional` 或 `steps == 0`，返回 `ExpiredReason::InsufficientCash`，引擎写入新终止原因 `EndReason::InsufficientCash` 并 `break`，不再逐根空转。`expired_orders` 按资金不足/价格非法/已持仓拆分计数，CLI 与 `metrics.json` 均输出分类；optimize 每行附 `train_window/oos_window` 起止日期。
+
+**后果**：正面——成交不再因整手门槛静默停摆；零成本溶剂样本 `bars=525600 closed_trades=16651`，交易覆盖 2025 年 1~12 月全部 12 个月、`expired_orders=0`；两折 walk-forward `train_ret=-0.9099/-0.9920` 不再相同。带真实成本时策略在 6 月亏到资金下限而 `insufficient_cash` 终止（`expired_orders=1`），这是**经济现实**而非引擎空转，CAGR 写 `null`。负面——小数手让交易笔数放大 ~10 倍，万五双边费率下手续费成为主导（`fee_ratio≈0.696`），早期"-0.62 收益"被证伪；想跑满全年必须降低换手/费率，调小 `step`/`min_notional` 只能把终止推迟到权益接近 0，不构成有效样本。
+
+**复查**：若引入最小名义额随品种配置化（不同 tick/contract size），应把 `--step`/`--min-notional` 下沉到参考数据；做组合层时需多合约共享现金，届时 `InsufficientCash` 判定要基于总权益而非单合约现金。
 
 ---
 
@@ -334,6 +349,7 @@
 | 016 | 最小闭环同根 close 成交 | Superseded by 017 |
 | 017 | SimBroker 事件队列消除 look-ahead | Accepted |
 | 018 | 金额乘比率改用 128 位中间量 | Accepted |
+| 019 | 小数手 sizing 与资金不足显式终态 | Accepted |
 
 ---
 
