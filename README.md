@@ -247,6 +247,43 @@ cmake --install build\debug --prefix D:\qfterm-install
   volume/turnover 求和），不需要单独导入。对拍测试验证 5m 结果与 1m 一致。
 - 数据不足 `kMinVisible` 根时视窗钳制用「实际根数」作上界，不再触发
   `std::clamp(lo > hi)` 的未定义行为；纯计算逻辑在 `apps/desktop/chart_math.hpp`，有单测。
+- 湖里已有该周期的 parquet 时直接读取，不再从 1m 聚合；派生周期只回扫最近
+  `limit × 桶宽 × 2` 的时间窗（max(ts) 由 Parquet 统计回答），结果在 UI 侧缓存，
+  切回刚看过的周期耗时为 0 ms。
+
+## M2 第三步 · 百万根与 LOD
+
+视窗上限从 1000 根放开到 100 万根，绘制走 LOD 金字塔：桶宽 1,2,4,…,4096，
+每桶合成一根 OHLC + 成交量，绘制复杂度与屏幕像素同阶（百万根只画约千根）。
+MA 每个桶只采样一个点，缩小后不会漂移。翻页阈值独立于视窗上限（与数据层每页 5000 根对齐），
+因此拖到最左仍能继续向前加载；翻页失败或返回 0 行只提示并保留现图，同时复位请求标记。
+十字光标的价格/时间轴有吸附标签，时间轴刻度按可见跨度自动在时分秒 / 月日时分 / 月日 / 年月间切换。
+
+### M2 硬指标（Release，100 万根 1m，BENCH1M / BENCHX）
+
+用 `scripts/generate_benchmark_bars.py` 生成 1,000,000 根确定性 1m Bar，导入后实测：
+
+| 指标 | 实测 | 目标 |
+|---|---|---|
+| 打开到首屏（取 5000 根，显示 240 根） | **70–96 ms** | < 1 s |
+| 首屏可见根数 | **240** | 240 |
+| 切 5m / 15m / 1h（从 1m 聚合，2000 根/页） | **51–61 ms** | < 300 ms |
+| 百万根 LOD 缩放帧率（60 帧离屏渲染） | **58.5–65.3 FPS（15.3–17.1 ms/帧）** | ≥ 50 FPS |
+| 翻页到底（200 页 × 5000 根） | **1,000,000 行，重复 0，乱序 0** | 不重不漏 |
+
+复现命令：
+
+```powershell
+python scripts/generate_benchmark_bars.py --out D:\qft-bench-data\BENCH1M-1m-1M.csv
+$qft import csv --file D:\qft-bench-data\BENCH1M-1m-1M.csv --tf 1m --exchange BENCHX --data-dir D:\qfterm-data
+$qft bench page --dataset bars --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-data
+.\build\release\apps\desktop\qfterm.exe --bench
+.\build\release\apps\desktop\qfterm.exe --bench-cycle
+.\build\release\apps\desktop\qfterm.exe --bench-lod
+```
+
+`--bench-lod` 会把 100 万根一次性读进内存并离屏渲染 60 帧，输出平均耗时与 FPS；
+`--bench-cycle` 连续切 1m/5m/15m/1h 打印每次加载耗时。两者都不进入事件循环。
 
 ## 目录结构
 

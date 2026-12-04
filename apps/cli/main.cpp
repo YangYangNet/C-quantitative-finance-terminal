@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <unordered_set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -47,6 +48,7 @@ void print_usage() {
             << "                 [--strict]  (日历未覆盖时退出码 3)\n"
             << "  qft-cli action factor --symbol <S> --as-of YYYY-MM-DD [--data-dir <dir>]\n"
             << "  qft-cli bench query --dataset bars --tf <tf> --symbol <S> [--exchange <X>]\n"
+            << "  qft-cli bench page  --dataset bars --tf <tf> --symbol <S> [--exchange <X>]\n"
             << "                      [--data-dir <dir>]  (只计时，不打印每行)\n";
 }
 
@@ -434,9 +436,54 @@ int run_action(const std::vector<std::string>& args) {
   return 0;
 }
 
+int bench_page(const std::vector<std::string>& args) {
+  const auto symbol = option_value(args, "--symbol");
+  if (!symbol || symbol->empty()) {
+    std::cerr << "bench page 需要 --symbol <S>\n";
+    return 2;
+  }
+  qft::storage::RecentBarsOptions options;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("BINANCE");
+  options.symbol = *symbol;
+  options.limit = 5000;
+
+  std::unordered_set<qft::storage::TimestampNs> seen;
+  std::size_t pages = 0;
+  std::size_t total = 0;
+  std::size_t duplicates = 0;
+  std::size_t order_violations = 0;
+  qft::storage::TimestampNs last_before = 0;
+  const auto started = std::chrono::steady_clock::now();
+  while (pages < 1000) {
+    const auto batch = qft::storage::load_recent_bars(options);
+    if (!batch) return report_error(batch.error());
+    if (batch->empty()) break;
+    ++pages;
+    for (std::size_t i = 0; i < batch->size(); ++i) {
+      const auto ts = (*batch)[i].ts;
+      if (i > 0 && ts <= (*batch)[i - 1].ts) ++order_violations;
+      if (!seen.insert(ts).second) ++duplicates;
+    }
+    if (last_before != 0 && batch->back().ts >= last_before) ++order_violations;
+    last_before = batch->front().ts;
+    total += batch->size();
+    options.before_ns = last_before;
+  }
+  const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  std::cout << "PAGE symbol=" << *symbol << " tf=" << options.timeframe << " pages=" << pages
+            << " rows=" << total << " unique=" << seen.size() << " duplicates=" << duplicates
+            << " order_violations=" << order_violations << " elapsed_ms=" << elapsed << '\n';
+  return (duplicates == 0 && order_violations == 0) ? 0 : 1;
+}
+
 int run_bench(const std::vector<std::string>& args) {
+  if (args.size() >= 2 && args[1] == "page") return bench_page(args);
   if (args.size() < 2 || args[1] != "query") {
-    std::cerr << "用法：qft-cli bench query --dataset bars --tf <tf> --symbol <S>\n";
+    std::cerr << "用法：qft-cli bench query|page --dataset bars --tf <tf> --symbol <S>\n";
     return 2;
   }
   const auto symbol = option_value(args, "--symbol");
