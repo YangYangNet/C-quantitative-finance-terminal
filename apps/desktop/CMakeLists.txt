@@ -1,7 +1,8 @@
 add_executable(qfterm main.cpp candle_widget.cpp)
 
 # qfterm loads config, reference data and bars directly from the M1 storage layer.
-target_link_libraries(qfterm PRIVATE qft_core qft_storage)
+# Indicators are computed on the UI thread from the already-loaded bars.
+target_link_libraries(qfterm PRIVATE qft_core qft_indicators qft_storage)
 
 # qft_storage links DuckDB PRIVATE; the desktop exe still needs the DLL next to it.
 if(WIN32 AND TARGET duckdb)
@@ -27,6 +28,7 @@ target_link_libraries(qfterm PRIVATE
     Qt6::Widgets
     Qt6::Network
     Qt6::Svg
+    Qt6::Concurrent
 )
 
 

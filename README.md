@@ -185,7 +185,8 @@ MSVC 14.44 x64，数据目录 `D:\qfterm-data`。
 | 单合约 1 年 1m 扫描查询（`bench query` 的 `scan_ms`） | **19–20 ms** | < 300 ms |
 | 同数据集完整物化回放（`replay_ms`，含 52 万 `BarRow` 构造） | 383–399 ms | 参考值，不作为查询口径 |
 | 质量报告（行数、空值、OHLC、重复） | 1m 525600 行 / 1d 1826 行，全部通过 | 全部为 0 |
-| 桌面端首屏（最近 1000 根，显示 240 根） | **57–62 ms** | < 500 ms |
+| 桌面端首屏（最近 5000 根，显示 240 根） | **59–73 ms** | < 500 ms |
+| 桌面端 5m 周期（1m 聚合出 5000 根） | **99–109 ms** | < 300 ms 或显示加载态 |
 
 复现命令：
 
@@ -220,14 +221,32 @@ cmake --install build\debug --prefix D:\qfterm-install
 
 ## M2 第一步 · 主窗口图表
 
-`qfterm` 启动即从数据湖读取最近 1000 根 1m K 线并画出蜡烛图 + 成交量副图（默认显示
-最近 240 根），左侧自选列表来自 `reference/instruments.parquet`，未导入时回退到内置列表。
+`qfterm` 启动即从数据湖读取最近 5000 根 K 线并画出蜡烛图 + 成交量副图（默认显示
+最近 240 根），拖到最左边界会异步加载更早一页（以最左一根的 `ts` 为界），不会让人误以为
+数据只有一屏。左侧自选列表来自 `reference/instruments.parquet`，未导入时回退到内置列表。
 点击合约切换图；滚轮以鼠标位置为锚缩放，左键拖拽平移，十字光标悬浮显示 OHLCV。
-停靠布局（左自选 / 中图表 / 右视图）、当前合约和周期写入 `qfterm.ini`，重启后恢复。
+停靠布局（左自选 / 中图表 / 右视图）、当前合约和周期写入
+`QStandardPaths::AppConfigLocation` 下的 `qfterm.ini`，重启后恢复（不会再写进 exe 目录）。
+
+切合约/周期时 DuckDB 查询在线程池里执行，界面立即显示"加载中…"，不会卡住 UI 线程。
+`--bench` 模式为可复现计时仍走同步加载。
 
 启动前请确认 `config/config.toml` 的 `general.data_dir` 指向已导入数据的数据湖，
 或用 `qft-cli reference import --kind instruments` 导入合约元数据。
 `qfterm --bench` 只加载一次数据并打印耗时，不进入事件循环，方便自动化验收。
+
+## M2 第二步 · 指标与多周期
+
+- `libs/indicators`（`qft_indicators`）：纯函数 `sma` / `ema`，输出与输入等长、下标一一对应；
+  前 `period-1` 根是预热期为 `nullopt`，第 `period-1` 根起才有值。EMA 用前 `period` 根的
+  SMA 播种，`alpha = 2/(period+1)`。有独立单测覆盖预热期、递推和非法周期。
+- 主图叠加 MA5 / MA10 / MA20，图例显示当前数值；指标序列与 `bars_` 下标对齐，
+  所以缩放/平移时指标线不会漂移。
+- 周期下拉只列数据湖里真正有 parquet 的周期；若存在 1m，则自动追加 5m / 15m / 1h
+  ——这些周期由 DuckDB 从 1m 聚合（open 取桶内最早、close 取最新、high/low 取极值、
+  volume/turnover 求和），不需要单独导入。对拍测试验证 5m 结果与 1m 一致。
+- 数据不足 `kMinVisible` 根时视窗钳制用「实际根数」作上界，不再触发
+  `std::clamp(lo > hi)` 的未定义行为；纯计算逻辑在 `apps/desktop/chart_math.hpp`，有单测。
 
 ## 目录结构
 

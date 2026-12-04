@@ -214,6 +214,30 @@ std::string path_list_sql(const std::vector<std::filesystem::path>& files) {
   return result;
 }
 
+// bars schema 的 12 列 -> BarRow；load_recent_bars 和多周期聚合共用。
+std::vector<BarRow> rows_from_result(duckdb::MaterializedQueryResult& result) {
+  std::vector<BarRow> bars;
+  const auto count = result.RowCount();
+  bars.reserve(static_cast<std::size_t>(count));
+  for (duckdb::idx_t row = 0; row < count; ++row) {
+    BarRow bar;
+    bar.ts = result.GetValue<std::int64_t>(0, row);
+    bar.close_ts = result.GetValue<std::int64_t>(1, row);
+    bar.symbol = result.GetValue(2, row).ToString();
+    bar.open = result.GetValue<std::int64_t>(3, row);
+    bar.high = result.GetValue<std::int64_t>(4, row);
+    bar.low = result.GetValue<std::int64_t>(5, row);
+    bar.close = result.GetValue<std::int64_t>(6, row);
+    bar.settlement = result.GetValue<std::int64_t>(7, row);
+    bar.volume = result.GetValue<std::int64_t>(8, row);
+    bar.turnover = result.GetValue<std::int64_t>(9, row);
+    bar.open_interest = result.GetValue<std::int64_t>(10, row);
+    bar.bar_index = static_cast<std::int32_t>(result.GetValue<std::int64_t>(11, row));
+    bars.push_back(std::move(bar));
+  }
+  return bars;
+}
+
 // CSV 与 Parquet 导入共用这一段：源文件内去重 -> 跨文件 anti-join -> 写 staging -> 原子提交。
 // source_sql 必须输出 bars schema 的 12 列 + year（BIGINT），不输出 Hive 分区列。
 Result<ImportStats> commit_normalized(duckdb::Connection& connection,
@@ -822,9 +846,12 @@ Result<std::vector<BarRow>> load_recent_bars(const RecentBarsOptions& options) {
     return Result<std::vector<BarRow>>::fail(
         make_error(Status::data_dir_not_writable, "没有可查询的 bars Parquet 文件"));
   }
-  std::string where;
+  std::string where = " WHERE 1=1";
   if (!options.symbol.empty()) {
-    where = " WHERE symbol = " + sql_literal(options.symbol);
+    where += " AND symbol = " + sql_literal(options.symbol);
+  }
+  if (options.before_ns > 0) {
+    where += " AND ts < " + std::to_string(options.before_ns);
   }
   const std::string sql =
       "SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, turnover, "
@@ -841,26 +868,88 @@ Result<std::vector<BarRow>> load_recent_bars(const RecentBarsOptions& options) {
     if (!queried.ok()) {
       return Result<std::vector<BarRow>>::fail(queried.error("查询最近 K 线失败"));
     }
-    std::vector<BarRow> bars;
-    const auto count = queried.result->RowCount();
-    bars.reserve(static_cast<std::size_t>(count));
-    for (duckdb::idx_t row = 0; row < count; ++row) {
-      BarRow bar;
-      bar.ts = queried.result->GetValue<std::int64_t>(0, row);
-      bar.close_ts = queried.result->GetValue<std::int64_t>(1, row);
-      bar.symbol = queried.result->GetValue(2, row).ToString();
-      bar.open = queried.result->GetValue<std::int64_t>(3, row);
-      bar.high = queried.result->GetValue<std::int64_t>(4, row);
-      bar.low = queried.result->GetValue<std::int64_t>(5, row);
-      bar.close = queried.result->GetValue<std::int64_t>(6, row);
-      bar.settlement = queried.result->GetValue<std::int64_t>(7, row);
-      bar.volume = queried.result->GetValue<std::int64_t>(8, row);
-      bar.turnover = queried.result->GetValue<std::int64_t>(9, row);
-      bar.open_interest = queried.result->GetValue<std::int64_t>(10, row);
-      bar.bar_index = static_cast<std::int32_t>(queried.result->GetValue<std::int64_t>(11, row));
-      bars.push_back(std::move(bar));
+    return Result<std::vector<BarRow>>::ok(rows_from_result(*queried.result));
+  } catch (const std::exception& error) {
+    return Result<std::vector<BarRow>>::fail(
+        make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));
+  }
+}
+
+std::vector<std::string> list_bar_timeframes(const std::filesystem::path& data_root,
+                                              const std::string& exchange) {
+  std::vector<std::string> result;
+  const auto bars_root = data_root / "bars";
+  std::error_code ec;
+  if (!std::filesystem::is_directory(bars_root, ec)) return result;
+  for (std::filesystem::directory_iterator it(bars_root, ec), end; !ec && it != end;
+       it.increment(ec)) {
+    const auto name = it->path().filename().string();
+    if (name.rfind("tf=", 0) != 0 || !it->is_directory(ec)) continue;
+    const auto tf = name.substr(3);
+    if (tf.empty()) continue;
+    if (list_bar_files(data_root, tf, exchange).empty()) continue;
+    result.push_back(tf);
+  }
+  std::sort(result.begin(), result.end());
+  result.erase(std::unique(result.begin(), result.end()), result.end());
+  return result;
+}
+
+Result<std::vector<BarRow>> load_aggregated_bars(const AggregatedBarsOptions& options) {
+  const auto bucket = timeframe_ns(options.timeframe);
+  if (!bucket) return Result<std::vector<BarRow>>::fail(bucket.error());
+  const auto source = timeframe_ns(options.source_timeframe);
+  if (!source) return Result<std::vector<BarRow>>::fail(source.error());
+  if (*bucket < *source) {
+    return Result<std::vector<BarRow>>::fail(make_error(
+        Status::numeric_parse_error,
+        "目标周期 " + options.timeframe + " 不能小于源周期 " + options.source_timeframe));
+  }
+  if (options.timeframe == options.source_timeframe) {
+    RecentBarsOptions recent;
+    recent.data_root = options.data_root;
+    recent.timeframe = options.source_timeframe;
+    recent.exchange = options.exchange;
+    recent.symbol = options.symbol;
+    recent.limit = options.limit;
+    recent.before_ns = options.before_ns;
+    return load_recent_bars(recent);
+  }
+
+  const auto files =
+      list_bar_files(options.data_root, options.source_timeframe, options.exchange);
+  if (files.empty()) {
+    return Result<std::vector<BarRow>>::fail(make_error(
+        Status::data_dir_not_writable,
+        "没有 " + options.source_timeframe + " 数据，无法聚合出 " + options.timeframe));
+  }
+  std::string where = " WHERE 1=1";
+  if (!options.symbol.empty()) where += " AND symbol = " + sql_literal(options.symbol);
+  if (options.before_ns > 0) where += " AND ts < " + std::to_string(options.before_ns);
+
+  const auto bucket_ns = std::to_string(*bucket);
+  const std::string sql =
+      "WITH src AS (SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, "
+      "turnover, open_interest FROM read_parquet(" +
+      path_list_sql(files) + ", hive_partitioning=true)" + where + "), "
+      "grouped AS (SELECT CAST(floor(ts / " + bucket_ns + ") * " + bucket_ns +
+      " AS BIGINT) AS ts, arg_max(close_ts, ts) AS close_ts, symbol, "
+      "arg_min(open, ts) AS open, max(high) AS high, min(low) AS low, "
+      "arg_max(close, ts) AS close, arg_max(settlement, ts) AS settlement, "
+      "sum(volume) AS volume, sum(turnover) AS turnover, "
+      "arg_max(open_interest, ts) AS open_interest FROM src GROUP BY 1, symbol) "
+      "SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, turnover, "
+      "open_interest, CAST(row_number() OVER (ORDER BY ts) - 1 AS INTEGER) AS bar_index "
+      "FROM (SELECT * FROM grouped ORDER BY ts DESC LIMIT " +
+      std::to_string(options.limit == 0 ? 1000 : options.limit) + ") ORDER BY ts";
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection connection(db);
+    auto queried = run_sql(connection, sql);
+    if (!queried.ok()) {
+      return Result<std::vector<BarRow>>::fail(queried.error("多周期聚合查询失败"));
     }
-    return Result<std::vector<BarRow>>::ok(std::move(bars));
+    return Result<std::vector<BarRow>>::ok(rows_from_result(*queried.result));
   } catch (const std::exception& error) {
     return Result<std::vector<BarRow>>::fail(
         make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));

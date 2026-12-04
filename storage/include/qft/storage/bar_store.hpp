@@ -117,13 +117,35 @@ struct RecentBarsOptions {
   std::string timeframe = "1m";
   std::string exchange;
   std::string symbol;
-  std::size_t limit = 1000;  // 返回最近 N 根，按时间正序
+  std::size_t limit = 1000;     // 返回最近 N 根，按时间正序
+  TimestampNs before_ns = 0;   // >0 时只取 ts < before_ns 的更早一根，用于向前翻页
 };
 
 // 图表首屏加载：只取最近 limit 根（ORDER BY ts DESC LIMIT n 后反转），
-// 避免把整年 1m 数据一次性读进内存。
+// 避免把整年 1m 数据一次性读进内存。before_ns 非空时取该时间点之前的
+// 一页，图表拖到最左边界时用它继续加载更早的 K 线。
 [[nodiscard]] qft::core::Result<std::vector<BarRow>> load_recent_bars(
     const RecentBarsOptions& options);
+
+struct AggregatedBarsOptions {
+  std::filesystem::path data_root;
+  std::string exchange;
+  std::string symbol;
+  std::string source_timeframe = "1m";  // 目前从 1m 聚合
+  std::string timeframe = "5m";         // 目标周期：5m / 15m / 1h 等
+  std::size_t limit = 5000;
+  TimestampNs before_ns = 0;
+};
+
+// 从 1m Parquet 用 DuckDB 聚合出更高周期：按 floor(ts / 周期) 分桶，
+// open 取桶内最早、close 取桶内最新、high/low 取极值、volume/turnover 求和。
+// 不需要单独导入 5m/15m/1h 数据；与 1m 同源，避免两套数据对不上。
+[[nodiscard]] qft::core::Result<std::vector<BarRow>> load_aggregated_bars(
+    const AggregatedBarsOptions& options);
+
+// 返回数据湖中真正有 parquet 文件的周期（读 tf=* 目录），供 UI 周期下拉使用。
+[[nodiscard]] std::vector<std::string> list_bar_timeframes(
+    const std::filesystem::path& data_root, const std::string& exchange = {});
 
 // 返回匹配的数据文件（按路径排序）。
 [[nodiscard]] std::vector<std::filesystem::path> list_bar_files(

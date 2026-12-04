@@ -592,3 +592,72 @@ TEST(Storage, SnapshotIsContentAddressedAndExportWorks) {
   ASSERT_TRUE(exported_none);
   EXPECT_EQ(*exported_none, 0);
 }
+
+TEST(Storage, Aggregates1mInto5mAndPagesEarlierBars) {
+  TempDir temp;
+  const auto start_result = qft::storage::parse_timestamp_ns("2026-01-05T00:00:00Z");
+  ASSERT_TRUE(start_result);
+  const auto start = *start_result;
+
+  std::vector<std::string> rows;
+  for (int i = 0; i < 12; ++i) {
+    const auto ts = start + i * kNsPerMinute;
+    const std::int64_t high = 350'000'000'000LL + i * 100'000'000LL;
+    const std::int64_t low = 349'000'000'000LL - i * 100'000'000LL;
+    const std::int64_t close = 350'000'000'000LL + i * 100'000'000LL;
+    rows.push_back(std::to_string(ts) + ',' + std::to_string(ts + kNsPerMinute) +
+                   ",rb2601,350000000000," + std::to_string(high) + ',' +
+                   std::to_string(low) + ',' + std::to_string(close) + ',' +
+                   std::to_string(i + 1));
+  }
+  const auto csv = temp.path / "bars.csv";
+  write_csv(csv, rows);
+  const auto lake = temp.path / "lake";
+  qft::storage::ImportOptions import;
+  import.csv_file = csv;
+  import.data_root = lake;
+  import.timeframe = "1m";
+  import.exchange = "SHFE";
+  const auto imported = qft::storage::import_bars_csv(import);
+  ASSERT_TRUE(imported) << (imported ? "" : imported.error().message);
+
+  const auto timeframes = qft::storage::list_bar_timeframes(lake);
+  ASSERT_EQ(timeframes.size(), 1U);
+  EXPECT_EQ(timeframes.front(), "1m");
+
+  qft::storage::AggregatedBarsOptions aggregate;
+  aggregate.data_root = lake;
+  aggregate.exchange = "SHFE";
+  aggregate.symbol = "rb2601";
+  aggregate.timeframe = "5m";
+  aggregate.limit = 100;
+  const auto grouped = qft::storage::load_aggregated_bars(aggregate);
+  ASSERT_TRUE(grouped) << (grouped ? "" : grouped.error().message);
+  ASSERT_EQ(grouped->size(), 3U);
+  const auto& first = (*grouped)[0];
+  EXPECT_EQ(first.ts, start);
+  EXPECT_EQ(first.open, 350'000'000'000LL);
+  EXPECT_EQ(first.close, 350'400'000'000LL);
+  EXPECT_EQ(first.high, 350'400'000'000LL);
+  EXPECT_EQ(first.low, 348'600'000'000LL);
+  EXPECT_EQ(first.volume, 15);  // 1+2+3+4+5
+  const auto& last = (*grouped)[2];
+  EXPECT_EQ(last.ts, start + 10 * kNsPerMinute);
+  EXPECT_EQ(last.volume, 23);  // 最后一个桶只有 11、12 两根
+
+  // 首屏取最后 5 根，再以最左一根的 ts 为界向前翻页。
+  qft::storage::RecentBarsOptions page;
+  page.data_root = lake;
+  page.exchange = "SHFE";
+  page.symbol = "rb2601";
+  page.limit = 5;
+  const auto recent = qft::storage::load_recent_bars(page);
+  ASSERT_TRUE(recent);
+  ASSERT_EQ(recent->size(), 5U);
+  EXPECT_EQ(recent->front().ts, start + 7 * kNsPerMinute);
+  page.before_ns = recent->front().ts;
+  const auto earlier = qft::storage::load_recent_bars(page);
+  ASSERT_TRUE(earlier);
+  ASSERT_EQ(earlier->size(), 5U);
+  EXPECT_EQ(earlier->back().ts, start + 6 * kNsPerMinute);
+}

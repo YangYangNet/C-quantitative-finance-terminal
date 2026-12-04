@@ -181,6 +181,17 @@ FROM bars_1m GROUP BY 1, 2 HAVING COUNT(*) < 200;
 
 配置：`SET memory_limit='2GB'; SET threads=4;` 连接建立时设置；`PRAGMA enable_object_cache=true` 缓存 Parquet footer。
 
+已落地到 `qft_storage` 的接口：
+
+| 接口 | 用途 |
+|---|---|
+| `list_bar_timeframes(data_root, exchange)` | 列出数据湖中真正有 parquet 的周期，供 UI 下拉填充 |
+| `load_recent_bars(options)` | 取最近 N 根；`before_ns > 0` 时取该时间点之前的一页（向前翻页） |
+| `load_aggregated_bars(options)` | 从 1m 按 `floor(ts / 周期)` 聚合 5m/15m/1h：open 最早、close 最新、high/low 极值、volume/turnover 求和 |
+
+多周期不落盘，查询时现算，避免 1m 与派生周期两套数据对不上。DuckDB 连接非线程安全，
+每次调用各自创建连接；UI 侧通过线程池调用，回调回主线程更新控件。
+
 ## 6. SQLite 工作区
 
 ```sql

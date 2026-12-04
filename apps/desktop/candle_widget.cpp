@@ -1,5 +1,9 @@
 #include "candle_widget.hpp"
 
+#include "chart_math.hpp"
+
+#include <qft/indicators/moving_average.hpp>
+
 #include <QBrush>
 #include <QColor>
 #include <QDateTime>
@@ -14,7 +18,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <string>
+#include <utility>
 
 namespace {
 
@@ -24,9 +30,23 @@ constexpr int kMarginTop = 28;
 constexpr int kMarginBottom = 56;
 constexpr std::size_t kMinVisible = 20;
 constexpr std::size_t kMaxVisible = 1000;
+constexpr std::size_t kMaShort = 5;
+constexpr std::size_t kMaMedium = 10;
+constexpr std::size_t kMaLong = 20;
 
-QString fixed_price(std::int64_t raw) {
-  return QString::number(static_cast<double>(raw) / 100000000.0, 'f', 2);
+const QColor kBackground(18, 20, 26);
+const QColor kGrid(42, 48, 60);
+const QColor kText(176, 186, 202);
+const QColor kCrosshair(196, 204, 218);
+const QColor kTooltipText(226, 232, 240);
+const QColor kMa5Color(243, 196, 94);
+const QColor kMa10Color(126, 176, 246);
+const QColor kMa20Color(203, 138, 226);
+const QColor kUpColor(239, 75, 75);
+const QColor kDownColor(46, 199, 111);
+
+QString fixed_price(double raw) {
+  return QString::number(raw / 100000000.0, 'f', 2);
 }
 
 QString bar_time(const qft::storage::BarRow& bar) {
@@ -43,16 +63,55 @@ CandleWidget::CandleWidget(QWidget* parent) : QWidget(parent) {
   setAutoFillBackground(false);
 }
 
+void CandleWidget::setEarlierBarsCallback(EarlierBarsCallback callback) {
+  earlier_callback_ = std::move(callback);
+}
+
 void CandleWidget::setBars(std::vector<qft::storage::BarRow> bars) {
   bars_ = std::move(bars);
-  if (bars_.empty()) {
-    first_ = 0;
-    return;
-  }
-  // 默认显示最近 240 根；切换合约后仍停在当前缩放档位，但不越过右边界。
-  first_ = bars_.size() - std::min(visible_count_, bars_.size());
+  recomputeIndicators();
+  earlier_requested_ = false;
+  visible_count_ = qft::chart::clamp_visible(visible_count_, bars_.size(), kMinVisible, kMaxVisible);
+  first_ = bars_.empty() ? 0 : bars_.size() - visible_count_;
   clampView();
   update();
+}
+
+void CandleWidget::prependBars(std::vector<qft::storage::BarRow> older) {
+  if (older.empty()) return;
+  const std::size_t added = older.size();
+  const std::size_t old_first = first_;
+  bars_.insert(bars_.begin(), std::make_move_iterator(older.begin()),
+               std::make_move_iterator(older.end()));
+  recomputeIndicators();
+  earlier_requested_ = false;
+  visible_count_ = qft::chart::clamp_visible(visible_count_, bars_.size(), kMinVisible, kMaxVisible);
+  first_ = std::min(old_first + added, bars_.size() - visible_count_);
+  update();
+}
+
+void CandleWidget::setLoading(bool loading) noexcept {
+  if (loading_ == loading) return;
+  loading_ = loading;
+  update();
+}
+
+void CandleWidget::recomputeIndicators() {
+  std::vector<std::int64_t> closes;
+  closes.reserve(bars_.size());
+  for (const auto& bar : bars_) closes.push_back(bar.close);
+  ma5_ = qft::indicators::sma(closes, kMaShort);
+  ma10_ = qft::indicators::sma(closes, kMaMedium);
+  ma20_ = qft::indicators::sma(closes, kMaLong);
+}
+
+void CandleWidget::requestEarlierIfNeeded(bool hitting_left) {
+  if (!hitting_left || bars_.empty() || loading_ || earlier_requested_ || !earlier_callback_) {
+    return;
+  }
+  if (bars_.size() < static_cast<std::size_t>(kMaxVisible)) return;  // 首屏没装满，说明没有更早数据
+  earlier_requested_ = true;
+  earlier_callback_(bars_.front().ts);
 }
 
 CandleWidget::PlotBox CandleWidget::plotBox() const noexcept {
@@ -74,22 +133,21 @@ double CandleWidget::barWidth() const noexcept {
 }
 
 void CandleWidget::clampView() noexcept {
+  visible_count_ = qft::chart::clamp_visible(visible_count_, bars_.size(), kMinVisible, kMaxVisible);
   if (bars_.empty()) {
     first_ = 0;
     return;
   }
-  visible_count_ = std::min(visible_count_, kMaxVisible);
-  visible_count_ = std::clamp(visible_count_, kMinVisible, bars_.size());
-  const std::size_t max_first = bars_.size() - visible_count_;
-  first_ = std::min(first_, max_first);
+  first_ = std::min(first_, bars_.size() - visible_count_);
 }
 
 void CandleWidget::paintEvent(QPaintEvent*) {
   QPainter painter(this);
   painter.setRenderHint(QPainter::Antialiasing, false);
-  painter.fillRect(rect(), QColor(18, 20, 26));
+  painter.fillRect(rect(), kBackground);
   if (bars_.empty()) {
     drawEmptyState(painter);
+    drawLoadingState(painter);
     return;
   }
 
@@ -102,6 +160,13 @@ void CandleWidget::paintEvent(QPaintEvent*) {
     min_price = std::min(min_price, static_cast<double>(bars_[i].low));
     max_price = std::max(max_price, static_cast<double>(bars_[i].high));
     max_volume = std::max(max_volume, static_cast<double>(bars_[i].volume));
+    // MA 用的是窗口外的收盘价，可能落在当前可见区间之外，一起纳入范围避免画线漂移出去。
+    for (const MaSeries* series : {&ma5_, &ma10_, &ma20_}) {
+      if (i < series->size() && (*series)[i].has_value()) {
+        min_price = std::min(min_price, *(*series)[i]);
+        max_price = std::max(max_price, *(*series)[i]);
+      }
+    }
   }
   const double pad = std::max(1.0, (max_price - min_price) * 0.04);
   min_price -= pad;
@@ -111,33 +176,46 @@ void CandleWidget::paintEvent(QPaintEvent*) {
   drawGrid(painter, box, min_price, max_price, max_volume);
   drawCandles(painter, box, min_price, max_price, max_volume);
   drawCrosshair(painter, box);
+  drawLoadingState(painter);
 }
 
 void CandleWidget::drawEmptyState(QPainter& painter) const {
-  painter.setPen(QColor(140, 148, 160));
+  painter.setPen(kText);
   painter.drawText(rect(), Qt::AlignCenter,
                    QStringLiteral("数据湖里还没有 K 线\n请先 qft-cli import csv ..."));
 }
 
+void CandleWidget::drawLoadingState(QPainter& painter) const {
+  if (!loading_) return;
+  const QRect badge(width() / 2 - 54, 6, 108, 20);
+  painter.setPen(Qt::NoPen);
+  painter.setBrush(QColor(30, 34, 43, 235));
+  painter.drawRect(badge);
+  painter.setPen(kTooltipText);
+  painter.drawText(badge, Qt::AlignCenter, QStringLiteral("加载中…"));
+}
+
 void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_price,
                             double max_price, double max_volume) const {
-  const QColor grid(42, 48, 60);
-  const QColor text(136, 146, 162);
-  QPen pen(grid);
+  QPen pen(kGrid);
   pen.setWidth(1);
-  painter.setPen(pen);
 
   for (int i = 0; i <= 4; ++i) {
     const double ratio = i / 4.0;
     const int y = box.top + static_cast<int>(ratio * box.price_height);
+    painter.setPen(pen);
     painter.drawLine(box.left, y, box.left + box.width, y);
     const double price = max_price - ratio * (max_price - min_price);
+    // 刻度文字必须用浅色画笔；沿用网格的深灰等于没画。
+    painter.setPen(kText);
     painter.drawText(QRectF(box.left + box.width + 6, y - 9, kMarginRight - 10, 18),
-                     Qt::AlignLeft | Qt::AlignVCenter, fixed_price(static_cast<std::int64_t>(price)));
+                     Qt::AlignLeft | Qt::AlignVCenter, fixed_price(price));
   }
 
   const int volume_y = box.volume_top + box.volume_height;
+  painter.setPen(pen);
   painter.drawLine(box.left, volume_y, box.left + box.width, volume_y);
+  painter.setPen(kText);
   painter.drawText(QRectF(box.left + 4, box.volume_top - 16, 160, 16), Qt::AlignLeft,
                    QStringLiteral("VOL"));
   painter.drawText(QRectF(box.left + box.width + 6, box.volume_top - 4, kMarginRight - 10, 18),
@@ -146,14 +224,14 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
   for (int i = 0; i <= 4; ++i) {
     const double ratio = i / 4.0;
     const int x = box.left + static_cast<int>(ratio * box.width);
+    painter.setPen(pen);
     painter.drawLine(x, box.top, x, volume_y);
     const std::size_t index = std::min(first_ + static_cast<std::size_t>(ratio * visible_count_),
                                        bars_.size() - 1);
-    painter.setPen(text);
+    painter.setPen(kText);
     painter.drawText(QRectF(x - 44, volume_y + 4, 88, 18), Qt::AlignHCenter,
                      QDateTime::fromMSecsSinceEpoch(bars_[index].ts / 1000000)
                          .toString(QStringLiteral("MM-dd HH:mm")));
-    painter.setPen(pen);
   }
 }
 
@@ -167,12 +245,15 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
   const auto y_price = [&](double price) {
     return box.top + static_cast<int>((max_price - price) * price_scale);
   };
+  const auto x_of = [&](std::size_t i) {
+    return box.left + (static_cast<double>(i - first_) + 0.5) * step;
+  };
 
   for (std::size_t i = first_; i < end; ++i) {
     const auto& bar = bars_[i];
     const bool up = bar.close >= bar.open;
-    const QColor color = up ? QColor(239, 75, 75) : QColor(46, 199, 111);
-    const double x = box.left + (static_cast<double>(i - first_) + 0.5) * step;
+    const QColor color = up ? kUpColor : kDownColor;
+    const double x = x_of(i);
     painter.setPen(QPen(color, 1));
     painter.drawLine(static_cast<int>(x), y_price(bar.high), static_cast<int>(x), y_price(bar.low));
 
@@ -189,6 +270,28 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
                      QColor(color.red(), color.green(), color.blue(), 150));
   }
   painter.setBrush(Qt::NoBrush);
+
+  const std::array<std::size_t, 3> periods{kMaShort, kMaMedium, kMaLong};
+  const std::array<std::pair<const MaSeries*, QColor>, 3> mas{{
+      {&ma5_, kMa5Color}, {&ma10_, kMa10Color}, {&ma20_, kMa20Color},
+  }};
+  int legend_x = box.left + 6;
+  for (std::size_t m = 0; m < mas.size(); ++m) {
+    const auto& series = *mas[m].first;
+    painter.setPen(QPen(mas[m].second, 1));
+    for (std::size_t i = std::max<std::size_t>(first_, 1); i < end; ++i) {
+      if (!series[i] || !series[i - 1]) continue;
+      painter.drawLine(static_cast<int>(x_of(i - 1)), y_price(*series[i - 1]),
+                       static_cast<int>(x_of(i)), y_price(*series[i]));
+    }
+    const std::size_t last = end == 0 ? 0 : end - 1;
+    const QString value = last < series.size() && series[last]
+                              ? fixed_price(*series[last])
+                              : QStringLiteral("--");
+    painter.drawText(QRectF(legend_x, box.top - 20, 108, 16), Qt::AlignLeft,
+                     QStringLiteral("MA%1 %2").arg(periods[m]).arg(value));
+    legend_x += 112;
+  }
 }
 
 void CandleWidget::drawCrosshair(QPainter& painter, const PlotBox& box) const {
@@ -203,7 +306,7 @@ void CandleWidget::drawCrosshair(QPainter& painter, const PlotBox& box) const {
   const int x = box.left + static_cast<int>((static_cast<double>(index - first_) + 0.5) * step);
   const auto& bar = bars_[index];
 
-  QPen cross(QColor(196, 204, 218));
+  QPen cross(kCrosshair);
   cross.setStyle(Qt::DashLine);
   painter.setPen(cross);
   painter.drawLine(x, box.top, x, box.volume_top + box.volume_height);
@@ -227,7 +330,7 @@ void CandleWidget::drawCrosshair(QPainter& painter, const PlotBox& box) const {
   painter.setPen(Qt::NoPen);
   painter.setBrush(QColor(30, 34, 43, 235));
   painter.drawRect(QRect(px, py, box_width, box_height));
-  painter.setPen(QColor(226, 232, 240));
+  painter.setPen(kTooltipText);
   for (int i = 0; i < 3; ++i) {
     painter.drawText(px + 10, py + 6 + (i + 1) * metrics.height(), lines[i]);
   }
@@ -238,14 +341,13 @@ void CandleWidget::wheelEvent(QWheelEvent* event) {
   const auto box = plotBox();
   const double ratio =
       box.width > 0 ? std::clamp((event->position().x() - box.left) / box.width, 0.0, 1.0) : 0.5;
-  const double anchor = static_cast<double>(first_) + ratio * visible_count_;
   const double factor = event->angleDelta().y() > 0 ? 1.0 / 1.25 : 1.25;
-  std::size_t new_count = static_cast<std::size_t>(std::lround(visible_count_ * factor));
-  new_count = std::clamp(new_count, kMinVisible, std::min(kMaxVisible, bars_.size()));
-  const std::int64_t new_first = std::lround(anchor - ratio * new_count);
-  const std::int64_t max_first = static_cast<std::int64_t>(bars_.size() - new_count);
-  visible_count_ = new_count;
-  first_ = static_cast<std::size_t>(std::clamp<std::int64_t>(new_first, 0, max_first));
+  const auto window = qft::chart::zoom_window(first_, visible_count_, ratio, factor, bars_.size(),
+                                              kMinVisible, kMaxVisible);
+  if (window.count == 0) return;
+  first_ = window.first;
+  visible_count_ = window.count;
+  if (factor > 1.0 && first_ == 0) requestEarlierIfNeeded(true);
   mouse_x_ = static_cast<int>(event->position().x());
   mouse_y_ = static_cast<int>(event->position().y());
   update();
@@ -267,9 +369,10 @@ void CandleWidget::mouseMoveEvent(QMouseEvent* event) {
   if (panning_ && !bars_.empty()) {
     const std::int64_t shift =
         std::lround((pan_start_x_ - static_cast<double>(mouse_x_)) / barWidth());
-    const std::int64_t max_first = static_cast<std::int64_t>(bars_.size() - visible_count_);
-    first_ = static_cast<std::size_t>(
-        std::clamp<std::int64_t>(static_cast<std::int64_t>(pan_start_first_) + shift, 0, max_first));
+    const auto new_first = qft::chart::pan_first(pan_start_first_, shift, visible_count_,
+                                                 bars_.size());
+    if (shift > 0 && new_first == 0) requestEarlierIfNeeded(true);
+    first_ = new_first;
   }
   update();
   event->accept();
