@@ -928,6 +928,30 @@ Result<std::vector<BarRow>> load_aggregated_bars(const AggregatedBarsOptions& op
   if (options.before_ns > 0) where += " AND ts < " + std::to_string(options.before_ns);
 
   const auto bucket_ns = std::to_string(*bucket);
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection connection(db);
+
+  // 切周期只需最近 limit 个桶，没必要把整年 1m 都聚合。max(ts) 可以由
+  // Parquet row-group 统计直接回答；据此给扫描加下界，DuckDB 再跳过整个 row group。
+  const std::string scan_source = " FROM read_parquet(" + path_list_sql(files) +
+                                  ", hive_partitioning=true) WHERE 1=1" +
+                                  (options.symbol.empty()
+                                       ? ""
+                                       : " AND symbol = " + sql_literal(options.symbol));
+  const auto newest = run_sql(connection, "SELECT max(ts)" + scan_source);
+  if (newest.ok() && newest.result->RowCount() > 0 &&
+      !newest.result->GetValue(0, 0).IsNull()) {
+    const std::int64_t anchor =
+        options.before_ns > 0 ? options.before_ns : newest.result->GetValue<std::int64_t>(0, 0);
+    const std::int64_t lookback = static_cast<std::int64_t>(
+        std::min<std::size_t>(options.limit == 0 ? 1000 : options.limit, 100000));
+    const auto window = lookback * (*bucket) * 2;
+    if (anchor > 0 && window > 0) {
+      const std::int64_t cutoff = anchor > window ? anchor - window : 0;
+      where += " AND ts >= " + std::to_string(cutoff);
+    }
+  }
+
   const std::string sql =
       "WITH src AS (SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, "
       "turnover, open_interest FROM read_parquet(" +
@@ -943,8 +967,6 @@ Result<std::vector<BarRow>> load_aggregated_bars(const AggregatedBarsOptions& op
       "FROM (SELECT * FROM grouped ORDER BY ts DESC LIMIT " +
       std::to_string(options.limit == 0 ? 1000 : options.limit) + ") ORDER BY ts";
   try {
-    duckdb::DuckDB db(nullptr);
-    duckdb::Connection connection(db);
     auto queried = run_sql(connection, sql);
     if (!queried.ok()) {
       return Result<std::vector<BarRow>>::fail(queried.error("多周期聚合查询失败"));

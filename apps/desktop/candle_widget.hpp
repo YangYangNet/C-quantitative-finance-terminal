@@ -1,5 +1,7 @@
 #pragma once
 
+#include "chart_math.hpp"
+
 #include <qft/storage/bar_store.hpp>
 
 #include <QWidget>
@@ -21,10 +23,14 @@ class CandleWidget : public QWidget {
 
   // 拖到最左或缩放到最左时请求更早一页；回调在 UI 线程触发。
   void setEarlierBarsCallback(EarlierBarsCallback callback);
+  // 已加载多少根后允许向前翻页（与数据层每页根数对齐）。
+  void setPagingThreshold(std::size_t threshold) noexcept { paging_threshold_ = threshold; }
 
   void setBars(std::vector<qft::storage::BarRow> bars);
   // 把更早的一页接到现有数据前面，保持当前视窗仍停在原来的 K 线上。
   void prependBars(std::vector<qft::storage::BarRow> older);
+  // 翻页返回 0 行或失败后调用：清掉"已请求"标记，让用户还能继续往前翻。
+  void resetEarlierRequest() noexcept { earlier_requested_ = false; }
   void setLoading(bool loading) noexcept;
 
   [[nodiscard]] const std::vector<qft::storage::BarRow>& bars() const noexcept {
@@ -34,6 +40,12 @@ class CandleWidget : public QWidget {
   [[nodiscard]] std::size_t firstIndex() const noexcept { return first_; }
   [[nodiscard]] bool hasBars() const noexcept { return !bars_.empty(); }
   [[nodiscard]] bool loading() const noexcept { return loading_; }
+
+  // 供 --bench-lod 使用：直接设定视窗并离屏绘制，统计每帧耗时。
+  void setBenchmarkView(std::size_t first, std::size_t count) noexcept {
+    first_ = bars_.empty() ? 0 : std::min(first, bars_.size() - 1);
+    visible_count_ = qft::chart::clamp_visible(count, bars_.size(), 1, bars_.size());
+  }
 
  protected:
   void paintEvent(QPaintEvent* event) override;
@@ -56,16 +68,31 @@ class CandleWidget : public QWidget {
 
   using MaSeries = std::vector<std::optional<double>>;
 
+  // 金字塔的一层：step 根原始 bar 合成一根，价格用定点 raw 值避免浮点误差。
+  struct LodBar {
+    qft::storage::TimestampNs ts = 0;
+    qft::storage::TimestampNs close_ts = 0;
+    std::int64_t open = 0;
+    std::int64_t high = 0;
+    std::int64_t low = 0;
+    std::int64_t close = 0;
+    std::int64_t volume = 0;
+  };
+  using LodLevel = std::vector<LodBar>;
+
   [[nodiscard]] PlotBox plotBox() const noexcept;
   [[nodiscard]] double barWidth() const noexcept;
   void clampView() noexcept;
+  void rebuildLod();
+  [[nodiscard]] LodBar lodBar(std::size_t raw_index, std::size_t step) const noexcept;
   void recomputeIndicators();
   void requestEarlierIfNeeded(bool hitting_left);
   void drawGrid(QPainter& painter, const PlotBox& box, double min_price, double max_price,
                 double max_volume) const;
   void drawCandles(QPainter& painter, const PlotBox& box, double min_price, double max_price,
-                   double max_volume) const;
-  void drawCrosshair(QPainter& painter, const PlotBox& box) const;
+                   double max_volume, std::size_t bucket_step) const;
+  void drawCrosshair(QPainter& painter, const PlotBox& box, double min_price,
+                     double max_price) const;
   void drawEmptyState(QPainter& painter) const;
   void drawLoadingState(QPainter& painter) const;
 
@@ -73,6 +100,8 @@ class CandleWidget : public QWidget {
   MaSeries ma5_;
   MaSeries ma10_;
   MaSeries ma20_;
+  // lod_levels_[i] 的桶宽是 2^(i+1)；step=1 时直接读 bars_。
+  std::vector<LodLevel> lod_levels_;
   std::size_t first_ = 0;
   std::size_t visible_count_ = 240;
   int mouse_x_ = -1;
@@ -82,5 +111,6 @@ class CandleWidget : public QWidget {
   bool panning_ = false;
   bool loading_ = false;
   bool earlier_requested_ = false;
+  std::size_t paging_threshold_ = 5000;
   EarlierBarsCallback earlier_callback_;
 };

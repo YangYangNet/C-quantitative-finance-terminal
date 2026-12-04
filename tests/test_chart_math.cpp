@@ -15,6 +15,27 @@ TEST(ChartMath, FewBarsDoNotTriggerInvalidClamp) {
   EXPECT_EQ(window.count, 3u);
 }
 
+TEST(ChartMath, EmptyBarsKeepDefaultVisibleCount) {
+  // 窗口 show() 时 resizeEvent 先到；此时 bars 为空，默认档位不能被钳成 0。
+  EXPECT_EQ(qft::chart::initial_visible(0, 240, 20, 1000), 240u);
+  EXPECT_EQ(qft::chart::initial_visible(3, 240, 20, 1000), 3u);
+  EXPECT_EQ(qft::chart::initial_visible(5000, 240, 20, 1000), 240u);
+}
+
+TEST(ChartMath, LodStepIsPowerOfTwoAndBoundedByPixels) {
+  EXPECT_EQ(qft::chart::lod_bucket_step(240, 1000), 1u);
+  EXPECT_EQ(qft::chart::lod_bucket_step(1000, 1000), 1u);
+  EXPECT_EQ(qft::chart::lod_bucket_step(1001, 1000), 2u);
+  EXPECT_EQ(qft::chart::lod_bucket_step(1000000, 1000), 1024u);
+  EXPECT_LE(qft::chart::lod_bucket_step(1000000, 1000) *
+                (1000000 / qft::chart::lod_bucket_step(1000000, 1000)),
+            1000000u);
+  EXPECT_EQ(qft::chart::lod_level_index(1), 0u);
+  EXPECT_EQ(qft::chart::lod_level_index(2), 0u);
+  EXPECT_EQ(qft::chart::lod_level_index(4), 1u);
+  EXPECT_EQ(qft::chart::lod_level_index(1024), 9u);
+}
+
 TEST(ChartMath, ZoomKeepsMouseAnchorFixed) {
   const std::size_t first = 100;
   const std::size_t count = 100;

@@ -10,6 +10,7 @@
 #include <QFuture>
 #include <QFutureWatcher>
 #include <QHeaderView>
+#include <QImage>
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QListWidget>
@@ -87,8 +88,13 @@ SharedBarsResult fetch_bars(const QuerySpec& spec) {
 
 class MainWindow : public QMainWindow {
  public:
-  MainWindow(const std::filesystem::path& data_root, bool bench_mode, QWidget* parent = nullptr)
-      : QMainWindow(parent), data_root_(data_root), bench_mode_(bench_mode) {
+  MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
+             bool bench_cycle = false, QWidget* parent = nullptr)
+      : QMainWindow(parent),
+        data_root_(data_root),
+        bench_mode_(bench_mode),
+        bench_lod_(bench_lod),
+        bench_cycle_(bench_cycle) {
     setWindowTitle(QStringLiteral("qfterm - 量化金融终端"));
     resize(1280, 760);
 
@@ -155,12 +161,23 @@ class MainWindow : public QMainWindow {
     watcher_ = new QFutureWatcher<SharedBarsResult>(this);
     connect(watcher_, &QFutureWatcher<SharedBarsResult>::finished, this,
             [this]() { on_load_finished(); });
+    chart_->setPagingThreshold(page_size_);
     chart_->setEarlierBarsCallback(
         [this](qft::storage::TimestampNs before_ns) { load_symbol(true, before_ns); });
 
     // --bench 需要同步、可复现的计时，避开线程池调度噪声。
-    if (bench_mode_) {
-      load_symbol_sync();
+    if (bench_lod_) {
+      load_lod_benchmark();
+    } else if (bench_mode_) {
+      if (bench_cycle_) {
+        for (const QString& tf : {QStringLiteral("1m"), QStringLiteral("5m"),
+                                  QStringLiteral("15m"), QStringLiteral("1h")}) {
+          timeframe_ = tf;
+          load_symbol_sync();
+        }
+      } else {
+        load_symbol_sync();
+      }
     } else {
       load_symbol(false, 0);
     }
@@ -219,6 +236,10 @@ class MainWindow : public QMainWindow {
   }
 
   void populate_timeframes() {
+    stored_timeframes_.clear();
+    for (const auto& tf : qft::storage::list_bar_timeframes(data_root_)) {
+      stored_timeframes_.insert(QString::fromStdString(tf));
+    }
     const auto timeframes = available_timeframes(data_root_);
     const QSignalBlocker blocker(timeframe_combo_);
     timeframe_combo_->clear();
@@ -243,13 +264,16 @@ class MainWindow : public QMainWindow {
     const auto symbol = symbol_.toStdString();
     const auto exchange = exchange_for(symbol_).toStdString();
     const auto tf = timeframe_.toStdString();
-    spec.use_aggregated = tf != "1m";
+    // 湖里已经有该周期的 parquet 就直接读，不必从 1m 聚合。
+    spec.use_aggregated =
+        timeframe_ != QStringLiteral("1m") && !stored_timeframes_.contains(timeframe_);
     if (spec.use_aggregated) {
       spec.aggregated.data_root = data_root_;
       spec.aggregated.exchange = exchange;
       spec.aggregated.symbol = symbol;
       spec.aggregated.timeframe = tf;
-      spec.aggregated.limit = page_size_;
+      // 首屏只显示 240 根，聚合页取 2000 根足够；limit 越大需要回扫的 1m 越多。
+      spec.aggregated.limit = std::min<std::size_t>(page_size_, 2000);
       spec.aggregated.before_ns = before_ns;
     } else {
       spec.recent.data_root = data_root_;
@@ -262,15 +286,49 @@ class MainWindow : public QMainWindow {
     return spec;
   }
 
+  [[nodiscard]] std::string cache_key(const QuerySpec& spec) const {
+    if (spec.use_aggregated) {
+      const auto& options = spec.aggregated;
+      return std::string{"a|"} + options.data_root.string() + '|' + options.exchange + '|' +
+             options.symbol + '|' + options.timeframe + '|' +
+             std::to_string(options.before_ns) + '|' + std::to_string(options.limit);
+    }
+    const auto& options = spec.recent;
+    return std::string{"r|"} + options.data_root.string() + '|' + options.exchange + '|' +
+           options.symbol + '|' + options.timeframe + '|' +
+           std::to_string(options.before_ns) + '|' + std::to_string(options.limit);
+  }
+
+  [[nodiscard]] SharedBarsResult cached_result(const QuerySpec& spec) const {
+    const auto it = bar_cache_.find(cache_key(spec));
+    if (it == bar_cache_.end()) return {};
+    return std::make_shared<BarsResult>(BarsResult::ok(it->second));
+  }
+
+  void store_result(const QuerySpec& spec, const SharedBarsResult& result) {
+    if (!result || !*result) return;
+    const auto key = cache_key(spec);
+    if (bar_cache_.size() >= 32) bar_cache_.erase(bar_cache_.begin());
+    bar_cache_[key] = result->value();
+  }
+
   void load_symbol(bool earlier_page, qft::storage::TimestampNs before_ns) {
     if (symbol_.isEmpty()) return;
     const auto spec = make_query(before_ns);
+    // 新请求先作废旧 watcher 的回调；旧 lambda 即使还在线程池里跑，结果也会被丢弃。
+    // 命中缓存也必须作废，否则旧请求回调会在缓存结果之后把旧图覆盖回来。
+    QObject::disconnect(watcher_, nullptr, this, nullptr);
+    watcher_->cancel();
+    // 切回刚才看过的周期不必重新聚合；缓存在 UI 线程访问，避免与线程池竞争。
+    if (const auto cached = cached_result(spec)) {
+      chart_->setLoading(false);
+      apply_result(cached, 0, earlier_page, true);
+      return;
+    }
+    pending_spec_ = spec;
     chart_->setLoading(true);
     info_label_->setText(QStringLiteral("加载中…"));
     statusBar()->showMessage(QStringLiteral("加载 %1 %2 …").arg(symbol_, timeframe_));
-    // 新请求作废旧 watcher 的回调；旧 lambda 即使还在线程池里跑，结果也会被丢弃。
-    QObject::disconnect(watcher_, nullptr, this, nullptr);
-    watcher_->cancel();
     QElapsedTimer timer;
     timer.start();
     connect(watcher_, &QFutureWatcher<SharedBarsResult>::finished, this,
@@ -290,33 +348,84 @@ class MainWindow : public QMainWindow {
     apply_result(result, timer.elapsed(), false);
   }
 
+  void load_lod_benchmark() {
+    qft::storage::RecentBarsOptions options;
+    options.data_root = data_root_;
+    options.exchange = exchange_for(symbol_).toStdString();
+    options.symbol = symbol_.toStdString();
+    options.timeframe = "1m";
+    options.limit = 1000000;
+    const auto loaded = qft::storage::load_recent_bars(options);
+    if (!loaded) {
+      std::cerr << "BENCH-LOD failed: " << loaded.error().message << '\n';
+      return;
+    }
+    chart_->resize(1000, 600);
+    chart_->setBars(std::move(*loaded));
+    constexpr int kFrames = 60;
+    QImage frame_buffer(chart_->size(), QImage::Format_ARGB32);
+    QElapsedTimer timer;
+    timer.start();
+    for (int frame = 0; frame < kFrames; ++frame) {
+      // 在全量与首屏档位之间来回缩放，覆盖 LOD 各个层级。
+      const double phase = static_cast<double>(frame) / (kFrames - 1);
+      const std::size_t count = 240 + static_cast<std::size_t>(
+                                         phase * (chart_->bars().size() - 240));
+      chart_->setBenchmarkView(chart_->bars().size() > count ? chart_->bars().size() - count : 0,
+                               count);
+      frame_buffer.fill(Qt::black);
+      chart_->render(&frame_buffer);
+    }
+    const double average_ms = static_cast<double>(timer.elapsed()) / kFrames;
+    std::cout << "BENCH-LOD bars=" << chart_->bars().size() << " frames=" << kFrames
+              << " avg_ms=" << average_ms << " fps=" << (1000.0 / std::max(average_ms, 0.001))
+              << '\n';
+  }
+
   void on_load_finished(bool earlier_page = false) {
     if (watcher_->future().isCanceled()) return;
     chart_->setLoading(false);
     const auto result = watcher_->future().result();
-    apply_result(result, load_elapsed_ms_, earlier_page);
+    store_result(pending_spec_, result);
+    apply_result(result, load_elapsed_ms_, earlier_page, false);
   }
 
-  void apply_result(const SharedBarsResult& result, qint64 elapsed_ms, bool earlier_page) {
+  void apply_result(const SharedBarsResult& result, qint64 elapsed_ms, bool earlier_page,
+                    bool from_cache = false) {
     if (!result || !*result) {
       const QString detail = result ? QString::fromStdString(result->error().message)
                                     : QStringLiteral("未知错误");
-      info_label_->setText(QStringLiteral("无数据：%1 %2\n%3")
-                               .arg(symbol_, timeframe_, detail));
-      statusBar()->showMessage(QStringLiteral("无数据：%1 %2").arg(symbol_, timeframe_));
-      chart_->setBars({});
+      // 翻页失败只提示，不能把已经画好的图清掉；同时复位标记，允许再次尝试。
+      chart_->resetEarlierRequest();
+      if (earlier_page) {
+        info_label_->setText(QStringLiteral("向前翻页失败：%1").arg(detail));
+        statusBar()->showMessage(QStringLiteral("向前翻页失败：%1").arg(detail));
+      } else {
+        info_label_->setText(QStringLiteral("无数据：%1 %2\n%3")
+                                 .arg(symbol_, timeframe_, detail));
+        statusBar()->showMessage(QStringLiteral("无数据：%1 %2").arg(symbol_, timeframe_));
+        chart_->setBars({});
+      }
       return;
     }
     const auto count = result->value().size();
-    if (earlier_page && count == 0) return;  // 已经到数据最早端，保持当前视窗
+    if (earlier_page && count == 0) {
+      // 已到最早端：保留当前图，复位标记以便用户再次拖动时仍可重试。
+      chart_->resetEarlierRequest();
+      info_label_->setText(QStringLiteral("%1 %2：已到数据最早端").arg(symbol_, timeframe_));
+      statusBar()->showMessage(QStringLiteral("已到数据最早端"));
+      return;
+    }
     if (earlier_page) {
       chart_->prependBars(std::move(result->value()));
     } else {
       chart_->setBars(std::move(result->value()));
     }
-    const QString source = timeframe_ == QStringLiteral("1m")
-                               ? QStringLiteral("数据湖")
-                               : QStringLiteral("1m 聚合");
+    const QString source =
+        from_cache ? QStringLiteral("缓存")
+                   : (timeframe_ == QStringLiteral("1m") || !pending_spec_.use_aggregated
+                          ? QStringLiteral("数据湖")
+                          : QStringLiteral("1m 聚合"));
     const QString summary = QStringLiteral("%1  %2（%3）\n%4 根，加载 %5 ms\n最近 %6 根可见")
                                 .arg(symbol_, timeframe_, source)
                                 .arg(count)
@@ -337,6 +446,8 @@ class MainWindow : public QMainWindow {
 
   std::filesystem::path data_root_;
   bool bench_mode_ = false;
+  bool bench_lod_ = false;
+  bool bench_cycle_ = false;
   std::size_t page_size_ = 5000;  // 首屏多取几页，拖到最左再继续向前翻页
   QSettings* settings_ = nullptr;
   CandleWidget* chart_ = nullptr;
@@ -344,6 +455,9 @@ class MainWindow : public QMainWindow {
   QComboBox* timeframe_combo_ = nullptr;
   QLabel* info_label_ = nullptr;
   QFutureWatcher<SharedBarsResult>* watcher_ = nullptr;
+  QuerySpec pending_spec_;
+  std::map<std::string, std::vector<qft::storage::BarRow>> bar_cache_;
+  QSet<QString> stored_timeframes_;
   qint64 load_elapsed_ms_ = 0;
   QString symbol_;
   QString timeframe_ = QStringLiteral("1m");
@@ -357,12 +471,15 @@ int main(int argc, char* argv[]) {
   QCoreApplication::setOrganizationName(QStringLiteral("qfterm"));
   QCoreApplication::setApplicationName(QStringLiteral("qfterm"));
 
-  const bool bench_mode = [&]() {
+  const auto has_flag = [&](const char* flag) {
     for (int i = 1; i < argc; ++i) {
-      if (std::string{argv[i]} == "--bench") return true;
+      if (std::string{argv[i]} == flag) return true;
     }
     return false;
-  }();
+  };
+  const bool bench_lod = has_flag("--bench-lod");
+  const bool bench_cycle = has_flag("--bench-cycle");
+  const bool bench_mode = has_flag("--bench") || bench_lod || bench_cycle;
 
   const auto config_result = qft::core::load_config("config/config.toml");
   const qft::core::Config defaults{};
@@ -370,7 +487,8 @@ int main(int argc, char* argv[]) {
   qft::core::init_log(config.logging.dir, config.logging.level);
   qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
 
-  MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode};
+  MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
+                     bench_cycle};
   if (bench_mode) {
     qft::core::shutdown_log();
     return 0;
