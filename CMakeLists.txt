@@ -58,6 +58,12 @@ function(qft_assert_duckdb_config target_name)
   if(NOT TARGET "${target_name}")
     return()
   endif()
+  # 多配置生成器（Visual Studio / Xcode）在 configure 期没有 CMAKE_BUILD_TYPE，
+  # 导入目标会带 IMPORTED_LOCATION_DEBUG/RELEASE 全套；实际配置在 build 期选择。
+  # 这里直接放行，避免用 CMAKE_BUILD_TYPE="" 查 _IMPORTED_LOCATION_ 误报 FATAL。
+  if(CMAKE_CONFIGURATION_TYPES)
+    return()
+  endif()
   get_target_property(_qft_imported "${target_name}" IMPORTED)
   if(NOT _qft_imported)
     return()  # built in-tree: no ABI ambiguity

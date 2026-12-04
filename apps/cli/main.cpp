@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -39,11 +40,14 @@ void print_usage() {
             << "  qft-cli export --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
             << "                 [--data-dir <dir>] --out <file.parquet> [--from <ts>] [--to <ts>]\n"
             << "  qft-cli reference import --kind instruments|calendar|actions --file <csv>\n"
-            << "                 [--data-dir <dir>]     (写入 data_root/reference/ 全量快照)\n"
+            << "                 [--data-dir <dir>] [--force]  (空表默认拒绝，--force 可清空)\n"
             << "  qft-cli reference show --kind instruments|calendar|actions [--data-dir <dir>]\n"
             << "                 [--exchange <X>] [--symbol <S>]\n"
             << "  qft-cli calendar check --date YYYY-MM-DD [--exchange <X>] [--data-dir <dir>]\n"
-            << "  qft-cli action factor --symbol <S> --as-of YYYY-MM-DD [--data-dir <dir>]\n";
+            << "                 [--strict]  (日历未覆盖时退出码 3)\n"
+            << "  qft-cli action factor --symbol <S> --as-of YYYY-MM-DD [--data-dir <dir>]\n"
+            << "  qft-cli bench query --dataset bars --tf <tf> --symbol <S> [--exchange <X>]\n"
+            << "                      [--data-dir <dir>]  (只计时，不打印每行)\n";
 }
 
 // 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
@@ -82,6 +86,25 @@ std::filesystem::path resolve_data_dir(const std::vector<std::string>& args) {
     if (config) return config->general.data_dir;
   }
   return std::filesystem::path{"data"};
+}
+
+// 1e-8 定点整数转人读小数：50000000 -> "0.5"，123456789 -> "1.23456789"。
+std::string format_fixed8(std::int64_t value) {
+  constexpr std::int64_t kScale = 100000000;
+  const bool negative = value < 0;
+  const std::uint64_t magnitude = negative
+                                      ? static_cast<std::uint64_t>(-(value + 1)) + 1
+                                      : static_cast<std::uint64_t>(value);
+  std::string out = negative ? "-" : "";
+  out += std::to_string(magnitude / static_cast<std::uint64_t>(kScale));
+  std::string fraction = std::to_string(magnitude % static_cast<std::uint64_t>(kScale));
+  fraction.insert(0, 8 - fraction.size(), '0');  // 定点小数必须补足 8 位再去尾零
+  while (fraction.size() > 1 && fraction.back() == '0') fraction.pop_back();
+  if (fraction != "0") {
+    out.push_back('.');
+    out += fraction;
+  }
+  return out;
 }
 
 int parse_int_option(const std::optional<std::string>& text, std::int64_t& out,
@@ -322,7 +345,8 @@ int run_reference(const std::vector<std::string>& args) {
       std::cerr << "reference import 需要 --file <csv>\n";
       return 2;
     }
-    const auto result = qft::storage::import_reference_csv(kind, *file, data_root);
+    const auto result =
+        qft::storage::import_reference_csv(kind, *file, data_root, has_flag(args, "--force"));
     if (!result) return report_error(result.error());
     std::cout << "参考数据已写入：" << qft::storage::reference_file_name(kind) << "\n";
     return 0;
@@ -337,7 +361,7 @@ int run_reference(const std::vector<std::string>& args) {
       std::cout << "合约 " << rows->size() << " 条\n";
       for (const auto& row : *rows) {
         std::cout << "  " << row.symbol << ' ' << row.exchange << " x" << row.multiplier
-                  << " tick=" << row.tick_size << " " << row.valid_from << " ~ "
+                  << " tick=" << format_fixed8(row.tick_size) << " " << row.valid_from << " ~ "
                   << row.valid_to << "\n";
       }
       return 0;
@@ -375,10 +399,20 @@ int run_calendar(const std::vector<std::string>& args) {
     return 2;
   }
   const auto exchange = option_value(args, "--exchange").value_or("SHFE");
-  const auto result = qft::storage::is_trading_day(resolve_data_dir(args), exchange, *date);
+  const auto result = qft::storage::calendar_day_status(resolve_data_dir(args), exchange, *date);
   if (!result) return report_error(result.error());
-  std::cout << exchange << ' ' << *date << "：" << (*result ? "交易日" : "非交易日") << "\n";
-  return 0;
+  switch (*result) {
+    case qft::storage::CalendarDayStatus::trading:
+      std::cout << exchange << ' ' << *date << "：交易日\n";
+      return 0;
+    case qft::storage::CalendarDayStatus::non_trading:
+      std::cout << exchange << ' ' << *date << "：非交易日\n";
+      return 0;
+    case qft::storage::CalendarDayStatus::not_covered:
+      std::cout << exchange << ' ' << *date << "：日历未覆盖（按非交易日处理）\n";
+      return has_flag(args, "--strict") ? 3 : 0;
+  }
+  return 2;
 }
 
 int run_action(const std::vector<std::string>& args) {
@@ -397,6 +431,48 @@ int run_action(const std::vector<std::string>& args) {
   if (!result) return report_error(result.error());
   std::cout << *symbol << " 截至 " << *as_of << "：拆分因子=" << result->split_factor
             << "，累计现金分红=" << result->cash_dividend << "\n";
+  return 0;
+}
+
+int run_bench(const std::vector<std::string>& args) {
+  if (args.size() < 2 || args[1] != "query") {
+    std::cerr << "用法：qft-cli bench query --dataset bars --tf <tf> --symbol <S>\n";
+    return 2;
+  }
+  const auto symbol = option_value(args, "--symbol");
+  if (!symbol || symbol->empty()) {
+    std::cerr << "bench query 需要 --symbol <S>\n";
+    return 2;
+  }
+  qft::storage::ReplayOptions options;
+  options.data_root = resolve_data_dir(args);
+  options.timeframe = option_value(args, "--tf").value_or("1m");
+  options.exchange = option_value(args, "--exchange").value_or("BINANCE");
+  options.symbol = *symbol;
+  options.limit = 0;
+
+  qft::storage::CountBarsOptions count_options;
+  count_options.data_root = options.data_root;
+  count_options.timeframe = options.timeframe;
+  count_options.exchange = options.exchange;
+  count_options.symbol = options.symbol;
+
+  auto started = std::chrono::steady_clock::now();
+  auto counted = qft::storage::count_bars(count_options);
+  const auto scan_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - started)
+                           .count();
+  if (!counted) return report_error(counted.error());
+
+  started = std::chrono::steady_clock::now();
+  qft::storage::ReplayFeed feed;
+  const auto opened = feed.open(options);
+  const auto replay_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - started)
+                             .count();
+  if (!opened) return report_error(opened.error());
+  std::cout << "QUERY " << options.symbol << ' ' << options.timeframe << " rows=" << feed.size()
+            << " scan_ms=" << scan_ms << " replay_ms=" << replay_ms << '\n';
   return 0;
 }
 
@@ -465,6 +541,7 @@ int main(int argc, char* argv[]) {
   if (args[0] == "reference") return run_reference(args);
   if (args[0] == "calendar") return run_calendar(args);
   if (args[0] == "action") return run_action(args);
+  if (args[0] == "bench") return run_bench(args);
 
   print_usage();
   return 2;

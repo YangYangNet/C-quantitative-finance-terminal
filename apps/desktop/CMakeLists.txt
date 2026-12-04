@@ -1,7 +1,19 @@
-add_executable(qfterm main.cpp)
+add_executable(qfterm main.cpp candle_widget.cpp)
 
-# qfterm now loads config and writes logs through qft_core.
-target_link_libraries(qfterm PRIVATE qft_core)
+# qfterm loads config, reference data and bars directly from the M1 storage layer.
+target_link_libraries(qfterm PRIVATE qft_core qft_storage)
+
+# qft_storage links DuckDB PRIVATE; the desktop exe still needs the DLL next to it.
+if(WIN32 AND TARGET duckdb)
+    get_target_property(_qft_desktop_duckdb_type duckdb TYPE)
+    if(NOT _qft_desktop_duckdb_type STREQUAL "STATIC_LIBRARY")
+        add_custom_command(TARGET qfterm POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                    "$<TARGET_FILE:duckdb>" "$<TARGET_FILE_DIR:qfterm>"
+            VERBATIM
+        )
+    endif()
+endif()
 
 # Qt headers dominate the incremental build (~4s on MSVC). Keep them in a PCH
 # so touching main.cpp only recompiles the handful of lines that changed.

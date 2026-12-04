@@ -19,6 +19,12 @@ gtest_discover_tests(qft_core_tests)
 
 add_executable(qft_storage_tests test_storage.cpp)
 target_link_libraries(qft_storage_tests PRIVATE qft_storage GTest::gtest GTest::gtest_main)
+# 测试要自己造带重复行的 Parquet 源文件，直接用同一套 DuckDB 导入目标，避免 ABI 混搭。
+if(TARGET duckdb)
+    target_link_libraries(qft_storage_tests PRIVATE duckdb)
+elseif(TARGET duckdb::duckdb)
+    target_link_libraries(qft_storage_tests PRIVATE duckdb::duckdb)
+endif()
 # 必须在 gtest_discover_tests 之前把 DuckDB DLL 放到 exe 旁边，
 # 否则构建期的测试发现阶段就会因缺 DLL 失败。
 if(WIN32 AND TARGET duckdb)

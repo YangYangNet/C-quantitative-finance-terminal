@@ -33,12 +33,30 @@
       "inherits": "debug",
       "binaryDir": "${sourceDir}/build/core-only",
       "cacheVariables": { "QFT_BUILD_DESKTOP": "OFF" }
+    },
+    {
+      "name": "vs2022",
+      "displayName": "Visual Studio 17 2022 x64 (multi-config)",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "binaryDir": "${sourceDir}/build/vs2022",
+      "cacheVariables": {
+        "CMAKE_CXX_STANDARD": "23",
+        "CMAKE_PREFIX_PATH": "$env{QT_ROOT};$env{VCPKG_ROOT}/installed/x64-windows",
+        "CMAKE_TOOLCHAIN_FILE": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_MANIFEST_MODE": "OFF",
+        "VCPKG_MANIFEST_INSTALL": "OFF",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
     }
   ],
   "buildPresets": [
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
-    { "name": "core-only", "configurePreset": "core-only" }
+    { "name": "core-only", "configurePreset": "core-only" },
+    { "name": "vs2022-debug", "configurePreset": "vs2022", "configuration": "Debug" },
+    { "name": "vs2022-release", "configurePreset": "vs2022", "configuration": "Release" }
   ],
   "testPresets": [
     {
@@ -54,6 +72,18 @@
     {
       "name": "core-only",
       "configurePreset": "core-only",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    },
+    {
+      "name": "vs2022-debug",
+      "configurePreset": "vs2022",
+      "configuration": "Debug",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    },
+    {
+      "name": "vs2022-release",
+      "configurePreset": "vs2022",
+      "configuration": "Release",
       "output": { "outputOnFailure": true, "verbosity": "default" }
     }
   ]

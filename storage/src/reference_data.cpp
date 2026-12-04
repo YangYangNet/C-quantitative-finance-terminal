@@ -121,7 +121,7 @@ std::string reference_file_name(ReferenceKind kind) {
 }
 
 Result<void> import_reference_csv(ReferenceKind kind, const std::filesystem::path& csv_file,
-                                  const std::filesystem::path& data_root) {
+                                  const std::filesystem::path& data_root, bool allow_empty) {
   std::error_code ec;
   if (!std::filesystem::is_regular_file(csv_file, ec)) {
     return Result<void>::fail(
@@ -156,6 +156,15 @@ Result<void> import_reference_csv(ReferenceKind kind, const std::filesystem::pat
       std::filesystem::remove(staging_file, ec);
       return Result<void>::fail(make_error(
           Status::numeric_parse_error, "参考数据存在非法行（空键、乘数/报价单位非正、未知类型等）"));
+    }
+
+    const auto counted = run_sql(connection, "SELECT count(*) FROM imported");
+    if (!counted.ok()) return Result<void>::fail(counted.error("统计参考数据行数失败"));
+    const std::int64_t rows = counted.result->GetValue<std::int64_t>(0, 0);
+    if (rows == 0 && !allow_empty) {
+      return Result<void>::fail(make_error(
+          Status::numeric_parse_error,
+          "CSV 只有表头、没有数据行；拒绝覆盖已有快照（确需清空请加 --force）"));
     }
 
     const std::string copy_sql = "COPY (SELECT * FROM imported" + order_sql(kind) + ") TO " +
@@ -276,15 +285,27 @@ Result<std::vector<CorporateActionRow>> load_corporate_actions(
   return Result<std::vector<CorporateActionRow>>::ok(std::move(rows));
 }
 
-Result<bool> is_trading_day(const std::filesystem::path& data_root, const std::string& exchange,
-                            const std::string& trade_date) {
+Result<CalendarDayStatus> calendar_day_status(const std::filesystem::path& data_root,
+                                              const std::string& exchange,
+                                              const std::string& trade_date) {
   auto queried = query_reference(
       data_root, ReferenceKind::calendars,
       " WHERE exchange = " + sql_literal(exchange) + " AND trade_date = " +
           sql_literal(trade_date));
-  if (!queried) return Result<bool>::fail(queried.error());
-  if ((*queried)->RowCount() == 0) return Result<bool>::ok(false);
-  return Result<bool>::ok((*queried)->GetValue<bool>(2, 0));
+  if (!queried) return Result<CalendarDayStatus>::fail(queried.error());
+  if ((*queried)->RowCount() == 0) {
+    return Result<CalendarDayStatus>::ok(CalendarDayStatus::not_covered);
+  }
+  return Result<CalendarDayStatus>::ok((*queried)->GetValue<bool>(2, 0)
+                                           ? CalendarDayStatus::trading
+                                           : CalendarDayStatus::non_trading);
+}
+
+Result<bool> is_trading_day(const std::filesystem::path& data_root, const std::string& exchange,
+                            const std::string& trade_date) {
+  auto status = calendar_day_status(data_root, exchange, trade_date);
+  if (!status) return Result<bool>::fail(status.error());
+  return Result<bool>::ok(*status == CalendarDayStatus::trading);
 }
 
 Result<AdjustmentInfo> adjustment_info(const std::filesystem::path& data_root,

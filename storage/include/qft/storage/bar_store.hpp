@@ -102,6 +102,29 @@ struct ParquetImportOptions {
 // 只作为 gap_violations 报告，不参与 ok() 判定（午休/夜盘/周末属正常）。
 [[nodiscard]] qft::core::Result<BarVerification> verify_bars(const VerifyOptions& options);
 
+struct CountBarsOptions {
+  std::filesystem::path data_root;
+  std::string timeframe = "1m";
+  std::string exchange;
+  std::string symbol;
+};
+
+// 只读聚合查询：不加 ORDER BY、不物化 BarRow，用来测数据湖扫描延迟。
+[[nodiscard]] qft::core::Result<std::int64_t> count_bars(const CountBarsOptions& options);
+
+struct RecentBarsOptions {
+  std::filesystem::path data_root;
+  std::string timeframe = "1m";
+  std::string exchange;
+  std::string symbol;
+  std::size_t limit = 1000;  // 返回最近 N 根，按时间正序
+};
+
+// 图表首屏加载：只取最近 limit 根（ORDER BY ts DESC LIMIT n 后反转），
+// 避免把整年 1m 数据一次性读进内存。
+[[nodiscard]] qft::core::Result<std::vector<BarRow>> load_recent_bars(
+    const RecentBarsOptions& options);
+
 // 返回匹配的数据文件（按路径排序）。
 [[nodiscard]] std::vector<std::filesystem::path> list_bar_files(
     const std::filesystem::path& data_root, const std::string& timeframe,

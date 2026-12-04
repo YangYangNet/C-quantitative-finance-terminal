@@ -141,13 +141,17 @@ $qft = '.\build\debug\apps\cli\qft-cli.exe'
 ```powershell
 & $qft reference import --kind instruments --file D:\data\instruments.csv --data-dir D:\qfterm-data
 & $qft reference import --kind calendar    --file D:\data\calendar.csv    --data-dir D:\qfterm-data
+# 只有表头的 CSV 默认拒绝覆盖；确需清空旧快照时加 --force
 & $qft reference import --kind actions     --file D:\data\actions.csv     --data-dir D:\qfterm-data
-& $qft calendar check --date 2026-01-05 --exchange SHFE --data-dir D:\qfterm-data
+& $qft reference show --kind instruments --data-dir D:\qfterm-data
+& $qft calendar check --date 2026-01-05 --exchange SHFE --data-dir D:\qfterm-data [--strict]
 & $qft action factor --symbol rb2601 --as-of 2026-03-01 --data-dir D:\qfterm-data
 ```
 
-合约表含 SCD2 的 `valid_from/valid_to`；日历表可按交易所/日期查交易日；公司行动表
-汇总截至指定日期的拆分因子与累计现金分红，供 M3 回测复权使用。
+合约表含 SCD2 的 `valid_from/valid_to`；`reference show` 会把 `tick_size` 等 1e-8 定点
+整数显示成人读小数（`50000000` → `0.5`）。日历表区分“交易日 / 非交易日 / 日历未覆盖”
+三态，`--strict` 在未覆盖时返回退出码 3，M3 回测据此触发补数据；公司行动表汇总截至
+指定日期的拆分因子与累计现金分红，供 M3 回测复权使用。
 
 `snapshot` 对数据湖做内容寻址快照：`snapshot_id` 是规范化 JSON（每个 parquet 的相对路径、
 行数、字节 SHA-256）的 SHA-256 前 12 位，同一批数据无论何时计算都得到同一个 id，
@@ -163,7 +167,36 @@ release 两套库，CMake 按当前配置自动选择 ABI 一致的那套。**�
 DuckDB 目录写进 `CMAKE_PREFIX_PATH` 来混搭不同配置。CMake 现在会主动检查导入的
 DuckDB 目标是否带当前构建配置（Debug/Release）的专用库，缺少时直接配置失败并提示
 如何切换 vcpkg，不会再出现"Release 库被 Debug 悄悄链接、ctest 崩溃"的情况。CI 全程
-使用 vcpkg 版本，本机默认用 `D:/Tools/vcpkg`，两边一致。
+使用 vcpkg 版本，本机默认用 `D:/Tools/vcpkg`，两边一致。Visual Studio 多配置生成器
+在 configure 期没有 `CMAKE_BUILD_TYPE`，守卫会直接放行（导入目标本身带 Debug/Release
+全套配置，实际配置在 build 期选择）。想用 VS 生成器可直接
+`cmake --preset vs2022`，再 `cmake --build --preset vs2022-debug --config Debug`。
+
+### M1 实测验收（真实数据）
+
+数据来源：Binance 现货 BTCUSDT，5 年日线（1826 根）+ 2025 全年 1m（525600 根），
+用 `scripts/fetch_benchmark_data.py` 下载并转成 1e-8 定点 CSV；Release 预设、
+MSVC 14.44 x64，数据目录 `D:\qfterm-data`。
+
+| 指标 | 实测 | 目标 |
+|---|---|---|
+| 5 年日线 + 1 年 1m 导入 | **8.15 s** | < 120 s |
+| 同一 1m 文件重复导入 | 4.86 s，写入 0 行，跳过 525600 行 | 0 重复行 |
+| 单合约 1 年 1m 扫描查询（`bench query` 的 `scan_ms`） | **19–20 ms** | < 300 ms |
+| 同数据集完整物化回放（`replay_ms`，含 52 万 `BarRow` 构造） | 383–399 ms | 参考值，不作为查询口径 |
+| 质量报告（行数、空值、OHLC、重复） | 1m 525600 行 / 1d 1826 行，全部通过 | 全部为 0 |
+| 桌面端首屏（最近 1000 根，显示 240 根） | **57–62 ms** | < 500 ms |
+
+复现命令：
+
+```powershell
+python scripts/fetch_benchmark_data.py --out-dir D:\qft-bench-data --symbol BTCUSDT
+$qft import csv --file D:\qft-bench-data\BTCUSDT-1d-5y.csv --tf 1d --exchange BINANCE --data-dir D:\qfterm-data
+$qft import csv --file D:\qft-bench-data\BTCUSDT-1m-1y.csv --tf 1m --exchange BINANCE --data-dir D:\qfterm-data
+$qft bench query --dataset bars --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data
+$qft verify --dataset bars --tf 1m --exchange BINANCE --data-dir D:\qfterm-data --expect-rows 525600
+.\build\release\apps\desktop\qfterm.exe --bench
+```
 
 不装 Qt 也能构建 core + CLI + 测试：
 
@@ -184,6 +217,17 @@ cmake --install build\debug --prefix D:\qfterm-install
 
 用 Visual Studio 打开本目录后，`.vs\launch.vs.json` 已配置 `qfterm` 与 `qft-cli` 的启动项、
 工作目录和调试环境变量；启动项目默认为 `qfterm`。
+
+## M2 第一步 · 主窗口图表
+
+`qfterm` 启动即从数据湖读取最近 1000 根 1m K 线并画出蜡烛图 + 成交量副图（默认显示
+最近 240 根），左侧自选列表来自 `reference/instruments.parquet`，未导入时回退到内置列表。
+点击合约切换图；滚轮以鼠标位置为锚缩放，左键拖拽平移，十字光标悬浮显示 OHLCV。
+停靠布局（左自选 / 中图表 / 右视图）、当前合约和周期写入 `qfterm.ini`，重启后恢复。
+
+启动前请确认 `config/config.toml` 的 `general.data_dir` 指向已导入数据的数据湖，
+或用 `qft-cli reference import --kind instruments` 导入合约元数据。
+`qfterm --bench` 只加载一次数据并打印耗时，不进入事件循环，方便自动化验收。
 
 ## 目录结构
 

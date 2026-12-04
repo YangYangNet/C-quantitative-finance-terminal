@@ -214,16 +214,28 @@ std::string path_list_sql(const std::vector<std::filesystem::path>& files) {
   return result;
 }
 
-// CSV 与 Parquet 导入共用这一段：跨文件 anti-join 去重 -> 写 staging -> 原子提交。
+// CSV 与 Parquet 导入共用这一段：源文件内去重 -> 跨文件 anti-join -> 写 staging -> 原子提交。
 // source_sql 必须输出 bars schema 的 12 列 + year（BIGINT），不输出 Hive 分区列。
 Result<ImportStats> commit_normalized(duckdb::Connection& connection,
                                       const ImportOptions& options,
                                       const std::string& source_sql,
                                       const std::filesystem::path& parquet_dir,
                                       ImportStats stats) {
+  // 文件内部同 (symbol, ts) 只保留一条，避免外部 parquet 自带重复行入库。
+  const std::string dedup_sql =
+      "SELECT * FROM (SELECT n.*, row_number() OVER (PARTITION BY n.symbol, n.ts "
+      "ORDER BY n.ts) AS _qft_rn FROM (" + source_sql + ") n) WHERE _qft_rn = 1";
+  const auto internal_dups = run_sql(
+      connection, "SELECT coalesce(sum(c - 1), 0) FROM (SELECT count(*) AS c FROM (" +
+                      source_sql + ") d GROUP BY d.symbol, d.ts)");
+  if (!internal_dups.ok()) {
+    return Result<ImportStats>::fail(internal_dups.error("统计源文件内部重复失败"));
+  }
+  stats.duplicates += internal_dups.result->GetValue<std::int64_t>(0, 0);
+
   const auto existing_files =
       list_bar_files(options.data_root, options.timeframe, options.exchange);
-  std::string effective_source = "SELECT * FROM (" + source_sql + ") n";
+  std::string effective_source = "SELECT * FROM (" + dedup_sql + ") n";
   if (!existing_files.empty()) {
     const auto existing_view = run_sql(
         connection, "CREATE TEMP TABLE existing AS SELECT DISTINCT symbol, ts FROM read_parquet(" +
@@ -232,12 +244,12 @@ Result<ImportStats> commit_normalized(duckdb::Connection& connection,
 
     const auto skipped = run_sql(
         connection,
-        "SELECT count(*) FROM (" + source_sql + ") n WHERE EXISTS "
+        "SELECT count(*) FROM (" + dedup_sql + ") n WHERE EXISTS "
         "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)");
     if (!skipped.ok()) return Result<ImportStats>::fail(skipped.error("统计已有重复行失败"));
     stats.duplicates += skipped.result->GetValue<std::int64_t>(0, 0);
     effective_source =
-        "SELECT n.* FROM (" + source_sql + ") n WHERE NOT EXISTS "
+        "SELECT n.* FROM (" + dedup_sql + ") n WHERE NOT EXISTS "
         "(SELECT 1 FROM existing e WHERE e.symbol = n.symbol AND e.ts = n.ts)";
   }
 
@@ -623,20 +635,49 @@ Result<ImportStats> import_bars_parquet(const ParquetImportOptions& options) {
     duckdb::Connection connection(db);
 
     // 显式选 bars schema 的 12 列：源文件的 Hive 分区列（tf/exchange/year）一律忽略，
-    // 避免把导出文件拷回数据湖后 replay 出现重复 bar。
+    // 避免把导出文件拷回数据湖后 replay 出现重复 bar。外部 parquet 可能只有 OHLCV，
+    // 先看 DESCRIBE 再拼列，缺的可选列补 0，避免 DuckDB 把缺失列误解析成 SELECT 别名。
+    const std::string parquet_read =
+        "read_parquet(" + sql_path(options.parquet_file) + ", hive_partitioning=true)";
+    const auto described = run_sql(connection, "DESCRIBE SELECT * FROM " + parquet_read);
+    if (!described.ok()) {
+      cleanup();
+      return Result<ImportStats>::fail(described.error("读取 Parquet schema 失败"));
+    }
+    std::unordered_set<std::string> available;
+    for (duckdb::idx_t i = 0; i < described.result->RowCount(); ++i) {
+      available.insert(described.result->GetValue(0, i).GetValue<std::string>());
+    }
+    for (const char* required : {"ts", "symbol", "open", "high", "low", "close"}) {
+      if (available.find(required) == available.end()) {
+        cleanup();
+        return Result<ImportStats>::fail(make_error(
+            Status::numeric_parse_error, std::string{"Parquet 缺少必需列："} + required));
+      }
+    }
+    const auto optional_int = [&available](const char* name) {
+      return available.find(name) == available.end()
+                 ? std::string{"CAST(0 AS BIGINT)"}
+                 : "CAST(COALESCE(s." + std::string{name} + ", 0) AS BIGINT)";
+    };
+    const std::string close_ts_expr =
+        available.find("close_ts") == available.end()
+            ? "CAST(s.ts + " + std::to_string(*tf_ns) + " AS BIGINT)"
+            : "CAST(COALESCE(s.close_ts, s.ts + " + std::to_string(*tf_ns) + ") AS BIGINT)";
+    const std::string bar_index_expr =
+        available.find("bar_index") == available.end()
+            ? std::string{"CAST(0 AS INTEGER)"}
+            : "CAST(COALESCE(s.bar_index, 0) AS INTEGER)";
     const std::string source_sql =
-        "SELECT CAST(ts AS BIGINT) AS ts, "
-        "CAST(COALESCE(close_ts, ts + " + std::to_string(*tf_ns) + ") AS BIGINT) AS close_ts, "
-        "CAST(symbol AS VARCHAR) AS symbol, "
-        "CAST(open AS BIGINT) AS open, CAST(high AS BIGINT) AS high, "
-        "CAST(low AS BIGINT) AS low, CAST(close AS BIGINT) AS close, "
-        "CAST(COALESCE(settlement, 0) AS BIGINT) AS settlement, "
-        "CAST(COALESCE(volume, 0) AS BIGINT) AS volume, "
-        "CAST(COALESCE(turnover, 0) AS BIGINT) AS turnover, "
-        "CAST(COALESCE(open_interest, 0) AS BIGINT) AS open_interest, "
-        "CAST(COALESCE(bar_index, 0) AS INTEGER) AS bar_index, "
-        "CAST(strftime(to_timestamp(ts / 1000000000.0), '%Y') AS BIGINT) AS year "
-        "FROM read_parquet(" + sql_path(options.parquet_file) + ", hive_partitioning=true)";
+        "SELECT s.ts AS ts, " + close_ts_expr + " AS close_ts, "
+        "CAST(s.symbol AS VARCHAR) AS symbol, "
+        "CAST(s.open AS BIGINT) AS open, CAST(s.high AS BIGINT) AS high, "
+        "CAST(s.low AS BIGINT) AS low, CAST(s.close AS BIGINT) AS close, " +
+        optional_int("settlement") + " AS settlement, " + optional_int("volume") +
+        " AS volume, " + optional_int("turnover") + " AS turnover, " +
+        optional_int("open_interest") + " AS open_interest, " + bar_index_expr + " AS bar_index, "
+        "CAST(strftime(to_timestamp(s.ts / 1000000000.0), '%Y') AS BIGINT) AS year "
+        "FROM (SELECT * FROM " + parquet_read + ") AS s";
     auto created = run_sql(connection, "CREATE TEMP TABLE normalized AS " + source_sql);
     if (!created.ok()) {
       cleanup();
@@ -746,6 +787,82 @@ Result<BarVerification> verify_bars(const VerifyOptions& options) {
     return Result<BarVerification>::ok(std::move(report));
   } catch (const std::exception& error) {
     return Result<BarVerification>::fail(
+        make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));
+  }
+}
+
+Result<std::int64_t> count_bars(const CountBarsOptions& options) {
+  const auto files = list_bar_files(options.data_root, options.timeframe, options.exchange);
+  if (files.empty()) {
+    return Result<std::int64_t>::fail(
+        make_error(Status::data_dir_not_writable, "没有可查询的 bars Parquet 文件"));
+  }
+  std::string where;
+  if (!options.symbol.empty()) {
+    where = " WHERE symbol = " + sql_literal(options.symbol);
+  }
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection connection(db);
+    auto queried = run_sql(connection, "SELECT count(*) FROM read_parquet(" +
+                                           path_list_sql(files) +
+                                           ", hive_partitioning=true)" + where);
+    if (!queried.ok()) return Result<std::int64_t>::fail(queried.error("聚合查询失败"));
+    return Result<std::int64_t>::ok(queried.result->GetValue<std::int64_t>(0, 0));
+  } catch (const std::exception& error) {
+    return Result<std::int64_t>::fail(
+        make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));
+  }
+}
+
+Result<std::vector<BarRow>> load_recent_bars(const RecentBarsOptions& options) {
+  const auto files =
+      list_bar_files(options.data_root, options.timeframe, options.exchange);
+  if (files.empty()) {
+    return Result<std::vector<BarRow>>::fail(
+        make_error(Status::data_dir_not_writable, "没有可查询的 bars Parquet 文件"));
+  }
+  std::string where;
+  if (!options.symbol.empty()) {
+    where = " WHERE symbol = " + sql_literal(options.symbol);
+  }
+  const std::string sql =
+      "SELECT ts, close_ts, symbol, open, high, low, close, settlement, volume, turnover, "
+      "open_interest, bar_index FROM (SELECT ts, close_ts, symbol, open, high, low, close, "
+      "settlement, volume, turnover, open_interest, bar_index FROM read_parquet(" +
+      path_list_sql(files) + ", hive_partitioning=true)" + where +
+      " ORDER BY ts DESC LIMIT " + std::to_string(options.limit == 0 ? 1000 : options.limit) +
+      ") ORDER BY ts";
+
+  try {
+    duckdb::DuckDB db(nullptr);
+    duckdb::Connection connection(db);
+    auto queried = run_sql(connection, sql);
+    if (!queried.ok()) {
+      return Result<std::vector<BarRow>>::fail(queried.error("查询最近 K 线失败"));
+    }
+    std::vector<BarRow> bars;
+    const auto count = queried.result->RowCount();
+    bars.reserve(static_cast<std::size_t>(count));
+    for (duckdb::idx_t row = 0; row < count; ++row) {
+      BarRow bar;
+      bar.ts = queried.result->GetValue<std::int64_t>(0, row);
+      bar.close_ts = queried.result->GetValue<std::int64_t>(1, row);
+      bar.symbol = queried.result->GetValue(2, row).ToString();
+      bar.open = queried.result->GetValue<std::int64_t>(3, row);
+      bar.high = queried.result->GetValue<std::int64_t>(4, row);
+      bar.low = queried.result->GetValue<std::int64_t>(5, row);
+      bar.close = queried.result->GetValue<std::int64_t>(6, row);
+      bar.settlement = queried.result->GetValue<std::int64_t>(7, row);
+      bar.volume = queried.result->GetValue<std::int64_t>(8, row);
+      bar.turnover = queried.result->GetValue<std::int64_t>(9, row);
+      bar.open_interest = queried.result->GetValue<std::int64_t>(10, row);
+      bar.bar_index = static_cast<std::int32_t>(queried.result->GetValue<std::int64_t>(11, row));
+      bars.push_back(std::move(bar));
+    }
+    return Result<std::vector<BarRow>>::ok(std::move(bars));
+  } catch (const std::exception& error) {
+    return Result<std::vector<BarRow>>::fail(
         make_error(Status::internal_error, std::string{"DuckDB 异常："} + error.what()));
   }
 }

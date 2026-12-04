@@ -47,9 +47,10 @@ struct AdjustmentInfo {
   std::int64_t cash_dividend = 0;  // 截至 as_of 的现金分红合计（1e-8 定点）
 };
 
+// 默认拒绝空表，避免只有表头的 CSV 把已有快照覆盖成空；确实要清空时传 allow_empty=true。
 [[nodiscard]] qft::core::Result<void> import_reference_csv(
     ReferenceKind kind, const std::filesystem::path& csv_file,
-    const std::filesystem::path& data_root);
+    const std::filesystem::path& data_root, bool allow_empty = false);
 
 [[nodiscard]] qft::core::Result<std::vector<InstrumentRow>> load_instruments(
     const std::filesystem::path& data_root);
@@ -60,7 +61,14 @@ struct AdjustmentInfo {
 [[nodiscard]] qft::core::Result<std::vector<CorporateActionRow>> load_corporate_actions(
     const std::filesystem::path& data_root, const std::string& symbol);
 
-// 指定交易所与日期是否是交易日；日历里没有该日期时返回 false（不报错）。
+enum class CalendarDayStatus { trading, non_trading, not_covered };
+
+// 日历三态：交易日 / 明确非交易日 / 日历未覆盖。M3 回测用 not_covered 触发补数据。
+[[nodiscard]] qft::core::Result<CalendarDayStatus> calendar_day_status(
+    const std::filesystem::path& data_root, const std::string& exchange,
+    const std::string& trade_date);
+
+// 兼容旧调用：日历里没有该日期时按非交易日处理（不报错）。
 [[nodiscard]] qft::core::Result<bool> is_trading_day(
     const std::filesystem::path& data_root, const std::string& exchange,
     const std::string& trade_date);

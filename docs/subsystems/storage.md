@@ -247,15 +247,13 @@ CLI（`qft-cli`）承担批量操作，UI 只调用同一库：
 qft-cli import csv    --file bars.csv --tf 1m --exchange SHFE   # symbol 取自 CSV 列
 qft-cli import parquet --file other_bars.parquet --tf 1m --exchange SHFE
 qft-cli reference import --kind instruments --file instruments.csv
-qft-cli reference import --kind calendar    --file calendar.csv
+qft-cli reference import --kind calendar    --file calendar.csv [--force]
 qft-cli reference import --kind actions     --file actions.csv
-qft-cli calendar check --date 2026-01-05 --exchange SHFE
+qft-cli reference show   --kind instruments --data-dir D:\qfterm-data
+qft-cli calendar check --date 2026-01-05 --exchange SHFE [--strict]
 qft-cli action factor --symbol rb2601 --as-of 2026-03-01
 qft-cli export        --dataset bars --tf 1m --symbol rb2601 --from 2026-01-01 --to 2026-12-31 --out rb2601.parquet
-qft-cli verify        --dataset ticks --date 2026-12-03
-qft-cli compact       --dataset ticks --before 2026-11-01
-qft-cli snapshot      --create --name baseline-2026
-qft-cli backup        --out D:\backup\qfterm-20261203.zip
+qft-cli snapshot      --data-dir D:\qfterm-data
 ```
 
 导入规则：
@@ -265,9 +263,13 @@ qft-cli backup        --out D:\backup\qfterm-20261203.zip
   anti-join；同一文件重复导入不会增加行数，重复行数计入报告，不静默覆盖。
 - CSV 价格列是 1e-8 定点整数：`3500.5` 必须写成 `350050000000`；报错时给出该样例。
 - `import parquet` 显式按 bars schema 选列，忽略源文件的 Hive 分区列；`export` 也只写
-  schema 内的 12 列，因此导出文件拷回数据湖不会造成重复 bar。
+  schema 内的 12 列，因此导出文件拷回数据湖不会造成重复 bar。导入时先按 `(symbol, ts)`
+  做源文件内去重，再与目标分区已有数据做 anti-join。
 - 质量报告里的 `gap_violations` 只统计相邻 `ts` 的物理间隔，午休、夜盘断开和周末都会
-  计入；在交易日历落地前它只是报告指标，不参与 `ok()` / CLI 退出码判定。
+  计入；在交易日历落地前它只是报告指标，不参与 `ok()` / CLI 退出码判定。乱序在导入时
+  由 `ORDER BY ts` 规范化，入库后的报告不再判定乱序。
+- `reference import` 默认拒绝只有表头的空 CSV，避免误清空已有快照；确需清空传 `--force`。
+- `calendar check` 区分“交易日 / 非交易日 / 日历未覆盖”三态；`--strict` 在未覆盖时退出码 3。
 - 大批量导入前预估行数与磁盘占用，超阈值要求 `--yes`。
 - 导入完成后自动跑质量检查（[行情 §11](market-data.md#11-数据质量检查)），失败则输出错误报告且**不提交**（写临时分区，通过后 rename）。
 

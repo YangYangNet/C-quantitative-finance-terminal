@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <duckdb.hpp>
+
 #include <qft/core/result.hpp>
 #include <qft/storage/bar_store.hpp>
 #include <qft/storage/dataset.hpp>
@@ -276,9 +278,16 @@ TEST(Storage, ReferenceTablesLoadAndQuery) {
   const auto closed = qft::storage::is_trading_day(temp.path, "SHFE", "2026-01-06");
   ASSERT_TRUE(closed);
   EXPECT_FALSE(*closed);
-  const auto missing = qft::storage::is_trading_day(temp.path, "SHFE", "2026-01-07");
+  const auto trading_status =
+      qft::storage::calendar_day_status(temp.path, "SHFE", "2026-01-05");
+  ASSERT_TRUE(trading_status);
+  EXPECT_EQ(*trading_status, qft::storage::CalendarDayStatus::trading);
+  const auto closed_status = qft::storage::calendar_day_status(temp.path, "SHFE", "2026-01-06");
+  ASSERT_TRUE(closed_status);
+  EXPECT_EQ(*closed_status, qft::storage::CalendarDayStatus::non_trading);
+  const auto missing = qft::storage::calendar_day_status(temp.path, "SHFE", "2026-01-07");
   ASSERT_TRUE(missing);
-  EXPECT_FALSE(*missing);  // 日历未覆盖的日期按非交易日处理，不报错
+  EXPECT_EQ(*missing, qft::storage::CalendarDayStatus::not_covered);
 
   const auto actions_csv = temp.path / "actions.csv";
   {
@@ -306,6 +315,70 @@ TEST(Storage, ReferenceTablesLoadAndQuery) {
   }
   EXPECT_FALSE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::actions,
                                                   bad_actions, temp.path));
+}
+
+TEST(Storage, EmptyReferenceCsvDoesNotOverwriteSnapshot) {
+  TempDir temp;
+  const auto calendar_csv = temp.path / "calendar.csv";
+  {
+    std::ofstream out(calendar_csv, std::ios::binary | std::ios::trunc);
+    out << "exchange,trade_date,is_trading_day,sessions_json,note\n"
+        << "SHFE,2026-01-05,true,,正常交易日\n";
+  }
+  ASSERT_TRUE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::calendars,
+                                                 calendar_csv, temp.path));
+
+  const auto empty_csv = temp.path / "empty-calendar.csv";
+  {
+    std::ofstream out(empty_csv, std::ios::binary | std::ios::trunc);
+    out << "exchange,trade_date,is_trading_day,sessions_json,note\n";
+  }
+  EXPECT_FALSE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::calendars,
+                                                  empty_csv, temp.path));
+  const auto still_trading = qft::storage::calendar_day_status(temp.path, "SHFE", "2026-01-05");
+  ASSERT_TRUE(still_trading);
+  EXPECT_EQ(*still_trading, qft::storage::CalendarDayStatus::trading);
+
+  // 显式 force 才允许用空表覆盖（运维明确要清空时仍可做到）。
+  ASSERT_TRUE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::calendars,
+                                                 empty_csv, temp.path, true));
+  const auto cleared = qft::storage::load_calendar(temp.path, "SHFE");
+  ASSERT_TRUE(cleared);
+  EXPECT_TRUE(cleared->empty());
+}
+
+TEST(Storage, ParquetImportDeduplicatesRowsWithinSourceFile) {
+  TempDir temp;
+  const auto source = temp.path / "duplicated.parquet";
+  constexpr std::int64_t ts = 1'767'225'600'000'000'000LL;
+  constexpr std::int64_t close_ts = ts + kNsPerMinute;
+  duckdb::DuckDB db(nullptr);
+  duckdb::Connection connection(db);
+  const std::string copy_sql =
+      "COPY (SELECT * FROM (VALUES "
+      "(" + std::to_string(ts) + "::BIGINT," + std::to_string(close_ts) +
+      "::BIGINT,'rb2601',350000000000::BIGINT,350050000000::BIGINT,349950000000::BIGINT,"
+      "350020000000::BIGINT,123::BIGINT),(" + std::to_string(ts) + "::BIGINT," +
+      std::to_string(close_ts) +
+      "::BIGINT,'rb2601',350000000000::BIGINT,350050000000::BIGINT,349950000000::BIGINT,"
+      "350020000000::BIGINT,123::BIGINT)) AS t(ts,close_ts,symbol,open,high,low,close,volume)) TO '" +
+      source.generic_string() + "' (FORMAT PARQUET)";
+  auto created = connection.Query(copy_sql);
+  ASSERT_TRUE(created && !created->HasError()) << (created ? created->GetError() : "no result");
+
+  qft::storage::ParquetImportOptions options;
+  options.parquet_file = source;
+  options.data_root = temp.path;
+  auto imported = qft::storage::import_bars_parquet(options);
+  ASSERT_TRUE(imported) << (imported ? "" : imported.error().message);
+  EXPECT_EQ(imported->rows, 1);
+  EXPECT_EQ(imported->duplicates, 1);
+
+  const auto verified = qft::storage::verify_bars({temp.path, "1m", "SHFE"});
+  ASSERT_TRUE(verified) << (verified ? "" : verified.error().message);
+  EXPECT_EQ(verified->rows, 1);
+  EXPECT_EQ(verified->duplicate_violations, 0);
+  EXPECT_TRUE(verified->ok());
 }
 
 TEST(Storage, ExportThenImportParquetIsIdempotent) {
