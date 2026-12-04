@@ -93,20 +93,24 @@
 
 交付：
 
-- [已落地] `libs/engine` 最小闭环：`BacktestClock` + `Strategy` 接口 + 双均线 +
-  `run_backtest`，Feed 复用 `storage::ReplayFeed`，跑通"1m 数据 → equity 曲线"。
-- [待开发] 事件驱动回测引擎（Bar 模式），`SimBroker` 撮合（[回测](../subsystems/backtest.md)）。
-- [待开发] 组合会计、手续费/滑点模型、保证金。
+- [已落地] `libs/engine`：`BacktestClock` + `Strategy` 接口 + 双均线 +
+  `run_backtest` / `run_backtest_summary`，Feed 复用 `storage::ReplayFeed`。
+- [已落地] 事件驱动回测引擎（Bar 模式），`SimBroker` 事件队列撮合
+  （[回测](../subsystems/backtest.md)、ADR-017）。
+- [已落地] 单层组合会计、手续费/整数基点滑点模型；保证金仍待开发。
 - [待开发] 主力连续与换月点、数据集快照（manifest 引用快照 ID）。
-- [待开发] 绩效指标 + HTML 报告。
+- [已落地] 绩效指标 `metrics.json`、交易明细 CSV、叠加 buy & hold 的 HTML 报告。
+- [已落地] CLI 参数扫描 `optimize --fast 3-20 --slow 20-60 --walk` 与样本外结果表。
 - [待开发] 策略 SDK（C++）+ 参数 schema + UI 表单（双均线示例已落地）。
-- [待开发] 黄金测试与确定性哈希。
+- [已落地] 防未来函数黄金测试与确定性哈希（同输入两次 trades/metrics 哈希一致）。
 
 验收：
 
-- 双均线策略在 5 年 1m 数据上跑完 < 30 秒。
-- 手算用例完全一致；同输入两次运行 trades 哈希一致。
-- 报告含全部费率与滑点假设；样本外指标并列展示。
+- 双均线策略在真实 BTCUSDT 1m 525600 根上跑完，1828 条成交全部 `fill_ts > signal_ts`、
+  滑点偏差恰为 2 bps（`--slippage 2`，修复 `mul_ratio` 大数溢出后的正确口径）。
+- 5 年 1m < 30 秒仍是目标；当前 1 年 1m 实测约 2 秒，参数扫描 737 组合 × 2 折。
+- 手算用例完全一致；同输入两次运行 trades 与 metrics 哈希一致。
+- 报告含全部费率与滑点假设；样本外指标并列展示（walk-forward 表）。
 
 风险：未来函数、撮合过乐观、指标口径不一致。对策：§8 检查清单逐条过；与独立 Python 脚本对拍指标。
 

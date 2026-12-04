@@ -266,7 +266,7 @@
 ## ADR-016 · 回测最小闭环采用同根收盘价成交
 
 - 日期：2026-12-04
-- 状态：Accepted（限 M3 起步最小闭环；完整引擎按 ADR-013 引入 `SimBroker` 后取代）
+- 状态：Superseded by ADR-017
 
 **背景**：M3 起步要先用现有 Parquet bar 跑通"Feed + 双均线 → equity 曲线"的最小闭环。完整撮合目标（`docs/subsystems/backtest.md` §2/§4.3）要求"信号在 ts 收口、订单下一根 open ± 滑点成交"，需要事件队列与 `SimBroker` 状态机；但当时 `libs/engine` 只有逐 bar 同步循环，没有订单生命周期。
 
@@ -277,6 +277,38 @@
 **转换条件**：引入 `SimBroker` + 事件队列后，改为"下一根 open + 滑点"，补 §8 防未来函数断言与 §13 黄金测试，届时本 ADR 标记为 Superseded。
 
 **替代**：一开始就直接实现完整 `SimBroker`（工作量更大，推迟最小闭环跑通）；用 Python 回测（与 C++ 策略 API 不统一，违背 ADR-013）。
+
+**为何被取代**：ADR-016 的转换条件已满足——`SimBroker` 事件队列、下一根 open ± 滑点、§8 防未来函数断言与 §13 黄金测试均已落地，见 ADR-017。**不要再按本条写同根 close 撮合。**
+
+---
+
+## ADR-017 · SimBroker 事件队列消除回测 look-ahead
+
+- 日期：2026-12-04
+- 状态：Accepted
+
+**背景**：ADR-016 的最小闭环在 bar 收口用 `close` 产生信号并同根成交，违反回测最重要的不变量"策略在 `ts` 看到的行情最多到 `ts`，订单在 `ts` 之后才可能成交"（[回测 §2](../subsystems/backtest.md)）。这是典型 look-ahead，任何收益数字都不可外推。
+
+**决策**：引入 `SimBroker` + 单事件队列：`Strategy::on_bar` 只在 bar 收口后调用并输出目标仓位，信号带 `signal_ts/signal_bar` 进入队列；下一根 bar 的 `open` 按保守滑点成交（买 `open×(1+bps/10000)`，卖 `open×(1-bps/10000)`），成交记录同时保留 `signal_ts` 与 `fill_ts`。`fill_is_causal()` 要求 `fill_ts > signal_ts`，违规时以独立原因 `EndReason::LookaheadViolation` 显式终止（不用 `assert` 中止进程，Debug/Release 行为一致），与定点溢出 `ArithmeticSaturated` 分开报告。挂单默认 GTC-1：只在下一根 open 尝试一次，失败即撤销并计入 `expired_orders`，不永久挂起。费用按成交额单边收取，经 `Decimal::mul_ratio` 的 128 位定点乘法计算。
+
+**后果**：正面——消除同根收盘价信号同根成交的 look-ahead，滑点/费用可复现（同一输入两次运行 trades/metrics 哈希一致），交易明细可审计信号与成交时间；负面——实现复杂度上升，且 bar 内路径未知仍使"下一根 open 必成交"是保守近似，不建模成交量/排队。真实 BTCUSDT 1m 双均线（`--fee 0.0005 --slippage 2`）实测 525600 根、`lookahead_violations=0`、1828 条成交均满足 `fill_ts > signal_ts`，成交价相对当根 open 偏差恰为 2 bps。修复 `Decimal::mul_ratio` 大数溢出后 `total_return=-0.621465`，与 0 滑点 `-0.619779` 同量级（此前 bug 虚假亏到 -99.5%）。
+
+**替代**：继续用同根 close（ADR-016，已被取代）；用 tick 级订单簿重建（超出 v1 范围，见回测 §4.4）。
+
+**复查**：若接入 tick 数据，再评估 `SpreadBased` 滑点与逐档成交；若性能不足，再评估多进程参数扫描（当前 737 组合 × 2 折 walk-forward）。
+
+---
+
+## ADR-018 · 金额乘比率改用 128 位中间量
+
+- 日期：2026-12-04
+- 状态：Accepted
+
+**背景**：`Decimal::mul_ratio(ratio)` 旧实现为 `saturated_mul(raw_, llround(ratio*1e8)) / 1e8`。raw 本身已带 1e-8 标度，再乘 `ratio*1e8` 的定点因子把乘积放大了 1e16 倍，一旦 `raw > 9.2e10`（即价格 > 922 元）即饱和到 `INT64_MAX`，除以 1e8 后错成 `922.33720369`。`Money × double`（费用/滑点）走的正是此函数：BTCUSDT 开盘价 93796.35 在 2 bps 滑点下成交价错成 922.34，数量从 2 手暴涨到 216 手，`total_return` 虚假亏到 -99.5%。旧单测只测了 100.00×0.1、10.00×0.015 等小额，未覆盖大数。
+
+**决策**：MSVC 无 `__int128`，用 32 位 limbs 手写 64×64→128 乘法与 128/64 长除法，先算 `raw × ratio` 的 128 位中间量、四舍五入后再判 int64 饱和。补回归用例：`93796.35×1.0002=93815.10927`、`100×0.0005=0.05`、`100×0.01=1.00`，以及引擎集成用例"价格 > 1000 且带滑点"。
+
+**后果**：正面——所有 >922 元的金额乘比率（滑点、手续费）恢复正确，实测 2 bps 与 0 滑点收益同量级；负面——`mul_ratio` 从一次乘法变为 limbs 循环，但该路径不在 UI 热路径，实测无影响。饱和语义保留（极端 ratio 仍裁剪到 int64 边界）。
 
 ---
 
@@ -299,7 +331,9 @@
 | 013 | 回测实盘统一 | Accepted |
 | 014 | Schema/文档版本化 | Accepted |
 | 015 | QPainter + LOD 图表 | Accepted |
-| 016 | 最小闭环同根 close 成交 | Accepted |
+| 016 | 最小闭环同根 close 成交 | Superseded by 017 |
+| 017 | SimBroker 事件队列消除 look-ahead | Accepted |
+| 018 | 金额乘比率改用 128 位中间量 | Accepted |
 
 ---
 

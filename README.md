@@ -295,48 +295,70 @@ $qft bench page --dataset bars --tf 1m --symbol BENCH1M --exchange BENCHX --data
 `--bench-paging` 是**真实 GUI**（`show()` + 事件循环）连续翻页基准：先画最近一页，
 再逐页 prepend 更早的 5000 根并强制重绘，输出 prepend 与整帧的 p50/p95/max。
 
-## M3 起步 · 回测最小闭环
+## M3 收尾 · 回测（无 look-ahead）
 
-`libs/engine` 提供 `BacktestClock`（单调 UTC ns 时钟）、`Strategy` 接口、
-`MaCrossStrategy`（双均线）与模板函数 `run_backtest<FeedT>`；Feed 复用 M1 的
-`storage::ReplayFeed`（从 Parquet 按 ts 顺序读 BarRow）。引擎按**同根收盘价**撮合、
-整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线、成交列表与 `metrics.json`。
-**当前口径是"信号同根 close 成交、无滑点"，存在轻微 look-ahead、收益不可外推**
-（见 [ADR-016](docs/reference/adr.md#adr-016-回测最小闭环采用同根收盘价成交)）。
+`libs/engine` 提供 `BacktestClock`、`Strategy` 接口、`MaCrossStrategy`、
+`SimBroker` 事件队列，以及 `run_backtest<FeedT>` / `run_backtest_summary<FeedT>`；
+Feed 复用 M1 的 `storage::ReplayFeed`。策略在 bar 收口产生信号，
+下一根 `open ± 滑点` 成交；`fill_ts > signal_ts` 由 §8 断言强制。
+旧的同根 close 口径 ADR-016 已被 [ADR-017](docs/reference/adr.md) 取代。
+
+- `backtest` 输出 equity CSV、交易明细 CSV、`metrics.json` 与叠加 buy & hold 的 HTML 曲线。
+- `optimize` 做网格搜索与 walk-forward 样本外验证，输出可复现结果表。
 
 **真实数据（推荐，跑满一年 1m，不饱和）**：
 
 ```powershell
 $qft backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
-  --fast 5 --slow 20 --cash 200000 --fee 0.0005 `
-  --out equity-btcusdt.csv --report metrics-btcusdt.json --html equity-btcusdt.html
+  --fast 5 --slow 20 --cash 200000 --fee 0.0005 --slippage 2 `
+  --out equity-btcusdt.csv --trades trades-btcusdt.csv `
+  --report metrics-btcusdt.json --html equity-btcusdt.html
 ```
 
-实测：`bars=525600 trades=1323`（跑满 525600 根）、equity CSV 525600 行、
-`final=75957.77 total_return=-0.62 max_drawdown=0.62 win_rate=0.21 fee_ratio=0.65`，
-`ended_reason=end_of_feed`；`metrics.json` 与 equity 曲线末行完全一致。
-高频双均线在真实数据上被手续费吞噬（费用占比 65%）是合理结果，同根 close 撮合未出现离谱收益。
+实测（修复 `Decimal::mul_ratio` 大数溢出后的正确口径）：
+`bars=525600 closed_trades=914`（交易明细 1828 行，含双边）、
+`final=75706.95 total_return=-0.621465 cagr=-0.621466 max_drawdown=0.624778 win_rate=0.1554`，
+`lookahead_violations=0`、`ended_reason=end_of_feed`。
+1828 条成交全部满足 `fill_ts > signal_ts`，且成交价相对当根 `open` 的偏差恰为 2 bps
+（≤0.02%）；0 滑点基线 `total_return=-0.619779`、`win_rate=0.2127`，二者同量级。
+注意：`Decimal::mul_ratio` 曾把 raw（已带 1e-8 标度）再乘 `ratio*1e8` 放大 1e16 倍，
+导致 >922 元的金额饱和成 `922.33720369`、虚假亏到 -99.5%；现已用 128 位中间量修复。
+目标仓位策略在资金不足以买 1 手时会逐根重试，`expired_orders≈498076` 是 GTC-1
+撤销计数的可解释结果，不是 bug。
 
-**合成数据（仅流程验证，会饱和）**：
+**合成数据（流程验证，会定点溢出终止）**：
 
 ```powershell
 $qft backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-data `
-  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --report metrics.json
+  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --slippage 2 --report metrics.json
 ```
 
-实测：第 **429921** 根因定点溢出终止，CLI 打印"第 429921 根因定点溢出终止"，
-`bars=429921` 与 equity CSV 行数、`termination_bar` 三者一致；
-`ended_reason=arithmetic_saturated`。定点上限约 922 亿元，BENCH1M 满仓复利撞顶后
-**显式终止**而非静默跳过（旧实现只回测了 428,656 根却输出像正常结束）。
-BENCH1M 是合成数据，`total_return=46116` 只是数值游戏，不可当收益展示。
-详见 [回测子系统 §15](docs/subsystems/backtest.md#15-m3-起步最小闭环当前实现)。
+实测：第 **433590** 根因定点溢出终止，`bars=433590`、equity CSV 同行数，
+`total_return=46116.9`、`cagr=null`（附 `cagr_note`）、`lookahead_violations=0`。
+BENCH1M 是合成大幅震荡数据，满仓复利撞 `int64` 上限，数字只用于验证流程，
+不可当作策略收益展示。定点溢出的显式终止语义由单测覆盖；提前终止时
+`cagr` 写 `null` 并附 `cagr_note`。
+
+**参数扫描与样本外**：
+
+```powershell
+$qft optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
+  --fast 3-20 --slow 20-60 --walk --folds 2 --cash 200000 --fee 0.0005 --slippage 2 `
+  --out optimize.csv
+```
+
+实测 737 组合（`fast < slow`，已排除 fast==slow 的零交易退化组合）、2 折
+walk-forward：fold1 OOS `-0.4952`、fold2 OOS `-0.5752`，样本外同样亏损，
+说明高频双均线在真实费用+滑点下无稳定正收益，不可只看训练期最优参数。
+`optimize` 用 `vector<BarRow>` 全量载入（1M 根约 64MB），网格再大需注意内存。
+详见 [回测子系统](docs/subsystems/backtest.md)。
 
 ## 目录结构
 
 ```
 libs/core/       配置、Decimal、Result、日志、版本
 libs/indicators/ SMA / EMA 纯函数
-libs/engine/     M3 起步：BacktestClock、Strategy、双均线、run_backtest
+libs/engine/     M3：BacktestClock、Strategy/双均线、SimBroker、回测与报告
 storage/         Parquet 导入、DuckDB 查询/校验、ReplayFeed、快照/导出
 apps/desktop/    Qt Widgets 图表（qfterm）
 apps/cli/        命令行（qft-cli）
