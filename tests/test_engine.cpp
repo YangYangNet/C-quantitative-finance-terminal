@@ -5,13 +5,18 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <limits>
+#include <sstream>
+#include <string>
 #include <vector>
 
 namespace {
 
 using qft::engine::BacktestClock;
 using qft::engine::BacktestConfig;
+using qft::engine::BacktestResult;
 using qft::engine::MaCrossStrategy;
 using qft::engine::TargetPosition;
 
@@ -30,6 +35,29 @@ class VectorFeed {
   std::size_t cursor_ = 0;
 };
 
+// 在指定 bar 收口时给出一次目标仓位，之后保持不变，用于精确断言成交时间。
+class SignalOnceStrategy final : public qft::engine::Strategy {
+ public:
+  SignalOnceStrategy(TargetPosition target, std::size_t at_bar)
+      : target_to_emit_(target), at_bar_(at_bar) {}
+  void on_bar(const qft::storage::BarRow&, TargetPosition,
+              BacktestClock&) override {
+    if (seen_ + 1 == at_bar_) target_ = target_to_emit_;
+    ++seen_;
+  }
+  [[nodiscard]] TargetPosition target() const noexcept override { return target_; }
+  void reset() noexcept override {
+    seen_ = 0;
+    target_ = TargetPosition::Flat;
+  }
+
+ private:
+  TargetPosition target_to_emit_ = TargetPosition::Flat;
+  std::size_t at_bar_ = 1;
+  std::size_t seen_ = 0;
+  TargetPosition target_ = TargetPosition::Flat;
+};
+
 qft::storage::BarRow make_bar(std::int64_t ts, std::int64_t price) {
   qft::storage::BarRow bar;
   bar.ts = ts;
@@ -40,6 +68,19 @@ qft::storage::BarRow make_bar(std::int64_t ts, std::int64_t price) {
   bar.close = price;
   bar.volume = 1;
   return bar;
+}
+
+qft::storage::BarRow make_bar(std::int64_t ts, std::int64_t open, std::int64_t close) {
+  auto bar = make_bar(ts, close);
+  bar.open = open;
+  return bar;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+  std::ifstream in(path, std::ios::binary);
+  std::ostringstream os;
+  os << in.rdbuf();
+  return os.str();
 }
 
 TEST(Engine, ClockIsMonotonicAndResettable) {
@@ -108,12 +149,165 @@ TEST(Engine, BacktestProducesEquityCurveAndRespectsCash) {
   EXPECT_EQ(result.equity_curve.size(), 40u);
   EXPECT_FALSE(result.trades.empty());
   EXPECT_GT(result.final_equity_raw, 0);
+  EXPECT_EQ(result.lookahead_violations, 0u);
   for (const auto& point : result.equity_curve) {
     EXPECT_GE(point.equity_raw, 0);
     EXPECT_GE(point.position, 0);
   }
   EXPECT_GE(result.max_drawdown, 0.0);
   EXPECT_LE(result.max_drawdown, 1.0);
+}
+
+TEST(Engine, FillsAtNextBarOpenWithSlippageAndNeverAtSignalBar) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  std::vector<qft::storage::BarRow> bars;
+  bars.push_back(make_bar(1 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(2 * 60'000'000'000LL, 110 * kScale));
+  bars.push_back(make_bar(3 * 60'000'000'000LL, 120 * kScale));
+  VectorFeed feed(bars);
+  SignalOnceStrategy strategy(TargetPosition::Long, 1);
+  BacktestConfig config;
+  config.initial_cash_raw = 1000 * kScale;
+  config.slippage_bps = 10;  // 买 +10 bp
+
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  ASSERT_EQ(result.trades.size(), 1u);
+  const auto& trade = result.trades.front();
+  EXPECT_EQ(trade.signal_bar, 1u);
+  EXPECT_EQ(trade.fill_bar, 2u);
+  EXPECT_EQ(trade.signal_ts, bars[0].ts);
+  EXPECT_EQ(trade.ts, bars[1].ts);
+  EXPECT_GT(trade.ts, trade.signal_ts);  // §8 防未来函数断言
+  EXPECT_EQ(trade.price_raw, qft::engine::apply_slippage(bars[1].open, true, 10));
+  EXPECT_GT(trade.slippage_raw, 0);
+  EXPECT_EQ(result.equity_curve[0].position, 0);  // 信号 bar 不成交
+  EXPECT_GT(result.equity_curve[1].position, 0);  // 下一根 open 成交
+  EXPECT_EQ(result.lookahead_violations, 0u);
+}
+
+// 回归：价格 > 1000 元且带滑点时，撮合价必须接近 open*(1+bps/10000)，
+// 不能因 mul_ratio 溢出变成 922.33720369、数量从 2 手暴涨到 216 手。
+TEST(Engine, SlippageOnLargePriceUsesExactFixedPoint) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  const std::int64_t open_price = qft::core::Decimal::parse("93796.35")->raw();
+  const std::int64_t expected = qft::core::Decimal::parse("93815.10927")->raw();
+  EXPECT_EQ(qft::engine::apply_slippage(open_price, true, 2), expected);
+  EXPECT_EQ(qft::engine::apply_slippage(open_price, false, 2),
+            qft::core::Decimal::parse("93777.59073")->raw());
+
+  // 端到端：200000 元、2 bps 买入，数量应是 ~2 手而不是 ~216 手。
+  std::vector<qft::storage::BarRow> bars;
+  bars.push_back(make_bar(1 * 60'000'000'000LL, 90000 * kScale));
+  bars.push_back(make_bar(2 * 60'000'000'000LL, open_price));
+  bars.push_back(make_bar(3 * 60'000'000'000LL, open_price));
+  VectorFeed feed(bars);
+  SignalOnceStrategy strategy(TargetPosition::Long, 1);
+  BacktestConfig config;
+  config.initial_cash_raw = 200000 * kScale;
+  config.slippage_bps = 2;
+  config.fee_rate = 0.0005;
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  ASSERT_EQ(result.trades.size(), 1u);
+  const auto& trade = result.trades.front();
+  EXPECT_EQ(trade.price_raw, expected);
+  EXPECT_LE(trade.quantity, 3);
+  EXPECT_GT(trade.quantity, 0);
+  EXPECT_EQ(result.lookahead_violations, 0u);
+}
+
+TEST(Engine, FillCausalityCheckRejectsNonCausalTimestamps) {
+  qft::engine::Fill fill;
+  fill.signal_ts = 100;
+  fill.fill_ts = 100;  // 同一 ts 不允许成交
+  EXPECT_FALSE(qft::engine::fill_is_causal(fill));
+  fill.fill_ts = 101;
+  EXPECT_TRUE(qft::engine::fill_is_causal(fill));
+}
+
+// 未来函数必须有独立终止原因，不能塞进 ArithmeticSaturated（那是数值溢出）。
+// 构造两根 ts 相同的 bar：信号在 bar1 收口产生，bar2 的 open 成交时 fill_ts == signal_ts。
+TEST(Engine, LookaheadViolationHasSeparateEndReason) {
+  std::vector<qft::storage::BarRow> bars;
+  bars.push_back(make_bar(100, 100 * qft::core::Decimal::kScale));
+  bars.push_back(make_bar(100, 110 * qft::core::Decimal::kScale));  // 与信号同 ts
+  VectorFeed feed(bars);
+  SignalOnceStrategy strategy(TargetPosition::Long, 1);
+  BacktestConfig config;
+  config.initial_cash_raw = 1000 * qft::core::Decimal::kScale;
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  EXPECT_EQ(result.ended_reason, qft::engine::EndReason::LookaheadViolation);
+  EXPECT_FALSE(result.arithmetic_saturated);  // 与定点溢出分开
+  EXPECT_EQ(result.lookahead_violations, 1u);
+  EXPECT_EQ(result.termination_bar, 2u);
+  EXPECT_TRUE(result.trades.empty());  // 违规 fill 不记入成交
+}
+
+// 只在第 1 根发一次 Long，第 2 根起回 Flat，避免引擎因 target!=current 反复重挂。
+class OneShotThenFlatStrategy final : public qft::engine::Strategy {
+ public:
+  void on_bar(const qft::storage::BarRow&, TargetPosition, BacktestClock&) override {
+    ++seen_;
+    target_ = seen_ == 1 ? TargetPosition::Long : TargetPosition::Flat;
+  }
+  [[nodiscard]] TargetPosition target() const noexcept override { return target_; }
+  void reset() noexcept override {
+    seen_ = 0;
+    target_ = TargetPosition::Flat;
+  }
+
+ private:
+  std::size_t seen_ = 0;
+  TargetPosition target_ = TargetPosition::Flat;
+};
+
+// 挂单默认 GTC-1：下一根 open 资金不足无法成交时撤销，不永久挂起。
+TEST(Engine, PendingOrderExpiresWhenFillFails) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  std::vector<qft::storage::BarRow> bars;
+  bars.push_back(make_bar(1 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(2 * 60'000'000'000LL, 200 * kScale));  // 买不起 1 手
+  bars.push_back(make_bar(3 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(4 * 60'000'000'000LL, 100 * kScale));
+  VectorFeed feed(bars);
+  OneShotThenFlatStrategy strategy;
+  BacktestConfig config;
+  config.initial_cash_raw = 100 * kScale;  // 100 元，买不起 200 元的 1 手
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  EXPECT_EQ(result.expired_orders, 1u);
+  EXPECT_EQ(result.pending_at_end, 0u);  // 已撤销，不会挂到结尾
+  EXPECT_TRUE(result.trades.empty());
+  EXPECT_EQ(result.ended_reason, qft::engine::EndReason::EndOfFeed);
+}
+
+TEST(Engine, SlippageAndFeeAreReproducible) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  std::vector<qft::storage::BarRow> bars;
+  for (std::size_t i = 0; i < 6; ++i) {
+    const std::int64_t price = (100 + static_cast<std::int64_t>(i) * 5) * kScale;
+    bars.push_back(make_bar(static_cast<std::int64_t>(i + 1) * 60'000'000'000LL, price));
+  }
+  BacktestConfig config;
+  config.initial_cash_raw = 1000 * kScale;
+  config.fee_rate = 0.0005;
+  config.slippage_bps = 5;
+
+  VectorFeed feed_a(bars);
+  SignalOnceStrategy strategy_a(TargetPosition::Long, 1);
+  const auto a = qft::engine::run_backtest(feed_a, strategy_a, config);
+  VectorFeed feed_b(bars);
+  SignalOnceStrategy strategy_b(TargetPosition::Long, 1);
+  const auto b = qft::engine::run_backtest(feed_b, strategy_b, config);
+
+  ASSERT_EQ(a.trades.size(), b.trades.size());
+  for (std::size_t i = 0; i < a.trades.size(); ++i) {
+    EXPECT_EQ(a.trades[i].ts, b.trades[i].ts);
+    EXPECT_EQ(a.trades[i].price_raw, b.trades[i].price_raw);
+    EXPECT_EQ(a.trades[i].fee_raw, b.trades[i].fee_raw);
+    EXPECT_EQ(a.trades[i].quantity, b.trades[i].quantity);
+    EXPECT_EQ(a.trades[i].signal_ts, b.trades[i].signal_ts);
+  }
+  EXPECT_EQ(a.total_fee_raw, b.total_fee_raw);
+  EXPECT_EQ(a.final_equity_raw, b.final_equity_raw);
 }
 
 TEST(Engine, EmptyFeedReturnsInitialCash) {
@@ -131,16 +325,19 @@ TEST(Engine, EmptyFeedReturnsInitialCash) {
 // 不再出现"静默 continue 到 feed 末尾、输出像正常结束"的假象。
 TEST(Engine, SaturationTerminatesExplicitlyWithReasonAndPosition) {
   constexpr std::int64_t kScale = qft::core::Decimal::kScale;
-  // 前三根平盘预热，第四根上涨触发金叉买入（约 909 万份），第五根价格暴涨
-  // 到 6000 元使持仓市值 ~5.45e18 超过 sat_limit(4.6e18)，必须在第五根显式
-  // 终止，而不是静默 continue 跑完 8 根。
-  const std::vector<std::int64_t> prices = {100 * kScale, 100 * kScale, 100 * kScale,
-                                            110 * kScale, 6000 * kScale,
-                                            100 * kScale, 100 * kScale, 100 * kScale};
+  // 前 3 根平盘预热；第 4 根 110 触发金叉；第 5 根 open 仍为 110 买入，
+  // 同根 close 暴涨到 6000 使市值超过 sat_limit(4.6e18)，必须显式终止。
   std::vector<qft::storage::BarRow> bars;
-  for (std::size_t i = 0; i < prices.size(); ++i) {
-    bars.push_back(make_bar(static_cast<std::int64_t>(i + 1) * 60'000'000'000LL, prices[i]));
+  for (std::size_t i = 0; i < 3; ++i) {
+    bars.push_back(make_bar(static_cast<std::int64_t>(i + 1) * 60'000'000'000LL,
+                            100 * kScale));
   }
+  bars.push_back(make_bar(4 * 60'000'000'000LL, 110 * kScale));
+  bars.push_back(make_bar(5 * 60'000'000'000LL, 110 * kScale, 6000 * kScale));
+  bars.push_back(make_bar(6 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(7 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(8 * 60'000'000'000LL, 100 * kScale));
+
   VectorFeed feed(std::move(bars));
   MaCrossStrategy strategy(2, 3);
   BacktestConfig config;
@@ -149,7 +346,7 @@ TEST(Engine, SaturationTerminatesExplicitlyWithReasonAndPosition) {
   EXPECT_EQ(result.ended_reason, qft::engine::EndReason::ArithmeticSaturated);
   EXPECT_TRUE(result.arithmetic_saturated);
   EXPECT_EQ(result.termination_bar, 5u);              // 第五根触顶
-  EXPECT_LT(result.bars_processed, prices.size());    // 提前终止，没有跑完 feed
+  EXPECT_LT(result.bars_processed, 8u);               // 提前终止，没有跑完 feed
   EXPECT_EQ(result.bars_processed, result.equity_curve.size());
   EXPECT_EQ(result.termination_bar, result.bars_processed);
   EXPECT_EQ(result.termination_ts, result.equity_curve.back().ts);
@@ -196,6 +393,57 @@ TEST(Engine, MetricsAreConsistentWithEquityCurve) {
   EXPECT_GE(metrics.max_drawdown, 0.0);
   EXPECT_LE(metrics.win_rate, 1.0);
   EXPECT_GE(metrics.fee_ratio, 0.0);  // 有手续费且成交，费用占比为正
+}
+
+TEST(Engine, SaturatedCagrIsNullWithReason) {
+  BacktestResult result;
+  result.initial_cash_raw = 1000 * qft::core::Decimal::kScale;
+  result.final_equity_raw = 2000 * qft::core::Decimal::kScale;
+  result.ended_reason = qft::engine::EndReason::ArithmeticSaturated;
+  result.termination_bar = 42;
+  result.equity_curve.push_back({0, result.initial_cash_raw, 0});
+  result.equity_curve.push_back({400LL * 86400 * 1'000'000'000LL,
+                                 result.final_equity_raw, 0});
+  const auto metrics = qft::engine::compute_metrics(result, result.initial_cash_raw);
+  EXPECT_FALSE(metrics.cagr_available);
+
+  const auto path = std::filesystem::temp_directory_path() / "qft_metrics_saturated.json";
+  ASSERT_TRUE(qft::engine::write_metrics_json(metrics, path.string()));
+  const auto text = read_file(path);
+  EXPECT_NE(text.find("\"cagr\": null"), std::string::npos);
+  EXPECT_NE(text.find("cagr_note"), std::string::npos);
+  std::filesystem::remove(path);
+}
+
+TEST(Engine, TradeCsvAndEquityHtmlContainRequiredColumnsAndBenchmark) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  std::vector<qft::storage::BarRow> bars;
+  for (std::size_t i = 0; i < 6; ++i) {
+    const std::int64_t price = (100 + static_cast<std::int64_t>(i) * 5) * kScale;
+    bars.push_back(make_bar(static_cast<std::int64_t>(i + 1) * 60'000'000'000LL, price));
+  }
+  VectorFeed feed(bars);
+  SignalOnceStrategy strategy(TargetPosition::Long, 1);
+  BacktestConfig config;
+  config.initial_cash_raw = 1000 * kScale;
+  config.fee_rate = 0.0005;
+  config.slippage_bps = 5;
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+
+  const auto trades_path = std::filesystem::temp_directory_path() / "qft_trades.csv";
+  ASSERT_TRUE(qft::engine::write_trades_csv(result, trades_path.string()));
+  const auto csv = read_file(trades_path);
+  EXPECT_NE(csv.find("signal_ts,fill_bar,fill_ts"), std::string::npos);
+  EXPECT_NE(csv.find("buy"), std::string::npos);
+  std::filesystem::remove(trades_path);
+
+  const auto html_path = std::filesystem::temp_directory_path() / "qft_equity.html";
+  ASSERT_TRUE(qft::engine::write_equity_html(result, html_path.string()));
+  const auto html = read_file(html_path);
+  EXPECT_NE(html.find("buy &amp; hold"), std::string::npos);
+  EXPECT_NE(html.find("</svg>"), std::string::npos);
+  EXPECT_NE(html.find("<polyline"), std::string::npos);
+  std::filesystem::remove(html_path);
 }
 
 }  // namespace

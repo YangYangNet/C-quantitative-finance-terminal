@@ -3,14 +3,14 @@
     Dev loop: init MSVC x64 env -> build -> test (optional) -> run optional exe.
 
     powershell -ExecutionPolicy Bypass -File scripts\dev-build.ps1 `
-        -Preset debug [-Configure] [-NoTest] [-Run 'apps\desktop\qfterm.exe' -Args '--bench-paging']
+        -Preset debug [-Configure] [-NoTest] [-Run 'apps\desktop\qfterm.exe' -RunArgs '--bench-paging']
 #>
 param(
     [string]$Preset = 'debug',
     [switch]$Configure,
     [switch]$NoTest,
     [string]$Run,
-    [string[]]$Args = @()
+    [string[]]$RunArgs = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -73,7 +73,7 @@ if (-not $NoTest) {
 if ($Run) {
     $exe = Join-Path $ProjectDir ('build\' + $Preset + '\' + $Run)
     if (-not (Test-Path $exe)) { Write-Error "not found: $exe"; exit 1 }
-    Write-Host "==> $exe $Args" -ForegroundColor Cyan
-    & $exe @Args
+    Write-Host "==> $exe $RunArgs" -ForegroundColor Cyan
+    & $exe @RunArgs
     if ($LASTEXITCODE -ne 0) { Write-Error "run failed (exit $LASTEXITCODE)"; exit 1 }
 }

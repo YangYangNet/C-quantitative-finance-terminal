@@ -15,7 +15,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <unordered_set>
 #include <string>
@@ -54,8 +56,13 @@ void print_usage() {
             << "                      [--data-dir <dir>]  (只计时，不打印每行)\n"
             << "  qft-cli backtest --tf <tf> --symbol <S> [--exchange <X>] [--data-dir <dir>]\n"
             << "                   [--fast <n>] [--slow <n>] [--cash <yuan>] [--fee <rate>]\n"
-            << "                   [--out <equity.csv>] [--report <metrics.json>]\n"
-            << "                   [--html <equity.html>]  (双均线 → equity 曲线 + 绩效指标)\n";
+            << "                   [--slippage <bps>] [--out <equity.csv>]\n"
+            << "                   [--trades <trades.csv>] [--report <metrics.json>]\n"
+            << "                   [--html <equity.html>]  (信号次根 open 成交 + buy&hold 对比)\n"
+            << "  qft-cli optimize --tf <tf> --symbol <S> [--exchange <X>] [--data-dir <dir>]\n"
+            << "                   --fast <lo-hi> --slow <lo-hi> [--walk] [--folds <n>]\n"
+            << "                   [--cash <yuan>] [--fee <rate>] [--slippage <bps>]\n"
+            << "                   [--out <optimize.csv>]  (网格搜索 + 样本外结果表)\n";
 }
 
 // 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
@@ -125,6 +132,69 @@ int parse_int_option(const std::optional<std::string>& text, std::int64_t& out,
   const auto [end, ec] = std::from_chars(text->data(), text->data() + text->size(), out);
   if (ec != std::errc{} || end != text->data() + text->size()) {
     std::cerr << name << " 应为整数：" << *text << "\n";
+    return 2;
+  }
+  return 0;
+}
+
+// 解析 "3-20" 形式的闭区间。
+bool parse_range(const std::string& text, std::int64_t& low, std::int64_t& high) {
+  const auto dash = text.find('-');
+  if (dash == std::string::npos || dash == 0 || dash + 1 == text.size()) return false;
+  const auto parse_part = [](std::string_view part, std::int64_t& out) {
+    const auto [end, ec] = std::from_chars(part.data(), part.data() + part.size(), out);
+    return ec == std::errc{} && end == part.data() + part.size();
+  };
+  return parse_part(std::string_view{text}.substr(0, dash), low) &&
+         parse_part(std::string_view{text}.substr(dash + 1), high) && low > 0 && high >= low;
+}
+
+// 参数扫描用的切片 Feed：只持有原始 bars 的引用与 [begin,end) 区间，不复制数据。
+class SliceFeed {
+ public:
+  SliceFeed(const std::vector<qft::storage::BarRow>& bars, std::size_t begin, std::size_t end)
+      : bars_(bars), cursor_(begin), end_(std::min(end, bars.size())) {}
+  bool next(qft::storage::BarRow& out) {
+    if (cursor_ >= end_) return false;
+    out = bars_[cursor_++];
+    return true;
+  }
+
+ private:
+  const std::vector<qft::storage::BarRow>& bars_;
+  std::size_t cursor_ = 0;
+  std::size_t end_ = 0;
+};
+
+bool load_bars(const qft::storage::ReplayOptions& options,
+               std::vector<qft::storage::BarRow>& bars) {
+  qft::storage::ReplayFeed feed;
+  const auto opened = feed.open(options);
+  if (!opened) {
+    report_error(opened.error());
+    return false;
+  }
+  bars.clear();
+  bars.reserve(feed.size());
+  qft::storage::BarRow bar;
+  while (true) {
+    const auto next = feed.next(bar);
+    if (!next) {
+      report_error(next.error());
+      return false;
+    }
+    if (!*next) break;
+    bars.push_back(bar);
+  }
+  return true;
+}
+
+int parse_slippage_option(const std::optional<std::string>& text, std::int64_t& out) {
+  if (!text) return 0;
+  const int rc = parse_int_option(text, out, "--slippage");
+  if (rc != 0) return rc;
+  if (out < 0 || out >= 10000) {
+    std::cerr << "--slippage 必须在 [0, 10000) 基点内\n";
     return 2;
   }
   return 0;
@@ -500,12 +570,16 @@ int run_backtest(const std::vector<std::string>& args) {
   std::int64_t fast = 5;
   std::int64_t slow = 20;
   std::int64_t cash_yuan = 1000000;
+  std::int64_t slippage_bps = 0;
   double fee_rate = 0.0;
   if (const auto rc = parse_int_option(option_value(args, "--fast"), fast, "--fast"); rc != 0)
     return rc;
   if (const auto rc = parse_int_option(option_value(args, "--slow"), slow, "--slow"); rc != 0)
     return rc;
   if (const auto rc = parse_int_option(option_value(args, "--cash"), cash_yuan, "--cash"); rc != 0)
+    return rc;
+  if (const auto rc = parse_slippage_option(option_value(args, "--slippage"), slippage_bps);
+      rc != 0)
     return rc;
   if (fast <= 0 || slow <= 0 || fast > slow) {
     std::cerr << "--fast/--slow 必须是正整数且 --fast <= --slow\n";
@@ -531,6 +605,7 @@ int run_backtest(const std::vector<std::string>& args) {
   qft::engine::BacktestConfig config;
   config.initial_cash_raw = qft::core::saturated_mul(cash_yuan, qft::core::Decimal::kScale);
   config.fee_rate = fee_rate;
+  config.slippage_bps = slippage_bps;
 
   qft::storage::ReplayFeed feed;
   if (const auto opened = feed.open(feed_options); !opened) return report_error(opened.error());
@@ -547,12 +622,28 @@ int run_backtest(const std::vector<std::string>& args) {
 
   const auto metrics = qft::engine::compute_metrics(result, config.initial_cash_raw);
   std::cout << "BACKTEST symbol=" << feed_options.symbol << " tf=" << feed_options.timeframe
-            << " bars=" << result.bars_processed << " trades=" << metrics.trade_count
+            << " bars=" << result.bars_processed << " closed_trades=" << metrics.trade_count
             << " initial=" << money(config.initial_cash_raw)
             << " final=" << money(result.final_equity_raw)
-            << " total_return=" << metrics.total_return << " cagr=" << metrics.cagr
+            << " total_return=" << metrics.total_return
+            << " cagr=" << (metrics.cagr_available ? std::to_string(metrics.cagr)
+                                                    : std::string("null(early_termination)"))
             << " max_drawdown=" << metrics.max_drawdown
-            << " win_rate=" << metrics.win_rate << '\n';
+            << " win_rate=" << metrics.win_rate
+            << " slippage_bps=" << slippage_bps
+            << " lookahead_violations=" << result.lookahead_violations
+            << " expired_orders=" << result.expired_orders << '\n';
+  if (!metrics.cagr_available) {
+    std::cerr << "提示：回测提前终止，cagr 写 null（原因：arithmetic_saturated/lookahead），"
+              << "不用 0 冒充年化收益。\n";
+  }
+  if (result.ended_reason == qft::engine::EndReason::LookaheadViolation) {
+    std::cerr << "错误：第 " << result.termination_bar << " 根 ("
+              << qft::storage::format_timestamp_ns(result.termination_ts)
+              << ") 成交时间未严格晚于信号时间（未来函数），"
+              << "结果无效（lookahead_violation），与算术溢出无关。\n";
+    return 1;
+  }
   if (result.arithmetic_saturated) {
     std::cerr << "警告：第 " << result.termination_bar << " 根 ("
               << qft::storage::format_timestamp_ns(result.termination_ts)
@@ -576,6 +667,13 @@ int run_backtest(const std::vector<std::string>& args) {
     }
     std::cout << "equity 曲线已写入 " << *out << " (" << result.equity_curve.size() << " 行)\n";
   }
+  if (const auto trades = option_value(args, "--trades")) {
+    if (!qft::engine::write_trades_csv(result, *trades)) {
+      std::cerr << "无法写入 --trades: " << *trades << '\n';
+      return 2;
+    }
+    std::cout << "交易明细已写入 " << *trades << " (" << result.trades.size() << " 行)\n";
+  }
   if (const auto report = option_value(args, "--report")) {
     if (!qft::engine::write_metrics_json(metrics, *report)) {
       std::cerr << "无法写入 --report: " << *report << '\n';
@@ -589,6 +687,212 @@ int run_backtest(const std::vector<std::string>& args) {
       return 2;
     }
     std::cout << "equity 曲线 HTML 已写入 " << *html << '\n';
+  }
+  return 0;
+}
+
+struct OptimizeFold {
+  std::size_t train_bars = 0;
+  std::size_t test_begin = 0;
+  std::size_t test_end = 0;
+  std::int64_t fast = 0;
+  std::int64_t slow = 0;
+  double train_return = 0.0;
+  double train_drawdown = 0.0;
+  double score = 0.0;
+  double oos_return = 0.0;
+  double oos_drawdown = 0.0;
+  double oos_fee_ratio = 0.0;
+  int oos_trades = 0;
+};
+
+int run_optimize(const std::vector<std::string>& args) {
+  qft::storage::ReplayOptions feed_options;
+  feed_options.data_root = resolve_data_dir(args);
+  feed_options.timeframe = option_value(args, "--tf").value_or("1m");
+  feed_options.exchange = option_value(args, "--exchange").value_or("");
+  feed_options.symbol = option_value(args, "--symbol").value_or("");
+  if (feed_options.symbol.empty()) {
+    std::cerr << "optimize 需要 --symbol\n";
+    return 2;
+  }
+
+  const auto fast_text = option_value(args, "--fast");
+  const auto slow_text = option_value(args, "--slow");
+  if (!fast_text || !slow_text) {
+    std::cerr << "optimize 需要 --fast <lo-hi> 与 --slow <lo-hi>\n";
+    return 2;
+  }
+  std::int64_t fast_low = 0, fast_high = 0, slow_low = 0, slow_high = 0;
+  if (!parse_range(*fast_text, fast_low, fast_high) ||
+      !parse_range(*slow_text, slow_low, slow_high)) {
+    std::cerr << "--fast/--slow 应为正整数字闭区间，例如 3-20\n";
+    return 2;
+  }
+
+  std::int64_t cash_yuan = 1000000;
+  std::int64_t slippage_bps = 0;
+  std::int64_t folds = 2;
+  double fee_rate = 0.0;
+  if (const auto rc = parse_int_option(option_value(args, "--cash"), cash_yuan, "--cash"); rc != 0)
+    return rc;
+  if (const auto rc = parse_slippage_option(option_value(args, "--slippage"), slippage_bps);
+      rc != 0)
+    return rc;
+  if (const auto rc = parse_int_option(option_value(args, "--folds"), folds, "--folds"); rc != 0)
+    return rc;
+  if (cash_yuan <= 0 || folds < 1 || folds > 20) {
+    std::cerr << "--cash 必须为正整数；--folds 必须在 [1, 20]\n";
+    return 2;
+  }
+  if (const auto fee = option_value(args, "--fee")) {
+    try {
+      fee_rate = std::stod(*fee);
+    } catch (...) {
+      std::cerr << "--fee 不是合法数字: " << *fee << '\n';
+      return 2;
+    }
+    if (fee_rate < 0.0 || fee_rate >= 1.0) {
+      std::cerr << "--fee 必须在 [0, 1)\n";
+      return 2;
+    }
+  }
+
+  std::vector<qft::storage::BarRow> bars;
+  if (!load_bars(feed_options, bars)) return 1;
+  if (bars.empty()) {
+    std::cerr << "没有可优化的 K 线\n";
+    return 2;
+  }
+
+  std::vector<std::pair<std::int64_t, std::int64_t>> combos;
+  for (std::int64_t fast = fast_low; fast <= fast_high; ++fast) {
+    for (std::int64_t slow = slow_low; slow <= slow_high; ++slow) {
+      // fast==slow 永不产生金叉/死叉（零笔交易、score=0），会 pretending 成
+      // "最优"，必须用严格小于排除这种退化组合。
+      if (fast < slow) combos.emplace_back(fast, slow);
+    }
+  }
+  if (combos.empty()) {
+    std::cerr << "参数区间内没有 --fast < --slow 的组合\n";
+    return 2;
+  }
+
+  const bool walk = has_flag(args, "--walk");
+  const std::size_t n = bars.size();
+  std::vector<OptimizeFold> splits;
+  if (walk) {
+    const std::size_t fold_count = static_cast<std::size_t>(folds);
+    const std::size_t segments = fold_count + 1;
+    for (std::size_t k = 1; k <= fold_count; ++k) {
+      const std::size_t train_end = n * k / segments;
+      const std::size_t test_begin = train_end;
+      const std::size_t test_end = k == fold_count ? n : n * (k + 1) / segments;
+      if (train_end > 0 && test_begin < test_end) {
+        splits.push_back(OptimizeFold{.train_bars = train_end,
+                                      .test_begin = test_begin,
+                                      .test_end = test_end});
+      }
+    }
+  } else {
+    const std::size_t train_end = n * 7 / 10;
+    splits.push_back(
+        OptimizeFold{.train_bars = train_end, .test_begin = train_end, .test_end = n});
+  }
+  if (splits.empty()) {
+    std::cerr << "数据太短，无法构造样本外切分\n";
+    return 2;
+  }
+
+  const std::int64_t initial_cash = qft::core::saturated_mul(cash_yuan, qft::core::Decimal::kScale);
+  auto make_config = [&]() {
+    qft::engine::BacktestConfig config;
+    config.initial_cash_raw = initial_cash;
+    config.fee_rate = fee_rate;
+    config.slippage_bps = slippage_bps;
+    return config;
+  };
+  const auto ret_of = [&](const qft::engine::BacktestSummary& s) {
+    return static_cast<double>(s.final_equity_raw) / static_cast<double>(initial_cash) - 1.0;
+  };
+
+  for (auto& split : splits) {
+    double best_score = -std::numeric_limits<double>::infinity();
+    for (const auto& [fast, slow] : combos) {
+      qft::engine::MaCrossStrategy strategy(static_cast<std::size_t>(fast),
+                                            static_cast<std::size_t>(slow));
+      SliceFeed train_feed(bars, 0, split.train_bars);
+      const auto summary =
+          qft::engine::run_backtest_summary(train_feed, strategy, make_config());
+      if (summary.ended_reason == qft::engine::EndReason::ArithmeticSaturated ||
+          summary.ended_reason == qft::engine::EndReason::LookaheadViolation ||
+          summary.lookahead_violations > 0) {
+        continue;
+      }
+      const double score = ret_of(summary) - summary.max_drawdown;  // 目标：净收益 - 回撤
+      if (score > best_score) {
+        best_score = score;
+        split.fast = fast;
+        split.slow = slow;
+        split.train_return = ret_of(summary);
+        split.train_drawdown = summary.max_drawdown;
+        split.score = score;
+      }
+    }
+    if (split.fast == 0) {
+      std::cerr << "训练区间内没有可用参数组合\n";
+      return 2;
+    }
+    qft::engine::MaCrossStrategy best_strategy(static_cast<std::size_t>(split.fast),
+                                               static_cast<std::size_t>(split.slow));
+    SliceFeed test_feed(bars, split.test_begin, split.test_end);
+    const auto oos = qft::engine::run_backtest_summary(test_feed, best_strategy, make_config());
+    split.oos_return = ret_of(oos);
+    split.oos_drawdown = oos.max_drawdown;
+    split.oos_fee_ratio = static_cast<double>(oos.total_fee_raw) / static_cast<double>(initial_cash);
+    split.oos_trades = static_cast<int>(oos.trade_count);
+    if (oos.lookahead_violations > 0) {
+      std::cerr << "错误：样本外发现 " << oos.lookahead_violations << " 次未来函数违规\n";
+      return 1;
+    }
+  }
+
+  std::cout << "OPTIMIZE symbol=" << feed_options.symbol << " tf=" << feed_options.timeframe
+            << " bars=" << n << " combos=" << combos.size()
+            << " mode=" << (walk ? "walk-forward" : "single-split")
+            << " objective=total_return-max_drawdown\n";
+  std::cout << std::fixed << std::setprecision(4);
+  std::cout << std::left << std::setw(6) << "fold" << std::setw(10) << "train" << std::setw(10)
+            << "oobars" << std::setw(7) << "fast" << std::setw(7) << "slow" << std::setw(11)
+            << "train_ret" << std::setw(11) << "train_dd" << std::setw(11) << "oos_ret"
+            << std::setw(11) << "oos_dd" << std::setw(12) << "oos_trades" << std::setw(11)
+            << "oos_fee" << '\n';
+  for (std::size_t i = 0; i < splits.size(); ++i) {
+    const auto& s = splits[i];
+    std::cout << std::left << std::setw(6) << (i + 1) << std::setw(10) << s.train_bars
+              << std::setw(10) << (s.test_end - s.test_begin) << std::setw(7) << s.fast
+              << std::setw(7) << s.slow << std::setw(11) << s.train_return
+              << std::setw(11) << s.train_drawdown << std::setw(11) << s.oos_return
+              << std::setw(11) << s.oos_drawdown << std::setw(12) << s.oos_trades
+              << std::setw(11) << s.oos_fee_ratio << '\n';
+  }
+
+  if (const auto out = option_value(args, "--out")) {
+    std::ofstream csv(*out);
+    if (!csv) {
+      std::cerr << "无法写入 --out: " << *out << '\n';
+      return 2;
+    }
+    csv << "fold,train_bars,oos_bars,fast,slow,train_return,train_drawdown,oos_return,"
+           "oos_drawdown,oos_trades,oos_fee_ratio\n";
+    for (std::size_t i = 0; i < splits.size(); ++i) {
+      const auto& s = splits[i];
+      csv << (i + 1) << ',' << s.train_bars << ',' << (s.test_end - s.test_begin) << ','
+          << s.fast << ',' << s.slow << ',' << s.train_return << ',' << s.train_drawdown << ','
+          << s.oos_return << ',' << s.oos_drawdown << ',' << s.oos_trades << ','
+          << s.oos_fee_ratio << '\n';
+    }
+    std::cout << "样本外结果表已写入 " << *out << '\n';
   }
   return 0;
 }
@@ -703,6 +1007,7 @@ int main(int argc, char* argv[]) {
   if (args[0] == "action") return run_action(args);
   if (args[0] == "bench") return run_bench(args);
   if (args[0] == "backtest") return run_backtest(args);
+  if (args[0] == "optimize") return run_optimize(args);
 
   print_usage();
   return 2;
