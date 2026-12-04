@@ -7,6 +7,10 @@
 
 namespace qft::chart {
 
+// LOD 金字塔最粗桶宽：rebuildLod 只建到 2^12=4096。任何 step 都不能越过它，
+// 否则 lodBar 会按更大的 step 算桶下标、却只能取到最粗层的桶，画出来只剩几根。
+inline constexpr std::size_t kMaxLodStep = 4096;
+
 struct Window {
   std::size_t first = 0;
   std::size_t count = 0;
@@ -51,11 +55,14 @@ inline std::size_t lod_bucket_step(std::size_t count, std::size_t pixel_budget) 
   if (pixel_budget == 0 || count <= pixel_budget) return 1;
   std::size_t step = 1;
   while (count / step > pixel_budget) step <<= 1;
-  return step;
+  // 窗口极窄时 step 可能超过金字塔最粗层；clamp 到 4096 保证桶下标与层数据匹配。
+  return std::min(step, kMaxLodStep);
 }
 
 // step -> 金字塔层级。step=1 表示直接用原始 bars_，层级从 step=2 开始。
 inline std::size_t lod_level_index(std::size_t step) noexcept {
+  step = std::min(step, kMaxLodStep);
+  if (step <= 1) return 0;
   std::size_t level = 0;
   while ((std::size_t{1} << (level + 1)) < step) ++level;
   return level;

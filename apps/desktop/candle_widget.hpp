@@ -7,6 +7,7 @@
 #include <QWidget>
 
 #include <cstddef>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <vector>
@@ -33,7 +34,13 @@ class CandleWidget : public QWidget {
   void resetEarlierRequest() noexcept { earlier_requested_ = false; }
   void setLoading(bool loading) noexcept;
 
-  [[nodiscard]] const std::vector<qft::storage::BarRow>& bars() const noexcept {
+  // 交互收尾：Home/End 跳最早/最新；双击复位默认档位；缩放到全部数据。
+  void jumpToEarliest();
+  void jumpToLatest();
+  void resetView();
+  void zoomToAll();
+
+  [[nodiscard]] const std::deque<qft::storage::BarRow>& bars() const noexcept {
     return bars_;
   }
   [[nodiscard]] std::size_t visibleCount() const noexcept { return visible_count_; }
@@ -53,6 +60,8 @@ class CandleWidget : public QWidget {
   void mousePressEvent(QMouseEvent* event) override;
   void mouseMoveEvent(QMouseEvent* event) override;
   void mouseReleaseEvent(QMouseEvent* event) override;
+  void mouseDoubleClickEvent(QMouseEvent* event) override;
+  void keyPressEvent(QKeyEvent* event) override;
   void leaveEvent(QEvent* event) override;
   void resizeEvent(QResizeEvent* event) override;
 
@@ -66,7 +75,9 @@ class CandleWidget : public QWidget {
     int volume_height = 0;
   };
 
-  using MaSeries = std::vector<std::optional<double>>;
+  // deque：前置旧页时 push_front + 只重算前 added+period-1 个窗口，
+  // 不再整体右移 100 万个 optional。
+  using MaSeries = std::deque<std::optional<double>>;
 
   // 金字塔的一层：step 根原始 bar 合成一根，价格用定点 raw 值避免浮点误差。
   struct LodBar {
@@ -78,14 +89,21 @@ class CandleWidget : public QWidget {
     std::int64_t close = 0;
     std::int64_t volume = 0;
   };
-  using LodLevel = std::vector<LodBar>;
+  struct LodLevel {
+    std::vector<LodBar> bars;
+    bool built = false;
+  };
 
   [[nodiscard]] PlotBox plotBox() const noexcept;
   [[nodiscard]] double barWidth() const noexcept;
   void clampView() noexcept;
-  void rebuildLod();
+  // 懒构建：只为当前 step 需要的层生成数据；新数据 prepend 后旧层失效。
+  void ensureLod(std::size_t step);
+  void invalidateLod() noexcept;
   [[nodiscard]] LodBar lodBar(std::size_t raw_index, std::size_t step) const noexcept;
   void recomputeIndicators();
+  // 前置 older 根后增量更新 MA：deque 头部扩 added 位，只重算前 added+period-1 个窗口。
+  void prependSma(MaSeries& series, std::size_t period, std::size_t added);
   void requestEarlierIfNeeded(bool hitting_left);
   void drawGrid(QPainter& painter, const PlotBox& box, double min_price, double max_price,
                 double max_volume) const;
@@ -96,7 +114,7 @@ class CandleWidget : public QWidget {
   void drawEmptyState(QPainter& painter) const;
   void drawLoadingState(QPainter& painter) const;
 
-  std::vector<qft::storage::BarRow> bars_;
+  std::deque<qft::storage::BarRow> bars_;
   MaSeries ma5_;
   MaSeries ma10_;
   MaSeries ma20_;

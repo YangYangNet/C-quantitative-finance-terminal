@@ -7,7 +7,9 @@
 #include <QBrush>
 #include <QColor>
 #include <QDateTime>
+#include <QElapsedTimer>
 #include <QFontMetrics>
+#include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPen>
@@ -72,6 +74,7 @@ QString axis_time(qft::storage::TimestampNs ts, qft::storage::TimestampNs span_n
 CandleWidget::CandleWidget(QWidget* parent) : QWidget(parent) {
   setMouseTracking(true);
   setCursor(Qt::CrossCursor);
+  setFocusPolicy(Qt::StrongFocus);  // Home/End/0 需要键盘焦点
   setAttribute(Qt::WA_OpaquePaintEvent, true);
   setAutoFillBackground(false);
 }
@@ -81,60 +84,70 @@ void CandleWidget::setEarlierBarsCallback(EarlierBarsCallback callback) {
 }
 
 void CandleWidget::setBars(std::vector<qft::storage::BarRow> bars) {
-  bars_ = std::move(bars);
+  bars_.assign(std::make_move_iterator(bars.begin()), std::make_move_iterator(bars.end()));
   recomputeIndicators();
   earlier_requested_ = false;
   // 首屏固定默认档位（不足 240 根取实际根数），不沿用 resize 阶段被钳成的 0。
   visible_count_ = qft::chart::initial_visible(bars_.size(), kDefaultVisible, kMinVisible,
                                                kMaxVisible);
   first_ = bars_.empty() ? 0 : bars_.size() - visible_count_;
-  rebuildLod();
+  invalidateLod();
   update();
 }
 
-void CandleWidget::rebuildLod() {
-  lod_levels_.clear();
-  if (bars_.size() < 2) return;
-  // 桶宽 2,4,8,...；100 万根时最粗一层只需约 244 桶，绘制与像素数同阶。
-  std::size_t source_step = 1;
-  for (std::size_t step = 2; step <= 4096 && step <= bars_.size(); step <<= 1) {
-    const LodLevel* source = source_step == 1 ? nullptr : &lod_levels_.back();
-    const std::size_t src_step = source_step;
-    const auto at = [&](std::size_t index) -> LodBar {
-      if (source == nullptr) {
-        const auto& bar = bars_[index];
-        return {bar.ts, bar.close_ts, bar.open, bar.high, bar.low, bar.close, bar.volume};
-      }
-      return (*source)[index / src_step];
-    };
-    LodLevel level;
-    level.reserve(bars_.size() / step + 1);
-    for (std::size_t begin = 0; begin < bars_.size(); begin += step) {
-      const std::size_t end = std::min(begin + step, bars_.size());
-      LodBar merged = at(begin);
-      const LodBar last = at(end - 1);
-      merged.close = last.close;
-      merged.close_ts = last.close_ts;
-      for (std::size_t i = begin + 1; i < end; ++i) {
-        const LodBar bar = at(i);
-        merged.high = std::max(merged.high, bar.high);
-        merged.low = std::min(merged.low, bar.low);
-        merged.volume += bar.volume;
-      }
-      level.push_back(merged);
-    }
-    lod_levels_.push_back(std::move(level));
-    source_step = step;
+void CandleWidget::invalidateLod() noexcept {
+  // 前置/替换 bars 后所有桶边界都变了。只标记失效，不重建：下一次 paint
+  // 只构建当前 step 真正需要的那一层（按需懒构建），避免每次翻页全量建 12 层。
+  for (auto& level : lod_levels_) {
+    level.built = false;
+    LodLevel{}.bars.swap(level.bars);  // 释放旧层内存，让驻留上限只跟当前档位有关
   }
 }
 
+void CandleWidget::ensureLod(std::size_t step) {
+  if (bars_.size() < 2 || step <= 1) return;
+  step = std::min(step, qft::chart::kMaxLodStep);
+  const std::size_t level = qft::chart::lod_level_index(step);
+  if (lod_levels_.size() <= level) lod_levels_.resize(level + 1);
+  LodLevel& slot = lod_levels_[level];
+  if (slot.built) return;
+  // 直接从 bars_ 按 step 聚合这一层：不依赖其它层，构建成本 O(bars/step * step)=O(bars)。
+  slot.bars.clear();
+  slot.bars.reserve(bars_.size() / step + 1);
+  for (std::size_t begin = 0; begin < bars_.size(); begin += step) {
+    const std::size_t end = std::min(begin + step, bars_.size());
+    const auto& first = bars_[begin];
+    LodBar merged{first.ts,        first.close_ts, first.open, first.high,
+                  first.low,       first.close,    first.volume};
+    for (std::size_t i = begin + 1; i < end; ++i) {
+      const auto& bar = bars_[i];
+      merged.high = std::max(merged.high, bar.high);
+      merged.low = std::min(merged.low, bar.low);
+      merged.close = bar.close;
+      merged.close_ts = bar.close_ts;
+      merged.volume += bar.volume;
+    }
+    slot.bars.push_back(merged);
+  }
+  slot.built = true;
+}
+
 CandleWidget::LodBar CandleWidget::lodBar(std::size_t raw_index, std::size_t step) const noexcept {
-  if (step <= 1 || raw_index >= bars_.size()) {
-    const auto& bar = bars_[std::min(raw_index, bars_.size() - 1)];
+  if (bars_.empty()) return {};
+  step = std::min(step, qft::chart::kMaxLodStep);
+  raw_index = std::min(raw_index, bars_.size() - 1);
+  if (step <= 1) {
+    const auto& bar = bars_[raw_index];
     return {bar.ts, bar.close_ts, bar.open, bar.high, bar.low, bar.close, bar.volume};
   }
   const std::size_t level = qft::chart::lod_level_index(step);
-  const auto& bucket = lod_levels_[std::min(level, lod_levels_.size() - 1)];
+  if (level >= lod_levels_.size() || !lod_levels_[level].built ||
+      lod_levels_[level].bars.empty()) {
+    // 该层尚未构建（例如调用方还没触发 paint）：退回原始 bar，保证数据正确。
+    const auto& bar = bars_[raw_index];
+    return {bar.ts, bar.close_ts, bar.open, bar.high, bar.low, bar.close, bar.volume};
+  }
+  const auto& bucket = lod_levels_[level].bars;
   return bucket[std::min(raw_index / step, bucket.size() - 1)];
 }
 
@@ -142,10 +155,15 @@ void CandleWidget::prependBars(std::vector<qft::storage::BarRow> older) {
   if (older.empty()) return;
   const std::size_t added = older.size();
   const std::size_t old_first = first_;
+  // deque 头部插入只搬移新增页的分块，不会像 vector 那样 memmove 全部百万根。
   bars_.insert(bars_.begin(), std::make_move_iterator(older.begin()),
                std::make_move_iterator(older.end()));
-  recomputeIndicators();
-  rebuildLod();
+  // 增量 MA：deque 头部扩 added 位，只重算新增段和它的 period-1 个预热窗口。
+  // 1M 根时不再做三次全量 SMA（约 3M 次浮点），单次 prepend 压到毫秒级。
+  prependSma(ma5_, kMaShort, added);
+  prependSma(ma10_, kMaMedium, added);
+  prependSma(ma20_, kMaLong, added);
+  invalidateLod();
   earlier_requested_ = false;
   visible_count_ = qft::chart::clamp_visible(visible_count_, bars_.size(), kMinVisible, kMaxVisible);
   first_ = std::min(old_first + added, bars_.size() - visible_count_);
@@ -162,9 +180,28 @@ void CandleWidget::recomputeIndicators() {
   std::vector<std::int64_t> closes;
   closes.reserve(bars_.size());
   for (const auto& bar : bars_) closes.push_back(bar.close);
-  ma5_ = qft::indicators::sma(closes, kMaShort);
-  ma10_ = qft::indicators::sma(closes, kMaMedium);
-  ma20_ = qft::indicators::sma(closes, kMaLong);
+  const auto assign = [](MaSeries& target, const std::vector<std::optional<double>>& values) {
+    target.assign(values.begin(), values.end());
+  };
+  assign(ma5_, qft::indicators::sma(closes, kMaShort));
+  assign(ma10_, qft::indicators::sma(closes, kMaMedium));
+  assign(ma20_, qft::indicators::sma(closes, kMaLong));
+}
+
+void CandleWidget::prependSma(MaSeries& series, std::size_t period, std::size_t added) {
+  // 正确性：SMA[i] 只依赖 closes[i-period+1..i]。前置 added 根后，旧下标 j
+  // 变成 j+added，其窗口内容不变，旧值原样保留；只有新的前 added+period-1
+  // 个位置窗口里含新增数据，需要重算。deque 头插避免在百万根上整体右移。
+  if (period == 0 || added == 0 || bars_.size() < added) return;
+  series.insert(series.begin(), added, std::nullopt);
+  const std::size_t recompute = std::min(bars_.size(), added + period - 1);
+  double sum = 0.0;
+  for (std::size_t i = 0; i < recompute; ++i) {
+    sum += static_cast<double>(bars_[i].close);
+    if (i >= period) sum -= static_cast<double>(bars_[i - period].close);
+    series[i] = (i + 1 >= period) ? std::optional<double>{sum / static_cast<double>(period)}
+                                  : std::nullopt;
+  }
 }
 
 void CandleWidget::requestEarlierIfNeeded(bool hitting_left) {
@@ -217,6 +254,8 @@ void CandleWidget::paintEvent(QPaintEvent*) {
   const std::size_t end = std::min(first_ + visible_count_, bars_.size());
   const std::size_t step = qft::chart::lod_bucket_step(
       visible_count_, std::max<std::size_t>(2, static_cast<std::size_t>(box.width)));
+  // 只构建当前 step 需要的那一层；无效层在 prepend/setBars 时已标记。
+  ensureLod(step);
   const std::size_t bucket_first = first_ / step;
   const std::size_t bucket_end = (end + step - 1) / step;
   const LodBar first_bucket = lodBar(bucket_first * step, step);
@@ -320,7 +359,7 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
   // 桶中心的原始下标决定横坐标；缩放/平移后 LOD 桶与原始时间轴仍然对齐。
   const auto x_of_bucket = [&](std::size_t bucket) {
     const double center = (static_cast<double>(bucket) + 0.5) * static_cast<double>(bucket_step);
-    return box.left + (center - static_cast<double>(first_) + 0.5) * pixel_per_bar;
+    return box.left + (center - static_cast<double>(first_)) * pixel_per_bar;
   };
 
   for (std::size_t bucket = bucket_first; bucket < bucket_end; ++bucket) {
@@ -489,6 +528,63 @@ void CandleWidget::mouseReleaseEvent(QMouseEvent* event) {
     setCursor(Qt::CrossCursor);
   }
   event->accept();
+}
+
+void CandleWidget::mouseDoubleClickEvent(QMouseEvent* event) {
+  resetView();
+  event->accept();
+}
+
+void CandleWidget::keyPressEvent(QKeyEvent* event) {
+  if (bars_.empty()) {
+    QWidget::keyPressEvent(event);
+    return;
+  }
+  switch (event->key()) {
+    case Qt::Key_Home:
+      jumpToEarliest();
+      event->accept();
+      break;
+    case Qt::Key_End:
+      jumpToLatest();
+      event->accept();
+      break;
+    case Qt::Key_0:  // 一键全览，百万根也能立刻看到整体轮廓
+      zoomToAll();
+      event->accept();
+      break;
+    default:
+      QWidget::keyPressEvent(event);
+      break;
+  }
+}
+
+void CandleWidget::jumpToEarliest() {
+  if (bars_.empty()) return;
+  first_ = 0;
+  requestEarlierIfNeeded(true);  // 到最早端时继续请求更早一页
+  update();
+}
+
+void CandleWidget::jumpToLatest() {
+  if (bars_.empty()) return;
+  first_ = bars_.size() - visible_count_;
+  update();
+}
+
+void CandleWidget::resetView() {
+  if (bars_.empty()) return;
+  visible_count_ = qft::chart::initial_visible(bars_.size(), kDefaultVisible, kMinVisible,
+                                               kMaxVisible);
+  first_ = bars_.size() - visible_count_;
+  update();
+}
+
+void CandleWidget::zoomToAll() {
+  if (bars_.empty()) return;
+  first_ = 0;
+  visible_count_ = qft::chart::clamp_visible(bars_.size(), bars_.size(), kMinVisible, kMaxVisible);
+  update();
 }
 
 void CandleWidget::leaveEvent(QEvent*) {

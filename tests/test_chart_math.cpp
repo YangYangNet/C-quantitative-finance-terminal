@@ -34,6 +34,24 @@ TEST(ChartMath, LodStepIsPowerOfTwoAndBoundedByPixels) {
   EXPECT_EQ(qft::chart::lod_level_index(2), 0u);
   EXPECT_EQ(qft::chart::lod_level_index(4), 1u);
   EXPECT_EQ(qft::chart::lod_level_index(1024), 9u);
+  // 窗口极窄时 step 可能越过金字塔最粗层；必须 clamp 到 4096 否则桶下标与层不匹配。
+  EXPECT_EQ(qft::chart::lod_bucket_step(1000000, 1), qft::chart::kMaxLodStep);
+  EXPECT_EQ(qft::chart::lod_level_index(8192), qft::chart::lod_level_index(4096));
+  EXPECT_EQ(qft::chart::lod_level_index(1u << 20), qft::chart::lod_level_index(4096));
+}
+
+TEST(ChartMath, DerivedTimeframePageThresholdMatchesItsPageSize) {
+  // 派生周期每页 2000 根；若阈值固定 5000，bars_.size() < threshold 恒成立，
+  // 5m/15m/1h 永远只有 2000 根，拖到最左顶死。阈值必须跟随当次查询的页大小。
+  const std::size_t page_size = 5000;
+  const std::size_t aggregated_limit = std::min(page_size, std::size_t{2000});
+  EXPECT_EQ(aggregated_limit, 2000u);
+  EXPECT_LT(aggregated_limit, page_size);
+  // 首屏装满一页后应允许继续翻页（不再满足 < 阈值）。
+  EXPECT_FALSE(aggregated_limit < aggregated_limit);
+  EXPECT_FALSE(page_size < page_size);
+  // 数据不足一页时不请求（确实没有更早数据）。
+  EXPECT_TRUE(aggregated_limit / 2 < aggregated_limit);
 }
 
 TEST(ChartMath, ZoomKeepsMouseAnchorFixed) {

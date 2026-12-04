@@ -89,12 +89,13 @@ SharedBarsResult fetch_bars(const QuerySpec& spec) {
 class MainWindow : public QMainWindow {
  public:
   MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
-             bool bench_cycle = false, QWidget* parent = nullptr)
+             bool bench_cycle = false, bool bench_paging = false, QWidget* parent = nullptr)
       : QMainWindow(parent),
         data_root_(data_root),
         bench_mode_(bench_mode),
         bench_lod_(bench_lod),
-        bench_cycle_(bench_cycle) {
+        bench_cycle_(bench_cycle),
+        bench_paging_(bench_paging) {
     setWindowTitle(QStringLiteral("qfterm - 量化金融终端"));
     resize(1280, 760);
 
@@ -118,6 +119,11 @@ class MainWindow : public QMainWindow {
     info_layout->addWidget(new QLabel(QStringLiteral("周期"), info_panel));
     info_layout->addWidget(timeframe_combo_);
     info_layout->addWidget(info_label_);
+    auto* hint = new QLabel(QStringLiteral("滚轮缩放 · 拖拽平移 · 双击复位\n"
+                                           "Home 最早 · End 最新 · 0 全览"),
+                            info_panel);
+    hint->setWordWrap(true);
+    info_layout->addWidget(hint);
     info_layout->addStretch(1);
     info_dock->setWidget(info_panel);
     addDockWidget(Qt::RightDockWidgetArea, info_dock);
@@ -166,7 +172,9 @@ class MainWindow : public QMainWindow {
         [this](qft::storage::TimestampNs before_ns) { load_symbol(true, before_ns); });
 
     // --bench 需要同步、可复现的计时，避开线程池调度噪声。
-    if (bench_lod_) {
+    if (bench_paging_) {
+      // 真实 GUI（非离屏）：由 main() 在 show() 后调用 run_paging_benchmark。
+    } else if (bench_lod_) {
       load_lod_benchmark();
     } else if (bench_mode_) {
       if (bench_cycle_) {
@@ -181,6 +189,66 @@ class MainWindow : public QMainWindow {
     } else {
       load_symbol(false, 0);
     }
+  }
+
+  void set_bench_symbol(const QString& symbol) { symbol_ = symbol; }
+
+  // 真实 GUI 翻页基准：show() 之后调用。加载 100 万根，先画最近一页，
+  // 再连续把更早的页接到前面（模拟拖到最左），逐次记录 prepend 与整帧耗时。
+  void run_paging_benchmark() {
+    qft::storage::RecentBarsOptions options;
+    options.data_root = data_root_;
+    options.exchange = exchange_for(symbol_).toStdString();
+    options.symbol = symbol_.toStdString();
+    options.timeframe = "1m";
+    options.limit = 1000000;
+    const auto loaded = qft::storage::load_recent_bars(options);
+    if (!loaded || loaded->size() < 20000) {
+      std::cerr << "BENCH-PAGING failed: need >= 20000 bars, got "
+                << (loaded ? loaded->size() : 0) << '\n';
+      return;
+    }
+    std::vector<qft::storage::BarRow> all = std::move(*loaded);
+    const std::size_t page = 5000;
+    // 首屏：最近一页。
+    std::vector<qft::storage::BarRow> first(all.end() - page, all.end());
+    all.resize(all.size() - page);
+    chart_->setBars(std::move(first));
+    repaint();
+    QApplication::processEvents();
+
+    std::vector<double> prepend_ms;
+    std::vector<double> frame_ms;
+    QElapsedTimer timer;
+    std::size_t pages = 0;
+    while (all.size() >= page) {
+      std::vector<qft::storage::BarRow> older(all.end() - page, all.end());
+      all.resize(all.size() - page);
+      timer.restart();
+      chart_->prependBars(std::move(older));
+      prepend_ms.push_back(static_cast<double>(timer.elapsed()));
+      // 强制真实 GUI 绘制一次（update 是异步的），把 paint 也计入整帧。
+      timer.restart();
+      repaint();
+      QApplication::processEvents();
+      frame_ms.push_back(static_cast<double>(timer.elapsed()));
+      ++pages;
+    }
+    const auto summarize = [](std::vector<double> v) {
+      std::sort(v.begin(), v.end());
+      const auto at = [&](double q) {
+        return v[std::min<std::size_t>(v.size() - 1,
+                                       static_cast<std::size_t>(q * (v.size() - 1)))];
+      };
+      return std::make_pair(at(0.5), std::make_pair(at(0.95), v.back()));
+    };
+    const auto p = summarize(prepend_ms);
+    const auto f = summarize(frame_ms);
+    std::cout << "BENCH-PAGING bars=" << chart_->bars().size() << " pages=" << pages
+              << " prepend_p50_ms=" << p.first << " prepend_p95_ms=" << p.second.first
+              << " prepend_max_ms=" << p.second.second
+              << " frame_p50_ms=" << f.first << " frame_p95_ms=" << f.second.first
+              << " frame_max_ms=" << f.second.second << '\n';
   }
 
   void closeEvent(QCloseEvent* event) override {
@@ -299,6 +367,13 @@ class MainWindow : public QMainWindow {
            std::to_string(options.before_ns) + '|' + std::to_string(options.limit);
   }
 
+  // 翻页阈值必须跟当前页大小一致：1m 是 page_size_(5000)，派生周期是
+  // min(page_size_, 2000)。固定用 5000 会让 5m/15m/1h 的 2000 根永远
+  // 满足 bars_.size() < threshold，从而永远不请求更早一页。
+  void apply_paging_threshold(const QuerySpec& spec) {
+    chart_->setPagingThreshold(spec.use_aggregated ? spec.aggregated.limit : spec.recent.limit);
+  }
+
   [[nodiscard]] SharedBarsResult cached_result(const QuerySpec& spec) const {
     const auto it = bar_cache_.find(cache_key(spec));
     if (it == bar_cache_.end()) return {};
@@ -315,6 +390,7 @@ class MainWindow : public QMainWindow {
   void load_symbol(bool earlier_page, qft::storage::TimestampNs before_ns) {
     if (symbol_.isEmpty()) return;
     const auto spec = make_query(before_ns);
+    apply_paging_threshold(spec);
     // 新请求先作废旧 watcher 的回调；旧 lambda 即使还在线程池里跑，结果也会被丢弃。
     // 命中缓存也必须作废，否则旧请求回调会在缓存结果之后把旧图覆盖回来。
     QObject::disconnect(watcher_, nullptr, this, nullptr);
@@ -342,6 +418,7 @@ class MainWindow : public QMainWindow {
   void load_symbol_sync() {
     if (symbol_.isEmpty()) return;
     const auto spec = make_query(0);
+    apply_paging_threshold(spec);
     QElapsedTimer timer;
     timer.start();
     const auto result = fetch_bars(spec);
@@ -448,6 +525,7 @@ class MainWindow : public QMainWindow {
   bool bench_mode_ = false;
   bool bench_lod_ = false;
   bool bench_cycle_ = false;
+  bool bench_paging_ = false;
   std::size_t page_size_ = 5000;  // 首屏多取几页，拖到最左再继续向前翻页
   QSettings* settings_ = nullptr;
   CandleWidget* chart_ = nullptr;
@@ -477,9 +555,16 @@ int main(int argc, char* argv[]) {
     }
     return false;
   };
+  const auto option_value = [&](const char* flag, std::string fallback) {
+    for (int i = 1; i + 1 < argc; ++i) {
+      if (std::string{argv[i]} == flag) return std::string{argv[i + 1]};
+    }
+    return fallback;
+  };
   const bool bench_lod = has_flag("--bench-lod");
   const bool bench_cycle = has_flag("--bench-cycle");
-  const bool bench_mode = has_flag("--bench") || bench_lod || bench_cycle;
+  const bool bench_paging = has_flag("--bench-paging");
+  const bool bench_mode = has_flag("--bench") || bench_lod || bench_cycle || bench_paging;
 
   const auto config_result = qft::core::load_config("config/config.toml");
   const qft::core::Config defaults{};
@@ -488,14 +573,23 @@ int main(int argc, char* argv[]) {
   qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
 
   MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
-                     bench_cycle};
-  if (bench_mode) {
+                     bench_cycle, bench_paging};
+  if ((bench_paging || bench_lod || bench_cycle) && option_value("--symbol", "").size() > 0) {
+    window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));
+  }
+  if (bench_paging) {
+    // 真实 GUI：窗口必须 show() 且进入事件循环后才是有效绘制路径。
+    window.show();
+    QCoreApplication::processEvents();
+    window.run_paging_benchmark();
+  } else if (bench_mode) {
     qft::core::shutdown_log();
     return 0;
+  } else {
+    window.show();
   }
-  window.show();
 
-  const int exit_code = app.exec();
+  const int exit_code = bench_paging ? 0 : app.exec();
   qft::core::shutdown_log();
   return exit_code;
 }

@@ -70,42 +70,36 @@
 ### 4.2 数据模型
 
 ```cpp
-class ChartSeries {
-public:
-  void set_bars(std::span<const Bar> bars);   // 全量替换（切换合约/周期）
-  void append(const Bar&);                    // 实时追加
-  void update_last(const Bar&);               // 更新未封口 bar
-  [[nodiscard]] size_t size() const;
-  [[nodiscard]] const Bar& at(size_t) const;
-private:
-  std::vector<Bar> bars_;                     // 按时间升序
-  std::vector<GpuCandle> gpu_;                // 顶点数据（脏时重建）
-  LodPyramid lod_;                            // 2^k 桶的 min/max，用于缩放概览
-};
+// 当前实现：apps/desktop/candle_widget.hpp（非 OpenGL）
+std::deque<BarRow> bars_;                  // 按时间升序；头部插入 O(page)，不搬移百万根
+std::deque<std::optional<double>> ma5_;    // 指标序列与 bars_ 下标一一对应
+std::deque<std::optional<double>> ma10_;
+std::deque<std::optional<double>> ma20_;
+std::vector<LodLevel> lod_levels_;         // 桶宽 2,4,8,...,4096；按需懒构建
+size_t first_, visible_count_;             // 整数索引视窗 [first_, first_+count_)
 ```
 
-- `bars_` 只追加，内存连续；100 万根 `Bar`（约 96 B）≈ 96 MB，可接受。
-- `LodPyramid`：每 2^k 根聚合出 `(t_first, t_last, min_low, max_high)`，层级 k=0..20。缩放到"显示 2000 根以上"时用 LOD 层级绘制，避免提交百万顶点。
-- GPU 顶点：`GpuCandle { float x, open, high, low, close; uint32_t color; }`，每根一个实例；着色器用 `gl_InstanceID` 取数据，或用纹理缓冲区（TBO）。
+- **为什么用 `deque` 而不是 `vector`**：拖到最左翻页要把更早一页插到数组头部。`vector::insert(begin())` 每次 memmove 全部 100 万根（实测 130 ms），`deque` 只搬新增页的分块（实测 1–2 ms）。指标序列同理，`prependSma` 只重算前 `added+period-1` 个窗口。
+- `LodLevel`：桶宽 `step=2^k`（k=0..11，最粗 4096），每桶合并 OHLC（open=首、close=末、high/low=极值、volume=和）。只在 `paintEvent` 需要某层时构建该层，前置新页后把所有层标脏、释放旧桶，下一帧只重建当前档位。
+- **内存上限**：100 万根常驻约 **160 MB**（bars 约 64 MB + 三层 LOD 约 48 MB + 三条 MA 约 48 MB）。这是单合约视窗的上限；切换合约会重建，不会跨合约累加。
 
 ### 4.3 渲染管线
 
 ```
-每帧：
-  1. 计算可见时间窗口 [t0, t1] 与价格范围 [p0, p1]（含边距）
-  2. 二分查找可见 bar 下标区间；若数量 > 2000，选合适 LOD 层级
-  3. 更新 uniform（时间/价格变换矩阵）+ 上传增量顶点（只传新增/修改）
-  4. glDrawArraysInstanced 画蜡烛（实体 + 影线两次实例化，或一个几何着色器）
-  5. 画网格、坐标轴、指标线（QPainter 叠加文字，或 GL 线）
-  6. 画十字光标、选中高亮、策略标记
-  7. swapBuffers
+每帧（paintEvent，QPainter）：
+  1. clampView() 把 [first_, first_+count_) 钳到 [0, bars_.size())
+  2. step = lod_bucket_step(count, 像素宽度)，ensureLod(step) 懒构建需要的层
+  3. 扫描可见桶求价格范围 [min_low, max_high] 与成交量峰值
+  4. drawGrid：按可见跨度生成"漂亮刻度"（1/2/5×10^n）
+  5. drawCandles：每个桶画影线 + 实体，叠加 MA5/10/20 折线
+  6. drawCrosshair：吸附最近 bar，画价格轴/时间轴标签
+  7. 视窗外数据不扫描、不绘制
 ```
 
-- 坐标系：x 轴为**时间**而非下标（周末/夜盘不占宽度），需要 `time → x` 分段线性映射。
-- 网格：每帧按可见范围生成"漂亮刻度"（1/2/5×10^n），避免标签重叠。
-- 文字：`QPainter` 在 `paintGL` 末尾绘制（`QOpenGLWidget` 支持），字体缓存纹理；标签数量 ≤ 100，开销可忽略。
-- 增量更新：实时行情只改最后一根，重传最后 1 个实例 + 可能新增 1 个；不重建整个 VBO。
-- 抗锯齿：MSAA 4x；线条用 `GL_LINE_SMOOTH` 或几何着色器加宽（跨平台一致性差，优先 MSAA）。
+- 坐标系：x 轴按**索引**线性映射（时间轴刻度由 bar 的 timestamp 反查），周末/夜盘不留空档。
+- 文字：`QPainter::drawText`，画笔先设浅色，避免深底深字。
+- 增量更新：实时行情只改最后一根；翻页只前置新页并增量更新 MA，不重建整个序列。
+- 抗锯齿：QPainter 默认；无 MSAA 配置。
 
 ### 4.4 交互
 
@@ -144,9 +138,15 @@ private:
 - 渲染路径仍是 `QPainter`；LOD 金字塔已落地（桶宽 2^k，最多 4096），
   绘制和价格范围扫描都按桶进行，100 万根离屏缩放 60 帧实测 15.3–17.1 ms/帧（58–65 FPS）。
   首屏取 5000 根、显示 240 根，实测 70–96 ms。
-- 视窗上限为 100 万根；翻页阈值独立（5000 根），拖到最左会继续向前取更早一页；
+- 视窗上限为 100 万根；翻页阈值按 spec 设：1m 为 5000 根，派生周期 5m/15m/1h 为 2000 根
+  （与 `QuerySpec.aggregated.limit` 对齐，否则派生周期永远只有 2000 根、拖到最左顶死）；
   翻页失败/0 行只提示、保留现图并复位标记。
-- 指标计算在 UI 线程完成（数据已在内存，5000 根 SMA 开销可忽略）；
+- 翻页性能（GUI 实测，非离屏，100 万根连续 199 页）：Release prepend p50=1 ms / p95=2 ms / max=9 ms，
+  整帧 p50=10 ms / p95=11 ms / max=16 ms；Debug prepend p50=8 ms / max=20 ms，
+  整帧 p50=35 ms / max=48 ms。均满足"单次 prepend ≤16 ms、无 >50 ms 卡顿"。
+  瓶颈曾出在 `vector` 头部插入（130 ms）与全量 SMA 右移（85 ms），改为 `deque` 后消除。
+- 交互收尾：`Home/End` 跳最早/最新、双击复位默认档位、缩放到全部数据（百万根一键全览）。
+- 指标计算在 UI 线程完成（数据已在内存，前置时用 deque 增量更新）；
   **DuckDB 查询**在 `QtConcurrent` 线程池，界面显示"加载中…"。
 - 周期下拉区分湖里已有 parquet 与派生周期；派生周期只回扫最近
   `limit × 桶宽 × 2` 的时间窗并缓存结果，切 5m/15m/1h 实测 53/55/65 ms。

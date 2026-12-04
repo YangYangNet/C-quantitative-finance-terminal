@@ -4,7 +4,7 @@
 
 - **现象**：设计图表面板时想直接用 `QtCharts`，翻 LICENSE 发现是 GPLv3 或商业许可。
 - **原因**：这三个可视化模块不在 LGPL 范围内，只有 GPLv3 与商业授权两种选择；闭源分发用 GPLv3 就必须开源整个程序。
-- **对策**：**不用**这三个模块，图表用 `QOpenGLWidget`/`QRhi` 自绘（见 [界面 §4](../subsystems/ui.md#4-图表引擎)）；如果将来要开源，再评估 Qt Charts。
+- **对策**：**不用**这三个模块，图表用 `QPainter` + LOD 自绘（见 [界面 §4](../subsystems/ui.md#4-图表引擎) 与 [ADR-015](../reference/adr.md)）；如果将来要开源，再评估 Qt Charts。
 - **范围**：Qt 5.15 / 6.x。
 
 ## 2026-12-03 LGPLv3 动态链接的合规义务

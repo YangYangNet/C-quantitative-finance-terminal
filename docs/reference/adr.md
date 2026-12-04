@@ -49,7 +49,7 @@
 
 **决策**：只使用 LGPLv3 模块（Core、Gui、Widgets、Network、OpenGLWidgets、Sql、Concurrent）；动态链接，随包分发 Qt DLL 与许可文本；**不使用** Qt Charts/Graphs。若未来需要，购买商业许可或改用自绘。
 
-**后果**：正面——可自由分发、无授权费；负面——图表必须自绘（见 ADR-010），工作量增加。
+**后果**：正面——可自由分发、无授权费；负面——图表必须自绘（见 ADR-015），工作量增加。
 
 **替代**：商业许可（一次性费用，个人项目不划算）；GPLv3 开源（要求整个项目 GPL，不接受）。
 
@@ -159,20 +159,20 @@
 
 ---
 
-## ADR-010 · 图表自绘（QOpenGLWidget），不用 Qt Charts
+## ADR-010 · 图表自绘（初版选 QOpenGLWidget），不用 Qt Charts
 
 - 日期：2026-12-03
-- 状态：Accepted
+- 状态：Superseded by ADR-015
 
 **背景**：Qt Charts 是 GPL/商业许可（ADR-003 排除）；且 100 万根 K 线的性能需求超出 Qt Charts 设计目标。
 
-**决策**：`QOpenGLWidget` + 实例化渲染 + LOD 金字塔；`QPainter` 叠加文字；保留 `QPainter` 回退路径。
+**原始决策**：`QOpenGLWidget` + 实例化渲染 + LOD 金字塔；`QPainter` 叠加文字；保留 `QPainter` 回退路径。
 
-**后果**：正面——性能可控、无许可问题、交互完全自定义；负面——开发量大（约 3–4 周）、需要处理驱动兼容、文字/坐标细节多。
+**原始后果**：正面——性能可控、无许可问题、交互完全自定义；负面——开发量大（约 3–4 周）、需要处理驱动兼容、文字/坐标细节多。
 
 **替代**：Qt Charts（许可不允许）；QCustomPlot（GPL）；Web 图表库（引入 WebEngine，重）；ImPlot（与 Widgets 集成差）。
 
-**复查**：M2 结束若 50 FPS 不达标，评估 QRhi 或降低数据上限。
+**为何被取代**：M2 实测证明 QPainter + LOD 已满足全部硬指标，无需引入 OpenGL 的驱动兼容与文字叠加复杂度（见 ADR-015）。**不要再按本条去写 `QOpenGLWidget`。**
 
 ---
 
@@ -244,6 +244,25 @@
 
 ---
 
+## ADR-015 · 图表采用 QPainter + LOD 金字塔（取代 ADR-010）
+
+- 日期：2026-12-04
+- 状态：Accepted
+
+**背景**：ADR-010 初版选择 `QOpenGLWidget` + 实例化渲染。M2 用 QPainter 实现了蜡烛图、成交量、MA、十字光标与 LOD 金字塔后，在 100 万根真实数据上实测已达标，引入 OpenGL 反而增加驱动兼容与文字叠加复杂度。
+
+**决策**：图表用 `QPainter` 自绘；可视根数超过像素预算时按 `1,2,4,…,4096` 的桶宽走 LOD 金字塔；`Home/End`、双击复位、缩放到全部均基于索引视窗实现。**当前不使用 `QOpenGLWidget`**，OpenGL/QRhi 留作未来性能不足时的可选升级路径。
+
+**后果**：正面——零驱动依赖、文字与坐标细节简单、单文件易于调试；负面——每帧绘制成本随可见根数线性增长（实测 240 根约 35 ms），超高倍缩放依赖 LOD  correctness。
+
+**实测（100 万根）**：首屏 70–96 ms 且可见 240 根；缩放 58.5–65.3 FPS；切 5m/15m/1h 51–61 ms；连续翻页 199 页：Release prepend p50=1 ms / p95=2 ms / max=9 ms、整帧 max=16 ms；Debug prepend p50=8 ms、整帧 max=48 ms（无 >50 ms 卡顿）。
+
+**替代**：`QOpenGLWidget` + 实例化（ADR-010，暂缓）；QRhi；降低数据上限到 20 万根（放弃百万根目标）。
+
+**复查**：若整帧 p95 持续 > 50 ms 或 Fps < 50，评估 QRhi / OpenGL 路径。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -257,11 +276,12 @@
 | 007 | 六边形架构 | Accepted |
 | 008 | 单线程引擎 | Accepted |
 | 009 | 定点数 | Accepted |
-| 010 | 自绘图表 | Accepted |
+| 010 | 自绘图表（初版 OpenGL） | Superseded by 015 |
 | 011 | CTP + Binance | Accepted |
 | 012 | C++ 策略优先 | Accepted |
 | 013 | 回测实盘统一 | Accepted |
 | 014 | Schema/文档版本化 | Accepted |
+| 015 | QPainter + LOD 图表 | Accepted |
 
 ---
 
