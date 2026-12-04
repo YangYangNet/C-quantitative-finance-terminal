@@ -81,11 +81,11 @@
 - 切换周期 < 300 ms；重启恢复布局与上次合约。
 - 指标与 TA-Lib 对拍误差 < 1e-6。
 
-风险：OpenGL 驱动差异、文字渲染叠加、坐标系（时间轴非线性）。对策：先做 `QPainter` 版跑通功能，再换 GL 后端；保留回退路径。
+风险：百万根下的绘制成本、坐标系（时间轴非线性）、翻页时的数据搬移。对策：`QPainter` + LOD 金字塔降到像素同阶；数据容器用 `deque` 让头部翻页与总量无关（见 ADR-015）。
 
-学习点：OpenGL 实例化、坐标变换、Qt 绘制模型、性能分析。
+学习点：LOD 降采样、Qt 绘制模型、性能分析，`QElapsedTimer` 分段定位。
 
-> 决策点：M2 结束若 GL 性能不达标，评估 QRhi 或降级到 50 万根上限，并记 ADR。
+> 决策点（已收敛）：M2 实测 QPainter + LOD 已达标，暂不启用 OpenGL/QRhi；若后续整帧 p95 > 50 ms 再评估（ADR-015）。
 
 ## 5. M3 · 回测（6 周）
 
@@ -93,12 +93,14 @@
 
 交付：
 
-- 事件驱动回测引擎（Bar 模式），`SimBroker` 撮合（[回测](../subsystems/backtest.md)）。
-- 组合会计、手续费/滑点模型、保证金。
-- 主力连续与换月点、数据集快照（manifest 引用快照 ID）。
-- 绩效指标 + HTML 报告。
-- 策略 SDK（C++）+ 双均线示例 + 参数 schema + UI 表单。
-- 黄金测试与确定性哈希。
+- [已落地] `libs/engine` 最小闭环：`BacktestClock` + `Strategy` 接口 + 双均线 +
+  `run_backtest`，Feed 复用 `storage::ReplayFeed`，跑通"1m 数据 → equity 曲线"。
+- [待开发] 事件驱动回测引擎（Bar 模式），`SimBroker` 撮合（[回测](../subsystems/backtest.md)）。
+- [待开发] 组合会计、手续费/滑点模型、保证金。
+- [待开发] 主力连续与换月点、数据集快照（manifest 引用快照 ID）。
+- [待开发] 绩效指标 + HTML 报告。
+- [待开发] 策略 SDK（C++）+ 参数 schema + UI 表单（双均线示例已落地）。
+- [待开发] 黄金测试与确定性哈希。
 
 验收：
 
@@ -224,7 +226,7 @@
 
 - M0：CMake 官方 tutorial、vcpkg 文档、Qt Widgets 入门。
 - M1：DuckDB 文档（Parquet/SQL）、Parquet 格式说明。
-- M2：LearnOpenGL（实例化、纹理）、Qt OpenGL 示例、`QOpenGLWidget` 文档。
+- M2：Qt `QPainter`/`QWheelEvent` 文档、LOD 降采样、`QElapsedTimer` 性能分析（ADR-015；OpenGL/QRhi 作为后续可选）。
 - M3：Ernest Chan《Quantitative Trading》、`vectorbt`/`backtrader` 源码对照。
 - M4：CTP API 文档（openctp 镜像）、Binance API docs。
 - M5：订单状态机论文/交易所文档、CTP 仿真环境。

@@ -2,6 +2,7 @@
 #include <qft/core/decimal.hpp>
 #include <qft/core/result.hpp>
 #include <qft/core/version.hpp>
+#include <qft/engine/engine.hpp>
 #include <qft/storage/bar_store.hpp>
 #include <qft/storage/dataset.hpp>
 #include <qft/storage/replay_feed.hpp>
@@ -49,7 +50,10 @@ void print_usage() {
             << "  qft-cli action factor --symbol <S> --as-of YYYY-MM-DD [--data-dir <dir>]\n"
             << "  qft-cli bench query --dataset bars --tf <tf> --symbol <S> [--exchange <X>]\n"
             << "  qft-cli bench page  --dataset bars --tf <tf> --symbol <S> [--exchange <X>]\n"
-            << "                      [--data-dir <dir>]  (只计时，不打印每行)\n";
+            << "                      [--data-dir <dir>]  (只计时，不打印每行)\n"
+            << "  qft-cli backtest --tf <tf> --symbol <S> [--exchange <X>] [--data-dir <dir>]\n"
+            << "                   [--fast <n>] [--slow <n>] [--cash <yuan>] [--fee <rate>]\n"
+            << "                   [--out <equity.csv>]  (双均线 → equity 曲线)\n";
 }
 
 // 未指定返回 nullopt；出现但没有值返回空串（调用方按错误处理）。
@@ -480,6 +484,91 @@ int bench_page(const std::vector<std::string>& args) {
   return (duplicates == 0 && order_violations == 0) ? 0 : 1;
 }
 
+int run_backtest(const std::vector<std::string>& args) {
+  qft::storage::ReplayOptions feed_options;
+  feed_options.data_root = resolve_data_dir(args);
+  feed_options.timeframe = option_value(args, "--tf").value_or("1m");
+  feed_options.exchange = option_value(args, "--exchange").value_or("");
+  feed_options.symbol = option_value(args, "--symbol").value_or("");
+  if (feed_options.symbol.empty()) {
+    std::cerr << "backtest 需要 --symbol\n";
+    return 2;
+  }
+
+  std::int64_t fast = 5;
+  std::int64_t slow = 20;
+  std::int64_t cash_yuan = 1000000;
+  double fee_rate = 0.0;
+  if (const auto rc = parse_int_option(option_value(args, "--fast"), fast, "--fast"); rc != 0)
+    return rc;
+  if (const auto rc = parse_int_option(option_value(args, "--slow"), slow, "--slow"); rc != 0)
+    return rc;
+  if (const auto rc = parse_int_option(option_value(args, "--cash"), cash_yuan, "--cash"); rc != 0)
+    return rc;
+  if (fast <= 0 || slow <= 0 || fast > slow) {
+    std::cerr << "--fast/--slow 必须是正整数且 --fast <= --slow\n";
+    return 2;
+  }
+  if (cash_yuan <= 0) {
+    std::cerr << "--cash 必须为正整数（元）\n";
+    return 2;
+  }
+  if (const auto fee = option_value(args, "--fee")) {
+    try {
+      fee_rate = std::stod(*fee);
+    } catch (...) {
+      std::cerr << "--fee 不是合法数字: " << *fee << '\n';
+      return 2;
+    }
+    if (fee_rate < 0.0 || fee_rate >= 1.0) {
+      std::cerr << "--fee 必须在 [0, 1)\n";
+      return 2;
+    }
+  }
+
+  qft::engine::BacktestConfig config;
+  config.initial_cash_raw = qft::core::saturated_mul(cash_yuan, qft::core::Decimal::kScale);
+  config.fee_rate = fee_rate;
+
+  qft::storage::ReplayFeed feed;
+  if (const auto opened = feed.open(feed_options); !opened) return report_error(opened.error());
+  if (feed.size() == 0) {
+    std::cerr << "没有可回测的 K 线\n";
+    return 2;
+  }
+  qft::engine::MaCrossStrategy strategy(static_cast<std::size_t>(fast),
+                                        static_cast<std::size_t>(slow));
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  const auto money = [](std::int64_t raw) {
+    return qft::core::Decimal::from_raw(raw).to_string(2);
+  };
+
+  std::cout << "BACKTEST symbol=" << feed_options.symbol << " tf=" << feed_options.timeframe
+            << " bars=" << result.bars_processed << " trades=" << result.trades.size()
+            << " initial=" << money(config.initial_cash_raw)
+            << " final=" << money(result.final_equity_raw)
+            << " max_drawdown=" << result.max_drawdown << '\n';
+  if (result.arithmetic_saturated) {
+    std::cerr << "警告：定点权益接近 int64 上限，已停止开新仓；结果仅供流程验证，"
+                 "不代表真实收益。请降低 --cash 或缩短区间。\n";
+  }
+
+  if (const auto out = option_value(args, "--out")) {
+    std::ofstream csv(*out);
+    if (!csv) {
+      std::cerr << "无法写入 --out: " << *out << '\n';
+      return 2;
+    }
+    csv << "ts,equity,position\n";
+    for (const auto& point : result.equity_curve) {
+      csv << qft::storage::format_timestamp_ns(point.ts) << ',' << money(point.equity_raw) << ','
+          << point.position << '\n';
+    }
+    std::cout << "equity 曲线已写入 " << *out << " (" << result.equity_curve.size() << " 行)\n";
+  }
+  return 0;
+}
+
 int run_bench(const std::vector<std::string>& args) {
   if (args.size() >= 2 && args[1] == "page") return bench_page(args);
   if (args.size() < 2 || args[1] != "query") {
@@ -589,6 +678,7 @@ int main(int argc, char* argv[]) {
   if (args[0] == "calendar") return run_calendar(args);
   if (args[0] == "action") return run_action(args);
   if (args[0] == "bench") return run_bench(args);
+  if (args[0] == "backtest") return run_backtest(args);
 
   print_usage();
   return 2;

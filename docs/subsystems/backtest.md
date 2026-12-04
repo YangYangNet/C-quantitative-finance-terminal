@@ -288,6 +288,37 @@ UI 直接读这些文件，不重新计算。
 
 模拟盘是"用真实行情验证撮合假设"的环节，**必须先跑通模拟盘再上实盘**（见 [路线图](../overview/roadmap.md)）。
 
+## 15. M3 起步最小闭环（当前实现）
+
+上文是 M3 的完整设计目标；**当前已落地的是能跑通的最小闭环**，位于 `libs/engine`：
+
+- `BacktestClock`：单调推进的 UTC ns 时钟，策略不得读系统时间。
+- `Strategy` 接口 + `MaCrossStrategy`：每根 bar 收口后调用，输出目标仓位（空仓/满仓）。
+- `ReplayFeed`（已在 `storage/`）：从 Parquet 按 ts 顺序吐出 `BarRow`，就是 Feed 端口的 M1 实现。
+- `run_backtest<FeedT>`：模板函数，兼容 `bool next()` 与 `Result<bool> next()` 两种 Feed；
+  按 bar 收盘价撮合、整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线与成交列表。
+
+复现命令：
+
+```powershell
+qft-cli backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-data `
+  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --out D:\qfterm-data\equity.csv
+```
+
+实测：100 万根 1m、双均线（5/20），跑完输出 `bars=433169 trades=250` 与 100 万行 equity CSV。
+
+**已知限制（与完整目标的差距）**：
+
+- 用**收盘价即时成交**，没有 `SimBroker` 的"ts 之后才成交"约束（§2 的不变量尚未强制）；
+  这是最小闭环，不能据此评估策略收益真实性。
+- 没有滑点、保证金、组合会计、主力连续、绩效指标与 HTML 报告。
+- 定点金额是 `int64` + 1e-8 标度，上限约 922 亿元；满仓复利会撞上限，
+  此时 `BacktestResult::arithmetic_saturated=true` 并停止开新仓，CLI 打印警告。
+  这只是流程验证，不代表真实收益。
+
+下一步（M3 正式开发）：按 §2 引入 `SimBroker` 与事件队列、补齐 §13 黄金测试，
+再做绩效归因与确定性哈希。
+
 ---
 
 > 返回 [文档索引](../README.md)

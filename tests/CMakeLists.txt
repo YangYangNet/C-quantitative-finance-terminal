@@ -26,6 +26,10 @@ add_executable(qft_indicators_tests test_indicators.cpp)
 target_link_libraries(qft_indicators_tests PRIVATE qft_indicators GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_indicators_tests)
 
+add_executable(qft_engine_tests test_engine.cpp)
+target_link_libraries(qft_engine_tests PRIVATE qft_engine GTest::gtest GTest::gtest_main)
+gtest_discover_tests(qft_engine_tests)
+
 add_executable(qft_storage_tests test_storage.cpp)
 target_link_libraries(qft_storage_tests PRIVATE qft_storage GTest::gtest GTest::gtest_main)
 # 测试要自己造带重复行的 Parquet 源文件，直接用同一套 DuckDB 导入目标，避免 ABI 混搭。

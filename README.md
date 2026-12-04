@@ -255,8 +255,13 @@ cmake --install build\debug --prefix D:\qfterm-install
 
 视窗上限从 1000 根放开到 100 万根，绘制走 LOD 金字塔：桶宽 1,2,4,…,4096，
 每桶合成一根 OHLC + 成交量，绘制复杂度与屏幕像素同阶（百万根只画约千根）。
-MA 每个桶只采样一个点，缩小后不会漂移。翻页阈值独立于视窗上限（与数据层每页 5000 根对齐），
-因此拖到最左仍能继续向前加载；翻页失败或返回 0 行只提示并保留现图，同时复位请求标记。
+MA 每个桶只采样一个点，缩小后不会漂移。翻页阈值按数据层 spec 设置：1m 为 5000 根、
+派生周期 5m/15m/1h 为 2000 根（与 `QuerySpec.aggregated.limit` 对齐，否则这三个周期
+永远只有 2000 根、拖到最左就顶死），所以各周期拖到最左都能继续向前加载；
+翻页失败或返回 0 行只提示并保留现图，同时复位请求标记。
+数据容器用 `deque`，前置新页只搬移新增分块（不是 memmove 全部百万根），MA 用 deque
+头插增量更新，因此连续翻页不会越翻越卡。交互收尾：`Home/End` 跳最早/最新、
+双击复位默认档位、缩放到全部数据（百万根一键全览）。
 十字光标的价格/时间轴有吸附标签，时间轴刻度按可见跨度自动在时分秒 / 月日时分 / 月日 / 年月间切换。
 
 ### M2 硬指标（Release，100 万根 1m，BENCH1M / BENCHX）
@@ -270,6 +275,8 @@ MA 每个桶只采样一个点，缩小后不会漂移。翻页阈值独立于�
 | 切 5m / 15m / 1h（从 1m 聚合，2000 根/页） | **51–61 ms** | < 300 ms |
 | 百万根 LOD 缩放帧率（60 帧离屏渲染） | **58.5–65.3 FPS（15.3–17.1 ms/帧）** | ≥ 50 FPS |
 | 翻页到底（200 页 × 5000 根） | **1,000,000 行，重复 0，乱序 0** | 不重不漏 |
+| 连续翻页 prepend（GUI 实测 Release，199 页） | **p50=1 ms / p95=2 ms / max=9 ms** | 单次 ≤16 ms |
+| 连续翻页整帧（GUI 实测 Release，199 页） | **p50=10 ms / p95=11 ms / max=16 ms** | 无 >50 ms 卡顿（Debug 亦达标：整帧 max=48 ms） |
 
 复现命令：
 
@@ -280,26 +287,48 @@ $qft bench page --dataset bars --tf 1m --symbol BENCH1M --exchange BENCHX --data
 .\build\release\apps\desktop\qfterm.exe --bench
 .\build\release\apps\desktop\qfterm.exe --bench-cycle
 .\build\release\apps\desktop\qfterm.exe --bench-lod
+.\build\release\apps\desktop\qfterm.exe --bench-paging --symbol BENCH1M
 ```
 
 `--bench-lod` 会把 100 万根一次性读进内存并离屏渲染 60 帧，输出平均耗时与 FPS；
 `--bench-cycle` 连续切 1m/5m/15m/1h 打印每次加载耗时。两者都不进入事件循环。
+`--bench-paging` 是**真实 GUI**（`show()` + 事件循环）连续翻页基准：先画最近一页，
+再逐页 prepend 更早的 5000 根并强制重绘，输出 prepend 与整帧的 p50/p95/max。
+
+## M3 起步 · 回测最小闭环
+
+`libs/engine` 提供 `BacktestClock`（单调 UTC ns 时钟）、`Strategy` 接口、
+`MaCrossStrategy`（双均线）与模板函数 `run_backtest<FeedT>`；Feed 复用 M1 的
+`storage::ReplayFeed`（从 Parquet 按 ts 顺序读 BarRow）。引擎按收盘价撮合、
+整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线与成交列表。
+
+```powershell
+$qft backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-data `
+  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --out D:\qfterm-data\equity.csv
+```
+
+实测：100 万根 1m、双均线（5/20），输出 `bars=433169 trades=250` 与 100 万行 equity CSV。
+定点上限约 922 亿元；满仓复利撞顶后 `arithmetic_saturated=true` 并停止开新仓，
+CLI 打印警告——结果仅供流程验证，不代表策略收益真实性。
+详见 [回测子系统 §15](docs/subsystems/backtest.md#15-m3-起步最小闭环当前实现)。
 
 ## 目录结构
 
 ```
-libs/          core / domain / indicators / util
-engine/        端口定义、事件循环、撮合、组合、风控
-feeds/         行情适配器：ctp / binance / replay
-brokers/       交易适配器：paper / ctp / binance
-storage/       Parquet 导入、DuckDB 查询/校验、ReplayFeed（SQLite 待 M2）
-strategy/      策略接口与注册表
-apps/          desktop（qfterm）与 cli（qft-cli）
-tests/         单元测试、集成测试、黄金基准
-scripts/       构建与验证脚本
-config/        运行配置
-third_party/   CTP 等无法走包管理器的 SDK
+libs/core/       配置、Decimal、Result、日志、版本
+libs/indicators/ SMA / EMA 纯函数
+libs/engine/     M3 起步：BacktestClock、Strategy、双均线、run_backtest
+storage/         Parquet 导入、DuckDB 查询/校验、ReplayFeed、快照/导出
+apps/desktop/    Qt Widgets 图表（qfterm）
+apps/cli/        命令行（qft-cli）
+tests/           单元测试、集成测试、黄金基准
+scripts/         构建与验证脚本
+config/          运行配置
+docs/            设计文档、ADR、子系统规格
 ```
+
+> 规划中的 `engine/`、`feeds/`、`brokers/`、`strategy/` 顶层目录尚未建立；
+> 当前回测最小闭环在 `libs/engine`，Feed 复用 `storage/ReplayFeed`。
 
 ## 许可
 
