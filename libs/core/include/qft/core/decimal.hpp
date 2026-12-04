@@ -60,6 +60,10 @@ namespace qft::core {
   return static_cast<std::int64_t>(product);
 }
 
+// 两个 1e-8 定点数相乘再除回 1e-8：mul_fixed8(a,b) = round(a*b/1e8)。
+// 用 128 位中间量，避免 a*b 在 int64 内截断（例如 price_raw × qty_raw）。
+[[nodiscard]] std::int64_t mul_fixed8(std::int64_t a_raw, std::int64_t b_raw) noexcept;
+
 // 饱和运算是否裁剪过结果：乘法前先判断，便于置粘性错误标志。
 [[nodiscard]] inline constexpr bool mul_overflows(std::int64_t a, std::int64_t b) noexcept {
   if (a == 0 || b == 0) return false;

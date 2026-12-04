@@ -70,8 +70,8 @@ class MaCrossStrategy final : public Strategy {
 
 struct EquityPoint {
   TimestampNs ts = 0;
-  std::int64_t equity_raw = 0;  // 定点 1e-8
-  std::int64_t position = 0;    // 持仓数量（整数单位）
+  std::int64_t equity_raw = 0;     // 定点 1e-8
+  std::int64_t position_raw = 0;   // 持仓数量，定点 1e-8（0.0001 BTC = 10000）
 };
 
 // 成交明细。ts/fill_bar 是实际成交 bar；signal_ts/signal_bar 是产生信号的 bar。
@@ -80,7 +80,7 @@ struct Trade {
   TimestampNs ts = 0;
   bool buy = false;
   std::int64_t price_raw = 0;
-  std::int64_t quantity = 0;
+  std::int64_t quantity_raw = 0;    // 数量，定点 1e-8（可小数）
   std::int64_t fee_raw = 0;          // 本笔手续费（定点 1e-8，正数）
   std::int64_t pnl_raw = 0;         // 仅卖出笔：已实现盈亏（含双边费用），买入笔为 0
   std::int64_t entry_price_raw = 0; // 仅卖出笔：对应开仓价，便于核对
@@ -108,7 +108,7 @@ struct Fill {
   std::int64_t price_raw = 0;
   std::int64_t ref_open_raw = 0;
   std::int64_t slippage_raw = 0;
-  std::int64_t quantity = 0;
+  std::int64_t quantity_raw = 0;
   std::int64_t fee_raw = 0;
   std::int64_t pnl_raw = 0;
   std::int64_t entry_price_raw = 0;
@@ -119,11 +119,18 @@ struct Fill {
   return fill.fill_ts > fill.signal_ts;
 }
 
+// 挂单撮合失败原因：用于拆分 expired_orders，避免"50 万张立即撤销"无法归因。
+enum class ExpiredReason { None, InsufficientCash, InvalidPrice, AlreadyHeld };
+
 struct BacktestConfig {
   std::int64_t initial_cash_raw = 0;  // 定点 1e-8，例如 1000 元 = 100000000000
   double fee_rate = 0.0;              // 单边费率，0.0005 = 万五
-  std::int64_t lot_size = 1;          // 每次买入的手数粒度，1 表示按 1 单位买
   std::int64_t slippage_bps = 0;      // 买 +bps / 卖 -bps，整数基点
+  // 小数手 sizing：数量按 1e-8 定点，默认最小变动单位 0.0001 单位。
+  // 买入量 = floor(可用现金 / (成交价*(1+费率)) / step) * step。
+  std::int64_t quantity_step_raw = 10'000;                      // 0.0001
+  std::int64_t min_notional_raw = 10 * qft::core::Decimal::kScale;  // 最低名义额 10 元
+  double cash_reserve_ratio = 0.01;                             // 预留 1% 现金
   // 挂单有效期（根）：1 = 只在信号的下一根 open 尝试一次，失败即撤销（GTC-1）。
   // 0 表示无限期（旧语义，订单持续有效直到目标变化，不推荐）。
   std::size_t max_pending_bars = 1;
@@ -156,7 +163,8 @@ class SimBroker {
                                                  std::size_t fill_bar_index,
                                                  std::int64_t cash, std::int64_t position,
                                                  std::int64_t entry_price,
-                                                 std::int64_t entry_fee) const;
+                                                 std::int64_t entry_fee,
+                                                 ExpiredReason* rejection = nullptr) const;
 
  private:
   BacktestConfig config_;
@@ -166,8 +174,15 @@ class SimBroker {
 // 回测终止原因。异常终止必须显式报告位置，不能静默 continue 造成
 // "输出像正常结束、实际只跑了一部分"的假象。
 // - ArithmeticSaturated：定点金额溢出（数值不可信）；
-// - LookaheadViolation：成交 ts <= 信号 ts（未来函数，结果无效），与算术溢出分开。
-enum class EndReason { EndOfFeed, ArithmeticSaturated, LookaheadViolation };
+// - LookaheadViolation：成交 ts <= 信号 ts（未来函数，结果无效），与算术溢出分开；
+// - InsufficientCash：现金低于最低名义额或可买数量不足一个 step，继续跑只会逐根
+//   空转（旧实现因此 50 万次"提交→撤销"），显式终止。
+enum class EndReason {
+  EndOfFeed,
+  ArithmeticSaturated,
+  LookaheadViolation,
+  InsufficientCash
+};
 
 struct BacktestResult {
   std::int64_t initial_cash_raw = 0;
@@ -184,7 +199,11 @@ struct BacktestResult {
   std::size_t invalid_bars = 0;     // open/close<=0 的脏数据 bar 数
   std::size_t lookahead_violations = 0;  // 成交 ts <= 信号 ts 的违规次数（应为 0）
   std::size_t pending_at_end = 0;        // 结束时仍未成交的信号数（应为 0 或 1）
-  std::size_t expired_orders = 0;   // 超过 max_pending_bars 被撤销的挂单数
+  std::size_t expired_orders = 0;   // 撮合失败/超期被撤销的挂单数
+  std::size_t expired_insufficient_cash = 0;
+  std::size_t expired_invalid_price = 0;
+  std::size_t expired_already_held = 0;
+  std::size_t insufficient_cash_terminations = 0;  // 资金不足以继续交易而终止的次数（0/1）
   std::int64_t total_fee_raw = 0;   // 累计手续费（定点 1e-8）
 };
 
@@ -197,6 +216,9 @@ struct BacktestSummary {
   std::size_t invalid_bars = 0;
   std::size_t lookahead_violations = 0;
   std::size_t expired_orders = 0;
+  std::size_t expired_insufficient_cash = 0;
+  std::size_t expired_invalid_price = 0;
+  std::size_t expired_already_held = 0;
   double max_drawdown = 0.0;
   EndReason ended_reason = EndReason::EndOfFeed;
   std::size_t termination_bar = 0;
@@ -241,79 +263,99 @@ BacktestResult run_backtest_impl(FeedT& feed, Strategy& strategy, const Backtest
     if (!valid_open || !valid_close) ++result.invalid_bars;
 
     // 1) 先处理上一根收口时进入队列的信号：只在下一根 open 成交。
+    ExpiredReason rejection = ExpiredReason::None;
+    bool stop_lookahead = false;
+    bool stop_insufficient = false;
     if (broker.has_pending() && valid_open) {
-      const auto fill = broker.fill_on_open(bar, bar_index, cash, position, entry_price, entry_fee);
+      const auto fill =
+          broker.fill_on_open(bar, bar_index, cash, position, entry_price, entry_fee, &rejection);
       if (fill) {
         if (!fill->causal) {
           // 未来函数：独立终止原因，不复用 ArithmeticSaturated（那是数值溢出）。
           ++result.lookahead_violations;
-          result.ended_reason = EndReason::LookaheadViolation;
-          result.termination_bar = bar_index;
-          result.termination_ts = bar.ts;
-          break;
-        }
-        if (fill->buy) {
-          const std::int64_t notional = qft::core::saturated_mul(fill->price_raw, fill->quantity);
-          cash = qft::core::saturated_sub(cash, qft::core::saturated_add(notional, fill->fee_raw));
-          position = fill->quantity;
-          entry_price = fill->price_raw;
-          entry_fee = fill->fee_raw;
+          stop_lookahead = true;  // 本根仍记权益点，保持 termination_bar == bars_processed
         } else {
-          const std::int64_t notional = qft::core::saturated_mul(fill->price_raw, fill->quantity);
-          cash = qft::core::saturated_add(cash, qft::core::saturated_sub(notional, fill->fee_raw));
-          const std::int64_t entry_notional =
-              qft::core::saturated_mul(fill->entry_price_raw, fill->quantity);
-          const std::int64_t pnl = qft::core::saturated_sub(
-              qft::core::saturated_sub(notional, entry_notional),
-              qft::core::saturated_add(entry_fee, fill->fee_raw));
-          position = 0;
-          entry_price = 0;
-          entry_fee = 0;
-          result.trades.push_back(
-              Trade{.ts = fill->fill_ts,
-                    .buy = false,
-                    .price_raw = fill->price_raw,
-                    .quantity = fill->quantity,
-                    .fee_raw = fill->fee_raw,
-                    .pnl_raw = pnl,
-                    .entry_price_raw = fill->entry_price_raw,
-                    .signal_ts = fill->signal_ts,
-                    .signal_bar = fill->signal_bar,
-                    .fill_bar = fill->fill_bar,
-                    .slippage_raw = fill->slippage_raw});
+          if (fill->buy) {
+            const std::int64_t notional =
+                qft::core::mul_fixed8(fill->price_raw, fill->quantity_raw);
+            cash =
+                qft::core::saturated_sub(cash, qft::core::saturated_add(notional, fill->fee_raw));
+            position = fill->quantity_raw;
+            entry_price = fill->price_raw;
+            entry_fee = fill->fee_raw;
+          } else {
+            const std::int64_t notional =
+                qft::core::mul_fixed8(fill->price_raw, fill->quantity_raw);
+            cash =
+                qft::core::saturated_add(cash, qft::core::saturated_sub(notional, fill->fee_raw));
+            const std::int64_t entry_notional =
+                qft::core::mul_fixed8(fill->entry_price_raw, fill->quantity_raw);
+            const std::int64_t pnl = qft::core::saturated_sub(
+                qft::core::saturated_sub(notional, entry_notional),
+                qft::core::saturated_add(entry_fee, fill->fee_raw));
+            position = 0;
+            entry_price = 0;
+            entry_fee = 0;
+            result.trades.push_back(
+                Trade{.ts = fill->fill_ts,
+                      .buy = false,
+                      .price_raw = fill->price_raw,
+                      .quantity_raw = fill->quantity_raw,
+                      .fee_raw = fill->fee_raw,
+                      .pnl_raw = pnl,
+                      .entry_price_raw = fill->entry_price_raw,
+                      .signal_ts = fill->signal_ts,
+                      .signal_bar = fill->signal_bar,
+                      .fill_bar = fill->fill_bar,
+                      .slippage_raw = fill->slippage_raw});
+          }
+          if (fill->buy) {
+            result.trades.push_back(
+                Trade{.ts = fill->fill_ts,
+                      .buy = true,
+                      .price_raw = fill->price_raw,
+                      .quantity_raw = fill->quantity_raw,
+                      .fee_raw = fill->fee_raw,
+                      .pnl_raw = 0,
+                      .entry_price_raw = fill->price_raw,
+                      .signal_ts = fill->signal_ts,
+                      .signal_bar = fill->signal_bar,
+                      .fill_bar = fill->fill_bar,
+                      .slippage_raw = fill->slippage_raw});
+          }
+          result.total_fee_raw = qft::core::saturated_add(result.total_fee_raw, fill->fee_raw);
+          broker.clear_pending();
         }
-        if (fill->buy) {
-          result.trades.push_back(
-              Trade{.ts = fill->fill_ts,
-                    .buy = true,
-                    .price_raw = fill->price_raw,
-                    .quantity = fill->quantity,
-                    .fee_raw = fill->fee_raw,
-                    .pnl_raw = 0,
-                    .entry_price_raw = fill->price_raw,
-                    .signal_ts = fill->signal_ts,
-                    .signal_bar = fill->signal_bar,
-                    .fill_bar = fill->fill_bar,
-                    .slippage_raw = fill->slippage_raw});
-        }
-        result.total_fee_raw = qft::core::saturated_add(result.total_fee_raw, fill->fee_raw);
-        broker.clear_pending();
       }
+    } else if (broker.has_pending() && !valid_open) {
+      rejection = ExpiredReason::InvalidPrice;  // open<=0 的脏数据 bar 不撮合
     }
 
-    // 挂单有效期：fill_on_open 返回 nullopt（资金不足/价格非法/已持仓）时
-    // pending 不会自动清理。默认 GTC-1 只等下一根 open，失败即撤销并计数，
-    // 避免订单一直挂到目标变化（旧语义靠 max_pending_bars=0 保留）。
+    // 挂单失败原因分类 + 有效期。资金/数量粒度不足是终态（否则每根 bar 都会
+    // 重复"提交→撤销"，旧版 525600 根里刷出 498076 张无效订单）；其他原因
+    // 按 GTC-1 撤销并分类计数，max_pending_bars=0 保留永久有效旧语义。
     if (broker.has_pending()) {
       broker.age_pending();
-      if (config.max_pending_bars > 0 && broker.pending_age() >= config.max_pending_bars) {
+      if (rejection == ExpiredReason::InsufficientCash) {
+        ++result.expired_orders;
+        ++result.expired_insufficient_cash;
+        ++result.insufficient_cash_terminations;
+        broker.clear_pending();
+        stop_insufficient = true;
+      } else if (config.max_pending_bars > 0 &&
+                 broker.pending_age() >= config.max_pending_bars) {
         broker.clear_pending();
         ++result.expired_orders;
+        if (rejection == ExpiredReason::InvalidPrice) {
+          ++result.expired_invalid_price;
+        } else if (rejection == ExpiredReason::AlreadyHeld) {
+          ++result.expired_already_held;
+        }
       }
     }
 
     // 2) bar 收口后才把行情交给策略；本根产生的信号绝不本根成交。
-    if (valid_close) {
+    if (valid_close && !stop_lookahead && !stop_insufficient) {
       last_valid_price = bar.close;
       const TargetPosition current = position == 0 ? TargetPosition::Flat : TargetPosition::Long;
       strategy.on_bar(bar, current, clock);
@@ -324,7 +366,7 @@ BacktestResult run_backtest_impl(FeedT& feed, Strategy& strategy, const Backtest
     // 3) 用收盘价盯市并记录权益点。
     const std::int64_t mark_price = valid_close ? bar.close : last_valid_price;
     const std::int64_t equity =
-        qft::core::saturated_add(cash, qft::core::saturated_mul(mark_price, position));
+        qft::core::saturated_add(cash, qft::core::mul_fixed8(mark_price, position));
     if (record_equity) {
       result.equity_curve.push_back({bar.ts, equity, position});
       result.mark_prices.push_back(mark_price);
@@ -335,6 +377,19 @@ BacktestResult run_backtest_impl(FeedT& feed, Strategy& strategy, const Backtest
     if (peak_equity > 0) {
       const double drawdown = 1.0 - static_cast<double>(equity) / static_cast<double>(peak_equity);
       result.max_drawdown = std::max(result.max_drawdown, std::max(0.0, drawdown));
+    }
+
+    if (stop_lookahead) {
+      result.ended_reason = EndReason::LookaheadViolation;
+      result.termination_bar = result.bars_processed;
+      result.termination_ts = bar.ts;
+      break;
+    }
+    if (stop_insufficient) {
+      result.ended_reason = EndReason::InsufficientCash;
+      result.termination_bar = result.bars_processed;
+      result.termination_ts = bar.ts;
+      break;
     }
 
     // 定点溢出：显式终止并记录发生位置，CLI 打印"第 N 根因定点溢出终止"。
@@ -375,6 +430,9 @@ BacktestSummary run_backtest_summary(FeedT& feed, Strategy& strategy, const Back
   summary.invalid_bars = result.invalid_bars;
   summary.lookahead_violations = result.lookahead_violations;
   summary.expired_orders = result.expired_orders;
+  summary.expired_insufficient_cash = result.expired_insufficient_cash;
+  summary.expired_invalid_price = result.expired_invalid_price;
+  summary.expired_already_held = result.expired_already_held;
   summary.max_drawdown = result.max_drawdown;
   summary.ended_reason = result.ended_reason;
   summary.termination_bar = result.termination_bar;

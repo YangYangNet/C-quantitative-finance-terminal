@@ -64,6 +64,9 @@ Metrics compute_metrics(const BacktestResult& result, std::int64_t initial_cash_
   m.invalid_bars = result.invalid_bars;
   m.lookahead_violations = result.lookahead_violations;
   m.expired_orders = result.expired_orders;
+  m.expired_insufficient_cash = result.expired_insufficient_cash;
+  m.expired_invalid_price = result.expired_invalid_price;
+  m.expired_already_held = result.expired_already_held;
   m.ended_reason = result.ended_reason;
   m.termination_bar = result.termination_bar;
   m.max_drawdown = result.max_drawdown;
@@ -77,8 +80,9 @@ Metrics compute_metrics(const BacktestResult& result, std::int64_t initial_cash_
   double gross_loss = 0.0;
   double total_notional = 0.0;
   for (const auto& t : result.trades) {
-    total_notional += std::fabs(static_cast<double>(t.price_raw) *
-                                static_cast<double>(t.quantity));
+    // mul_fixed8 已把两个 1e-8 定点相乘再除回 1e-8，结果直接是金额 raw。
+    total_notional += std::fabs(static_cast<double>(
+        qft::core::mul_fixed8(t.price_raw, t.quantity_raw)));
     if (t.buy) continue;
     ++m.trade_count;
     const double pnl = static_cast<double>(t.pnl_raw);
@@ -125,14 +129,18 @@ bool write_metrics_json(const Metrics& m, const std::string& path) {
   const char* end_reason =
       m.ended_reason == EndReason::ArithmeticSaturated
           ? "arithmetic_saturated"
-          : (m.ended_reason == EndReason::LookaheadViolation ? "lookahead_violation"
-                                                             : "end_of_feed");
+          : (m.ended_reason == EndReason::LookaheadViolation
+                 ? "lookahead_violation"
+                 : (m.ended_reason == EndReason::InsufficientCash ? "insufficient_cash"
+                                                                   : "end_of_feed"));
   const std::string cagr_note =
       m.cagr_available
           ? "null"
           : (m.ended_reason == EndReason::LookaheadViolation
                  ? "\"look-ahead violation: trades filled at or before signal ts; CAGR invalid\""
-                 : "\"run terminated before full feed; CAGR is not meaningful\"");
+                 : (m.ended_reason == EndReason::InsufficientCash
+                        ? "\"insufficient cash or quantity below step: trading stopped early; CAGR invalid\""
+                        : "\"run terminated before full feed; CAGR is not meaningful\""));
   out << std::fixed << std::setprecision(8);
   out << "{\n"
       << "  \"schema_version\": 2,\n"
@@ -157,6 +165,9 @@ bool write_metrics_json(const Metrics& m, const std::string& path) {
       << "  \"invalid_bars\": " << m.invalid_bars << ",\n"
       << "  \"lookahead_violations\": " << m.lookahead_violations << ",\n"
       << "  \"expired_orders\": " << m.expired_orders << ",\n"
+      << "  \"expired_insufficient_cash\": " << m.expired_insufficient_cash << ",\n"
+      << "  \"expired_invalid_price\": " << m.expired_invalid_price << ",\n"
+      << "  \"expired_already_held\": " << m.expired_already_held << ",\n"
       << "  \"ended_reason\": \"" << end_reason << "\",\n"
       << "  \"termination_bar\": " << m.termination_bar << "\n"
       << "}\n";
@@ -167,13 +178,14 @@ bool write_trades_csv(const BacktestResult& result, const std::string& path) {
   std::ofstream out(path, std::ios::binary);
   if (!out) return false;
   out << "signal_bar,signal_ts,fill_bar,fill_ts,side,quantity,price,fee,pnl,entry_price,slippage\n";
+  // quantity 为 1e-8 定点数量（8 位小数），不是整数手数。
   for (const auto& t : result.trades) {
     out << t.signal_bar << ','
         << qft::storage::format_timestamp_ns(t.signal_ts) << ','
         << t.fill_bar << ','
         << qft::storage::format_timestamp_ns(t.ts) << ','
         << (t.buy ? "buy" : "sell") << ','
-        << t.quantity << ','
+        << price8(t.quantity_raw) << ','
         << price8(t.price_raw) << ','
         << price8(t.fee_raw) << ','
         << price8(t.pnl_raw) << ','
@@ -270,6 +282,9 @@ bool write_equity_html(const BacktestResult& result, const std::string& path,
             std::to_string(result.termination_bar) + ")";
   } else if (result.ended_reason == EndReason::LookaheadViolation) {
     title = "Equity vs Buy & Hold (terminated: look-ahead violation at bar " +
+            std::to_string(result.termination_bar) + ")";
+  } else if (result.ended_reason == EndReason::InsufficientCash) {
+    title = "Equity vs Buy & Hold (terminated: insufficient cash at bar " +
             std::to_string(result.termination_bar) + ")";
   }
 

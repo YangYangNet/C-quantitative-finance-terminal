@@ -5,6 +5,7 @@
 #include <qft/core/decimal.hpp>
 
 using qft::core::Decimal;
+using qft::core::mul_fixed8;
 using qft::core::Status;
 
 TEST(Decimal, ParseAndRaw) {
@@ -40,6 +41,16 @@ TEST(Decimal, SaturatedArithmetic) {
   EXPECT_EQ((maximum + Decimal::from_raw(1)).raw(),
             std::numeric_limits<std::int64_t>::max());
   EXPECT_EQ(maximum.mul_integer(2).raw(), std::numeric_limits<std::int64_t>::max());
+}
+
+TEST(Decimal, MulFixed8LargePriceTimesFractionalQuantity) {
+  // price_raw × qty_raw 必须走 128 位中间量：93796.35 × 2.13 = 199786.2255。
+  const auto price = Decimal::parse("93796.35")->raw();
+  const auto qty = Decimal::parse("2.13000000")->raw();
+  const auto expected = Decimal::parse("199786.2255")->raw();
+  EXPECT_EQ(mul_fixed8(price, qty), expected);
+  EXPECT_EQ(mul_fixed8(-price, qty), -expected);
+  EXPECT_EQ(mul_fixed8(price, 0), 0);
 }
 
 TEST(Decimal, MultiplyByRatio) {

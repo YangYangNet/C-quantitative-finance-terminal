@@ -30,6 +30,9 @@ struct Metrics {
   std::size_t invalid_bars = 0;
   std::size_t lookahead_violations = 0;
   std::size_t expired_orders = 0;
+  std::size_t expired_insufficient_cash = 0;
+  std::size_t expired_invalid_price = 0;
+  std::size_t expired_already_held = 0;
   EndReason ended_reason = EndReason::EndOfFeed;
   std::size_t termination_bar = 0;
 };

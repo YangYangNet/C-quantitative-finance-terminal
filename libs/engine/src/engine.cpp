@@ -63,7 +63,12 @@ void SimBroker::submit(TargetPosition target, const qft::storage::BarRow& signal
 std::optional<Fill> SimBroker::fill_on_open(const qft::storage::BarRow& bar,
                                             std::size_t fill_bar_index, std::int64_t cash,
                                             std::int64_t position, std::int64_t entry_price,
-                                            std::int64_t entry_fee) const {
+                                            std::int64_t entry_fee,
+                                            ExpiredReason* rejection) const {
+  const auto reject = [&](ExpiredReason reason) -> std::optional<Fill> {
+    if (rejection) *rejection = reason;
+    return std::nullopt;
+  };
   if (!pending_) return std::nullopt;
 
   Fill fill;
@@ -82,30 +87,57 @@ std::optional<Fill> SimBroker::fill_on_open(const qft::storage::BarRow& bar,
   // EndReason::LookaheadViolation 显式终止（可被单测覆盖，Release 一致）。
   if (!fill.causal) return fill;
 
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  const std::int64_t fee_factor = static_cast<std::int64_t>(std::llround(
+      std::clamp(config_.fee_rate, 0.0, 0.9999) * static_cast<double>(kScale)));
+
   if (fill.buy) {
-    if (position != 0 || cash <= 0 || fill.price_raw <= 0) return std::nullopt;
-    const std::int64_t lot = config_.lot_size > 0 ? config_.lot_size : 1;
-    const double unit_cost =
-        static_cast<double>(fill.price_raw) * (1.0 + config_.fee_rate) * static_cast<double>(lot);
-    if (unit_cost <= 0.0) return std::nullopt;
-    const std::int64_t quantity =
-        static_cast<std::int64_t>(std::floor(static_cast<double>(cash) / unit_cost)) * lot;
-    if (quantity <= 0) return std::nullopt;
-    const std::int64_t notional = qft::core::saturated_mul(fill.price_raw, quantity);
-    fill.quantity = quantity;
-    fill.fee_raw = static_cast<std::int64_t>(
-        std::llround(static_cast<double>(notional) * config_.fee_rate));
+    if (position != 0) return reject(ExpiredReason::AlreadyHeld);
+    if (fill.price_raw <= 0) return reject(ExpiredReason::InvalidPrice);
+    // 小数手 sizing：现金低于最低名义额时，后续每根都只能是"提交→撤销"空转。
+    if (cash <= 0 || cash < config_.min_notional_raw) {
+      return reject(ExpiredReason::InsufficientCash);
+    }
+    const std::int64_t step = config_.quantity_step_raw > 0 ? config_.quantity_step_raw : 10000;
+    const double reserve = std::clamp(config_.cash_reserve_ratio, 0.0, 0.5);
+    const std::int64_t budget =
+        cash - static_cast<std::int64_t>(std::llround(static_cast<double>(cash) * reserve));
+    if (budget <= 0) return reject(ExpiredReason::InsufficientCash);
+
+    // 每 step 的总成本（含手续费）仍是 1e-8 定点，全程整数运算，无 double 截断误差。
+    const std::int64_t price_with_fee = qft::core::saturated_add(
+        fill.price_raw, qft::core::mul_fixed8(fill.price_raw, fee_factor));
+    const std::int64_t cost_per_step = qft::core::mul_fixed8(price_with_fee, step);
+    if (cost_per_step <= 0) return reject(ExpiredReason::InvalidPrice);
+    std::int64_t steps = budget / cost_per_step;  // floor
+    if (steps <= 0) return reject(ExpiredReason::InsufficientCash);
+
+    // 四舍五入可能让"名义额+费用"比 budget 多 1 raw，退回一个 step 保证不透支。
+    std::int64_t notional = 0;
+    std::int64_t fee = 0;
+    std::int64_t quantity_raw = 0;
+    while (steps > 0) {
+      quantity_raw = qft::core::saturated_mul(steps, step);
+      notional = qft::core::mul_fixed8(fill.price_raw, quantity_raw);
+      fee = qft::core::mul_fixed8(notional, fee_factor);
+      if (qft::core::saturated_add(notional, fee) <= cash) break;
+      --steps;
+    }
+    if (steps <= 0 || quantity_raw <= 0) return reject(ExpiredReason::InsufficientCash);
+
+    fill.quantity_raw = quantity_raw;
+    fill.fee_raw = fee;
     fill.pnl_raw = 0;
     fill.entry_price_raw = fill.price_raw;
     return fill;
   }
 
-  if (position <= 0 || fill.price_raw <= 0) return std::nullopt;
-  const std::int64_t notional = qft::core::saturated_mul(fill.price_raw, position);
-  const std::int64_t fee = static_cast<std::int64_t>(
-      std::llround(static_cast<double>(notional) * config_.fee_rate));
-  const std::int64_t entry_notional = qft::core::saturated_mul(entry_price, position);
-  fill.quantity = position;
+  if (position <= 0) return reject(ExpiredReason::AlreadyHeld);
+  if (fill.price_raw <= 0) return reject(ExpiredReason::InvalidPrice);
+  const std::int64_t notional = qft::core::mul_fixed8(fill.price_raw, position);
+  const std::int64_t fee = qft::core::mul_fixed8(notional, fee_factor);
+  const std::int64_t entry_notional = qft::core::mul_fixed8(entry_price, position);
+  fill.quantity_raw = position;
   fill.fee_raw = fee;
   fill.pnl_raw = qft::core::saturated_sub(
       qft::core::saturated_sub(notional, entry_notional),

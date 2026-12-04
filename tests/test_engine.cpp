@@ -152,7 +152,7 @@ TEST(Engine, BacktestProducesEquityCurveAndRespectsCash) {
   EXPECT_EQ(result.lookahead_violations, 0u);
   for (const auto& point : result.equity_curve) {
     EXPECT_GE(point.equity_raw, 0);
-    EXPECT_GE(point.position, 0);
+    EXPECT_GE(point.position_raw, 0);
   }
   EXPECT_GE(result.max_drawdown, 0.0);
   EXPECT_LE(result.max_drawdown, 1.0);
@@ -180,8 +180,8 @@ TEST(Engine, FillsAtNextBarOpenWithSlippageAndNeverAtSignalBar) {
   EXPECT_GT(trade.ts, trade.signal_ts);  // §8 防未来函数断言
   EXPECT_EQ(trade.price_raw, qft::engine::apply_slippage(bars[1].open, true, 10));
   EXPECT_GT(trade.slippage_raw, 0);
-  EXPECT_EQ(result.equity_curve[0].position, 0);  // 信号 bar 不成交
-  EXPECT_GT(result.equity_curve[1].position, 0);  // 下一根 open 成交
+  EXPECT_EQ(result.equity_curve[0].position_raw, 0);  // 信号 bar 不成交
+  EXPECT_GT(result.equity_curve[1].position_raw, 0);  // 下一根 open 成交
   EXPECT_EQ(result.lookahead_violations, 0u);
 }
 
@@ -210,8 +210,9 @@ TEST(Engine, SlippageOnLargePriceUsesExactFixedPoint) {
   ASSERT_EQ(result.trades.size(), 1u);
   const auto& trade = result.trades.front();
   EXPECT_EQ(trade.price_raw, expected);
-  EXPECT_LE(trade.quantity, 3);
-  EXPECT_GT(trade.quantity, 0);
+  // 小数手：200000 元买 BTC，数量应在 2~3 枚之间（1e-8 定点），不再是整数 2 手。
+  EXPECT_GT(trade.quantity_raw, 2 * qft::core::Decimal::kScale);
+  EXPECT_LT(trade.quantity_raw, 3 * qft::core::Decimal::kScale);
   EXPECT_EQ(result.lookahead_violations, 0u);
 }
 
@@ -260,23 +261,92 @@ class OneShotThenFlatStrategy final : public qft::engine::Strategy {
   TargetPosition target_ = TargetPosition::Flat;
 };
 
-// 挂单默认 GTC-1：下一根 open 资金不足无法成交时撤销，不永久挂起。
-TEST(Engine, PendingOrderExpiresWhenFillFails) {
+// 挂单默认 GTC-1：下一根 open 价格非法时不撮合，撤销并归类为 invalid_price。
+TEST(Engine, PendingOrderExpiresOnInvalidOpenPrice) {
   constexpr std::int64_t kScale = qft::core::Decimal::kScale;
   std::vector<qft::storage::BarRow> bars;
   bars.push_back(make_bar(1 * 60'000'000'000LL, 100 * kScale));
-  bars.push_back(make_bar(2 * 60'000'000'000LL, 200 * kScale));  // 买不起 1 手
+  bars.push_back(make_bar(2 * 60'000'000'000LL, 0, 100 * kScale));  // open<=0 脏数据
   bars.push_back(make_bar(3 * 60'000'000'000LL, 100 * kScale));
   bars.push_back(make_bar(4 * 60'000'000'000LL, 100 * kScale));
   VectorFeed feed(bars);
-  OneShotThenFlatStrategy strategy;
+  SignalOnceStrategy strategy(TargetPosition::Long, 1);
   BacktestConfig config;
-  config.initial_cash_raw = 100 * kScale;  // 100 元，买不起 200 元的 1 手
+  config.initial_cash_raw = 1000 * kScale;
   const auto result = qft::engine::run_backtest(feed, strategy, config);
   EXPECT_EQ(result.expired_orders, 1u);
-  EXPECT_EQ(result.pending_at_end, 0u);  // 已撤销，不会挂到结尾
-  EXPECT_TRUE(result.trades.empty());
+  EXPECT_EQ(result.expired_invalid_price, 1u);
+  EXPECT_EQ(result.invalid_bars, 1u);
+  EXPECT_EQ(result.pending_at_end, 0u);
   EXPECT_EQ(result.ended_reason, qft::engine::EndReason::EndOfFeed);
+}
+
+// 回归：整数手 sizing 时现金 50 元、价格 100 元会永远买不起 1 手，
+// 每根 bar 都"提交→撤销"（旧版 525600 根刷出 498076 张）。小数手应能成交。
+TEST(Engine, FractionalSizingKeepsTradingBelowOneUnitPrice) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  std::vector<qft::storage::BarRow> bars;
+  bars.push_back(make_bar(1 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(2 * 60'000'000'000LL, 100 * kScale));
+  bars.push_back(make_bar(3 * 60'000'000'000LL, 110 * kScale));
+  bars.push_back(make_bar(4 * 60'000'000'000LL, 110 * kScale));
+  bars.push_back(make_bar(5 * 60'000'000'000LL, 120 * kScale));
+  VectorFeed feed(bars);
+  // 第 1 根收口做多，第 3 根收口平仓。
+  class EnterExitStrategy final : public qft::engine::Strategy {
+   public:
+    void on_bar(const qft::storage::BarRow&, TargetPosition, BacktestClock&) override {
+      ++seen_;
+      if (seen_ == 1) target_ = TargetPosition::Long;
+      else if (seen_ == 3) target_ = TargetPosition::Flat;
+    }
+    [[nodiscard]] TargetPosition target() const noexcept override { return target_; }
+    void reset() noexcept override { seen_ = 0; target_ = TargetPosition::Flat; }
+   private:
+    std::size_t seen_ = 0;
+    TargetPosition target_ = TargetPosition::Flat;
+  } strategy;
+
+  BacktestConfig config;
+  config.initial_cash_raw = 50 * kScale;  // 买不起 1 枚 100 元的标的
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  ASSERT_EQ(result.trades.size(), 2u);  // 一买一卖
+  EXPECT_EQ(result.trades[0].buy, true);
+  EXPECT_EQ(result.trades[1].buy, false);
+  EXPECT_EQ(result.trades[0].quantity_raw, result.trades[1].quantity_raw);
+  const double qty = static_cast<double>(result.trades[0].quantity_raw) /
+                     static_cast<double>(kScale);
+  EXPECT_NEAR(qty, 0.49, 0.01);  // 50*(1-1%) / 100 ≈ 0.495
+  EXPECT_EQ(result.expired_orders, 0u);
+  EXPECT_EQ(result.ended_reason, qft::engine::EndReason::EndOfFeed);
+  EXPECT_GT(result.final_equity_raw, 50 * kScale);
+}
+
+// 资金耗尽必须是显式终态，不能每根 bar 空转；且 termination_bar == bars_processed。
+TEST(Engine, InsufficientCashTerminatesExplicitly) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  std::vector<qft::storage::BarRow> bars;
+  for (std::size_t i = 1; i <= 5; ++i) {
+    bars.push_back(make_bar(static_cast<std::int64_t>(i) * 60'000'000'000LL, 100 * kScale));
+  }
+  VectorFeed feed(bars);
+  SignalOnceStrategy strategy(TargetPosition::Long, 1);
+  BacktestConfig config;
+  config.initial_cash_raw = 5 * kScale;  // 低于默认最低名义额 10 元
+  const auto result = qft::engine::run_backtest(feed, strategy, config);
+  EXPECT_EQ(result.ended_reason, qft::engine::EndReason::InsufficientCash);
+  EXPECT_FALSE(result.arithmetic_saturated);
+  EXPECT_EQ(result.termination_bar, 2u);
+  EXPECT_EQ(result.bars_processed, 2u);
+  EXPECT_EQ(result.equity_curve.size(), result.bars_processed);
+  EXPECT_EQ(result.expired_insufficient_cash, 1u);
+  EXPECT_TRUE(result.trades.empty());
+  const auto metrics = qft::engine::compute_metrics(result, config.initial_cash_raw);
+  EXPECT_FALSE(metrics.cagr_available);
+  const auto path = std::filesystem::temp_directory_path() / "qft_metrics_insufficient.json";
+  ASSERT_TRUE(qft::engine::write_metrics_json(metrics, path.string()));
+  EXPECT_NE(read_file(path).find("insufficient_cash"), std::string::npos);
+  std::filesystem::remove(path);
 }
 
 TEST(Engine, SlippageAndFeeAreReproducible) {
@@ -303,7 +373,7 @@ TEST(Engine, SlippageAndFeeAreReproducible) {
     EXPECT_EQ(a.trades[i].ts, b.trades[i].ts);
     EXPECT_EQ(a.trades[i].price_raw, b.trades[i].price_raw);
     EXPECT_EQ(a.trades[i].fee_raw, b.trades[i].fee_raw);
-    EXPECT_EQ(a.trades[i].quantity, b.trades[i].quantity);
+    EXPECT_EQ(a.trades[i].quantity_raw, b.trades[i].quantity_raw);
     EXPECT_EQ(a.trades[i].signal_ts, b.trades[i].signal_ts);
   }
   EXPECT_EQ(a.total_fee_raw, b.total_fee_raw);

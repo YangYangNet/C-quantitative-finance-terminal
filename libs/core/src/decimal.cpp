@@ -78,6 +78,10 @@ std::int64_t mul_ratio_raw(std::int64_t raw, std::int64_t factor) noexcept {
 
 }  // namespace
 
+std::int64_t mul_fixed8(std::int64_t a_raw, std::int64_t b_raw) noexcept {
+  return mul_ratio_raw(a_raw, b_raw);
+}
+
 Result<Decimal> Decimal::parse(std::string_view text) {
   if (text.empty()) {
     return Result<Decimal>::fail(make_error(Status::numeric_parse_error, "空的价格字符串"));
