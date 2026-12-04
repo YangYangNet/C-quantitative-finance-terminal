@@ -290,34 +290,91 @@ UI 直接读这些文件，不重新计算。
 
 ## 15. M3 起步最小闭环（当前实现）
 
-上文是 M3 的完整设计目标；**当前已落地的是能跑通的最小闭环**，位于 `libs/engine`：
+上文 §2–§14 是 M3 的完整设计目标；**当前已落地的是能跑通的最小闭环**，位于 `libs/engine`：
 
 - `BacktestClock`：单调推进的 UTC ns 时钟，策略不得读系统时间。
 - `Strategy` 接口 + `MaCrossStrategy`：每根 bar 收口后调用，输出目标仓位（空仓/满仓）。
 - `ReplayFeed`（已在 `storage/`）：从 Parquet 按 ts 顺序吐出 `BarRow`，就是 Feed 端口的 M1 实现。
 - `run_backtest<FeedT>`：模板函数，兼容 `bool next()` 与 `Result<bool> next()` 两种 Feed；
-  按 bar 收盘价撮合、整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线与成交列表。
+  整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线与成交列表。
+- `compute_metrics` + `write_metrics_json` + `write_equity_html`：绩效指标与自包含 HTML 净值曲线。
 
-复现命令：
+### 15.1 撮合口径（重要：与 §2/§4 的完整目标不同）
+
+**当前实现采用"信号同根收盘价成交、无滑点"**，见 ADR-016。
+这与上文 §2 的核心不变量（"订单在 ts 之后才可能成交"）和 §4.3（"下一根 open ± 滑点"）
+**不一致**，是有意为之的最小闭环简化，必须明确：
+
+- 策略在 bar 收口时以 `bar.close` 得到信号，引擎**立即以同一根 close 撮合**；
+- **不含滑点、不建模成交量、不满足 §2 的"ts 之后成交"约束**，因此存在轻微 look-ahead；
+- 由此得到的收益（尤其合成数据上的满仓复利）**不可外推到真实交易**，只能验证流程闭环。
+
+完整实现必须按 §2 引入 `SimBroker` + 事件队列、改用下一根 open + 滑点，并补 §8 的防未来函数断言。
+在此之前，任何以本闭环数字做的策略评估都是无效的。
+
+### 15.2 定点溢出与脏数据的终止语义
+
+- 每根 bar 必定产生一个 equity 点并计入 `bars_processed`，因此
+  `equity_curve.size() == bars_processed` **恒成立**。
+- 定点金额是 `int64` + 1e-8 标度，上限约 922 亿元。一旦 `cash` 或 `equity` 达到
+  `INT64_MAX/2`，回测**显式终止**（`break`，不再读后续 feed），并在结果中写入
+  `ended_reason=ArithmeticSaturated`、`termination_bar`、`termination_ts`；
+  CLI 打印"第 N 根因定点溢出终止"。**绝不静默 `continue`**——那会造成
+  "输出像正常结束、实际只跑了一部分"的假象。
+- `price<=0` 的脏数据 bar：计入 `invalid_bars`，不撮合，但用上一有效价盯市，
+  照常产生 equity 点与计数，保证曲线连续。
+
+### 15.3 绩效指标口径
+
+`metrics.json` 字段与 §11 的 `Metrics` 对齐；本闭环先落地：
+总收益、年化（CAGR，加密按 365 天）、最大回撤、胜率、盈亏比、换手、费用占比。其中：
+
+- `max_drawdown`、`total_return`、`cagr`、`win_rate`、`turnover`、`fee_ratio` 均为
+  **0..1 的分数**（如 `0.62` 表示 62%），不是百分数；年化在跨度不足 1 天或权益非正时为 0。
+- 胜率/盈亏比按**平仓笔**统计；`profit_factor`/`payoff_ratio` 在无亏损笔时写 `null`。
+- 换手 = 累计成交额 / 初始权益；费用占比 = 累计手续费 / 初始权益。
+- 真实 BTC 一年 1m 数据的 `fee_ratio≈0.65`（手续费占初始资金约 65%）说明高频
+  双均线在真实数据上被费用吞噬，是**合理结果**，不是 bug。
+
+### 15.4 复现命令与实测
+
+**真实数据（推荐，不饱和、可评估撮合结果）**：
+
+```powershell
+qft-cli backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
+  --fast 5 --slow 20 --cash 200000 --fee 0.0005 `
+  --out equity-btcusdt.csv --report metrics-btcusdt.json --html equity-btcusdt.html
+```
+
+实测：`bars=525600 trades=1323`，跑满一年 1m，
+`final=75957.77 total_return=-0.62 max_drawdown=0.62 win_rate=0.21 fee_ratio=0.65`，
+`ended_reason=end_of_feed`。equity CSV 525600 行、末行权益与 `final_equity` 一致，
+`metrics.json` 与曲线完全对得上。同根 close 撮合在真实数据上未出现离谱收益。
+
+**合成数据（仅流程验证，会饱和）**：
 
 ```powershell
 qft-cli backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-data `
-  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --out D:\qfterm-data\equity.csv
+  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --out equity.csv --report metrics.json
 ```
 
-实测：100 万根 1m、双均线（5/20），跑完输出 `bars=433169 trades=250` 与 100 万行 equity CSV。
+实测：第 **429921** 根（`2021-10-26T13:20:00Z`）因定点溢出终止，
+`bars=429921` 且 equity CSV 429921 行、`termination_bar=429921` 一致。
+BENCH1M 是合成数据（33k–37k 大幅震荡），满仓复利约 4.6 万倍撞 `int64` 上限，
+`total_return=46116` 只是数值游戏，**不可当作收益展示**。
+若要在此数据上跑满 100 万根需降低 `--cash`，但整数手数=1 时太低会买不起，
+故"跑满一年 1m"的可成交示例用真实数据 `--cash 200000`。
 
-**已知限制（与完整目标的差距）**：
+### 15.5 已知限制与后续
 
-- 用**收盘价即时成交**，没有 `SimBroker` 的"ts 之后才成交"约束（§2 的不变量尚未强制）；
-  这是最小闭环，不能据此评估策略收益真实性。
-- 没有滑点、保证金、组合会计、主力连续、绩效指标与 HTML 报告。
-- 定点金额是 `int64` + 1e-8 标度，上限约 922 亿元；满仓复利会撞上限，
-  此时 `BacktestResult::arithmetic_saturated=true` 并停止开新仓，CLI 打印警告。
-  这只是流程验证，不代表真实收益。
+- 当前 `ReplayFeed` 全量入内存（1M 根约 72MB；5 年 1m 约 180 万根会到 130MB+）；
+  M3 正式开发需加流式分页。
+- `MaCrossStrategy::bars_` 无界增长（1M 根约 8MB），后续换定长 ring buffer。
+- 完整 `SimBroker`（下一根 open + 滑点）、保证金、组合会计、主力连续、
+  完整 HTML 报告（回撤/月度热力图）、确定性哈希见 §2–§14，尚未实现。
 
-下一步（M3 正式开发）：按 §2 引入 `SimBroker` 与事件队列、补齐 §13 黄金测试，
-再做绩效归因与确定性哈希。
+下一步（M3 第二步收尾后进入 M4 实时行情）：按 §2 引入 `SimBroker` 与事件队列，
+补齐 §13 黄金测试与绩效归因。
 
 ---
 

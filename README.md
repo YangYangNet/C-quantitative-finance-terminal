@@ -299,17 +299,36 @@ $qft bench page --dataset bars --tf 1m --symbol BENCH1M --exchange BENCHX --data
 
 `libs/engine` 提供 `BacktestClock`（单调 UTC ns 时钟）、`Strategy` 接口、
 `MaCrossStrategy`（双均线）与模板函数 `run_backtest<FeedT>`；Feed 复用 M1 的
-`storage::ReplayFeed`（从 Parquet 按 ts 顺序读 BarRow）。引擎按收盘价撮合、
-整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线与成交列表。
+`storage::ReplayFeed`（从 Parquet 按 ts 顺序读 BarRow）。引擎按**同根收盘价**撮合、
+整数手数、定点 1e-8 金额、单边手续费，输出 equity 曲线、成交列表与 `metrics.json`。
+**当前口径是"信号同根 close 成交、无滑点"，存在轻微 look-ahead、收益不可外推**
+（见 [ADR-016](docs/reference/adr.md#adr-016-回测最小闭环采用同根收盘价成交)）。
+
+**真实数据（推荐，跑满一年 1m，不饱和）**：
+
+```powershell
+$qft backtest --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
+  --fast 5 --slow 20 --cash 200000 --fee 0.0005 `
+  --out equity-btcusdt.csv --report metrics-btcusdt.json --html equity-btcusdt.html
+```
+
+实测：`bars=525600 trades=1323`（跑满 525600 根）、equity CSV 525600 行、
+`final=75957.77 total_return=-0.62 max_drawdown=0.62 win_rate=0.21 fee_ratio=0.65`，
+`ended_reason=end_of_feed`；`metrics.json` 与 equity 曲线末行完全一致。
+高频双均线在真实数据上被手续费吞噬（费用占比 65%）是合理结果，同根 close 撮合未出现离谱收益。
+
+**合成数据（仅流程验证，会饱和）**：
 
 ```powershell
 $qft backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-data `
-  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --out D:\qfterm-data\equity.csv
+  --fast 5 --slow 20 --cash 1000000 --fee 0.0005 --report metrics.json
 ```
 
-实测：100 万根 1m、双均线（5/20），输出 `bars=433169 trades=250` 与 100 万行 equity CSV。
-定点上限约 922 亿元；满仓复利撞顶后 `arithmetic_saturated=true` 并停止开新仓，
-CLI 打印警告——结果仅供流程验证，不代表策略收益真实性。
+实测：第 **429921** 根因定点溢出终止，CLI 打印"第 429921 根因定点溢出终止"，
+`bars=429921` 与 equity CSV 行数、`termination_bar` 三者一致；
+`ended_reason=arithmetic_saturated`。定点上限约 922 亿元，BENCH1M 满仓复利撞顶后
+**显式终止**而非静默跳过（旧实现只回测了 428,656 根却输出像正常结束）。
+BENCH1M 是合成数据，`total_return=46116` 只是数值游戏，不可当收益展示。
 详见 [回测子系统 §15](docs/subsystems/backtest.md#15-m3-起步最小闭环当前实现)。
 
 ## 目录结构
