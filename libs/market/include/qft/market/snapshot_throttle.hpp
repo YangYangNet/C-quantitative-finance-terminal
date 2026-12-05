@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 // 快照节流 + 时间戳单调性闸门。IO 线程每次 tick 调 observe()，UI 定时器
 // （默认 30Hz）调 take()。回退的时间戳直接拒绝，UI 永远不会看到"闪回"。
@@ -17,15 +20,22 @@ class SnapshotThrottle {
   explicit SnapshotThrottle(int hz = 30)
       : interval_ns_((1'000'000'000LL / (hz > 0 ? hz : 30) / 1'000'000LL) * 1'000'000LL) {}
 
-  bool observe(const MarketSnapshot& snapshot) {
+  bool observe(const MarketSnapshot& snapshot, std::string_view source = {}) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (snapshot.ts < last_ts_) {
+    // 组合流里 kline 的 E 是秒级对齐、aggTrade 的 E 是逐笔时间，二者交错到达
+    // 时会互相"回退"；单调性必须按事件源判定，否则双流必然误报 regressions。
+    // 全局 last_ts_ 仍然只前进，保证 UI 看到的快照不会闪回。
+    auto& source_last = last_ts_by_source_[std::string(source)];
+    if (snapshot.ts < source_last) {
       ++regressions_;
       return false;
     }
-    last_ts_ = snapshot.ts;
-    latest_ = snapshot;
+    source_last = snapshot.ts;
     ++observed_;
+    if (snapshot.ts >= last_ts_) {
+      last_ts_ = snapshot.ts;
+      latest_ = snapshot;
+    }
     return true;
   }
 
@@ -48,6 +58,7 @@ class SnapshotThrottle {
     latest_ = MarketSnapshot{};
     last_ts_ = 0;
     next_due_ns_ = 0;
+    last_ts_by_source_.clear();
   }
 
   [[nodiscard]] std::uint64_t regressions() const {
@@ -64,6 +75,7 @@ class SnapshotThrottle {
   std::int64_t interval_ns_ = 0;
   std::int64_t next_due_ns_ = 0;
   std::int64_t last_ts_ = 0;
+  std::unordered_map<std::string, std::int64_t> last_ts_by_source_;
   std::uint64_t regressions_ = 0;
   std::uint64_t observed_ = 0;
   MarketSnapshot latest_{};

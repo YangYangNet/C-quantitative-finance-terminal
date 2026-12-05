@@ -384,7 +384,10 @@ class Worker : public QObject {
     const MarketSnapshot snapshot{event_ts, symbol,
                                   row ? row->close : (trade ? trade->price : tick->bid_price_raw),
                                   row ? row->close : (trade ? trade->price : tick->ask_price_raw)};
-    if (!throttle_->observe(snapshot)) {
+    // 单调闸门按事件源分别判定：kline 的 E 与 aggTrade 的 E 交错到达时
+    // 不应彼此误报为回退；UI 看到的 latest() 仍由全局单调保证不闪回。
+    const char* snapshot_source = row ? "kline" : (trade ? "aggTrade" : "bookTicker");
+    if (!throttle_->observe(snapshot, snapshot_source)) {
       stats_->timestamp_regressions.fetch_add(1, std::memory_order_relaxed);
     }
     if (row) {

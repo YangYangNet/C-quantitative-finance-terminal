@@ -144,6 +144,27 @@ TEST(Market, SnapshotThrottleEnforces30HzAndMonotonicTimestamps) {
   EXPECT_TRUE(throttle.take(t0 + 34'000'000LL).has_value());
 }
 
+TEST(Market, SnapshotThrottleTracksMonotonicityPerSource) {
+  // 组合流交错：kline 的 E 是秒对齐、aggTrade 是逐笔毫秒，二者时间交错
+  // 是正常现象，不能当成 timestamp_regressions。
+  qft::market::SnapshotThrottle throttle(30);
+  EXPECT_TRUE(throttle.observe({1'000'000LL, "BTCUSDT", 100, 101}, "kline"));
+  EXPECT_TRUE(throttle.observe({999'000LL, "BTCUSDT", 99, 100}, "aggTrade"));
+  EXPECT_EQ(throttle.regressions(), 0U);
+  EXPECT_EQ(throttle.latest().ts, 1'000'000LL);  // UI 仍单调，不闪回
+
+  // 同一事件源真的回退必须被拦下并计数。
+  EXPECT_FALSE(throttle.observe({998'000LL, "BTCUSDT", 98, 99}, "aggTrade"));
+  EXPECT_EQ(throttle.regressions(), 1U);
+  EXPECT_TRUE(throttle.observe({1'001'000LL, "BTCUSDT", 101, 102}, "kline"));
+  EXPECT_EQ(throttle.latest().ts, 1'001'000LL);
+
+  // 断连清空后不应把旧源的"回退"算进新会话。
+  throttle.clear();
+  EXPECT_TRUE(throttle.observe({500'000LL, "BTCUSDT", 50, 51}, "aggTrade"));
+  EXPECT_EQ(throttle.regressions(), 1U);  // 只保留上面那一次真实回退
+}
+
 TEST(Market, TicksRoundTripThroughParquetAndVerify) {
   const auto path = std::filesystem::temp_directory_path() / "qft_live_ticks.parquet";
   std::error_code ec;
