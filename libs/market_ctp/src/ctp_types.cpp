@@ -29,8 +29,8 @@ bool parse_digits(std::string_view text, std::size_t offset, std::size_t count,
   return true;
 }
 
-// Howard Hinnant 的 civil-date -> days 算法；只用于把 CTP 的 YYYYMMDD
-// 编成 epoch ns 键，不参与任何交易日推算（TradingDay 永远取 CTP 原值）。
+// Howard Hinnant 的 civil-date -> days 算法；只用于把 CTP ActionDay
+// 编成 epoch ns 键，不参与任何交易日推算（TradingDay 永远只作元数据）。
 constexpr std::int64_t days_from_civil(int year, unsigned month, unsigned day) noexcept {
   year -= month <= 2 ? 1 : 0;
   const std::int64_t era = (year >= 0 ? year : year - 399) / 400;
@@ -43,10 +43,10 @@ constexpr std::int64_t days_from_civil(int year, unsigned month, unsigned day) n
 
 }  // namespace
 
-std::optional<std::int64_t> ctp_session_time_ns(std::string_view trading_day,
+std::optional<std::int64_t> ctp_session_time_ns(std::string_view action_day,
                                                 std::string_view update_time,
                                                 std::int32_t update_millisec) noexcept {
-  if (trading_day.size() != 8 || update_time.size() != 8) return std::nullopt;
+  if (action_day.size() != 8 || update_time.size() != 8) return std::nullopt;
   if (update_time[2] != ':' || update_time[5] != ':') return std::nullopt;
   int year = 0;
   int month = 0;
@@ -54,9 +54,9 @@ std::optional<std::int64_t> ctp_session_time_ns(std::string_view trading_day,
   int hour = 0;
   int minute = 0;
   int second = 0;
-  if (!parse_digits(trading_day, 0, 4, &year) ||
-      !parse_digits(trading_day, 4, 2, &month) ||
-      !parse_digits(trading_day, 6, 2, &day) ||
+  if (!parse_digits(action_day, 0, 4, &year) ||
+      !parse_digits(action_day, 4, 2, &month) ||
+      !parse_digits(action_day, 6, 2, &day) ||
       !parse_digits(update_time, 0, 2, &hour) ||
       !parse_digits(update_time, 3, 2, &minute) ||
       !parse_digits(update_time, 6, 2, &second)) {

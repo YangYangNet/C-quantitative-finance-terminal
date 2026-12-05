@@ -3,6 +3,7 @@
 #include <qft/market/bounded_queue.hpp>
 #include <qft/market/market_data_port.hpp>
 #include <qft/market_ctp/ctp_md_api.hpp>
+#include <qft/market_ctp/ctp_session_calendar.hpp>
 #include <qft/market_ctp/ctp_types.hpp>
 
 #include <chrono>
@@ -24,7 +25,8 @@ class CtpFeed final : public qft::market::MarketDataPort {
                    std::vector<std::string> symbols = {}, int snapshot_hz = 30,
                    std::chrono::milliseconds reconnect_base_delay =
                        std::chrono::milliseconds(1000),
-                   std::size_t queue_capacity = 4096);
+                   std::size_t queue_capacity = 4096,
+                   CtpSessionCalendar calendar = {});
   ~CtpFeed() override;
 
   [[nodiscard]] qft::core::Result<void> start() override;
@@ -44,6 +46,9 @@ class CtpFeed final : public qft::market::MarketDataPort {
 
   // 累计量出现负增量（重连/换日后的重置）时的计数，便于验收日志解释差分跳变。
   [[nodiscard]] std::uint64_t volume_resets() const noexcept;
+
+  // 当前是否处于正常休市静默（非交易时段）：此状态下不触发 Stale 重连。
+  [[nodiscard]] bool idle() const noexcept;
 
  private:
   struct Impl;

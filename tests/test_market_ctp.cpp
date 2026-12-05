@@ -1,12 +1,15 @@
 #include <qft/market_ctp/ctp_feed.hpp>
 #include <qft/market_ctp/ctp_md_api.hpp>
 #include <qft/market_ctp/ctp_types.hpp>
+#include <qft/storage/reference_data.hpp>
 
 #include <gtest/gtest.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -126,6 +129,7 @@ bool wait_for_ticks(CtpFeed& feed, std::size_t count, std::vector<CtpTick>* out)
 CtpDepthMarketData quote(std::string time, std::int64_t volume, std::int64_t open_interest) {
   CtpDepthMarketData data;
   data.symbol = "rb2601";
+  data.action_day = "20261207";
   data.trading_day = "20261207";
   data.update_time = std::move(time);
   data.last_price = 3500.0;
@@ -165,6 +169,8 @@ TEST(CtpFeedTest, CumulativeVolumeAndOpenInterestAreDifferenced) {
   EXPECT_EQ(ticks[2].open_interest_delta, 3);
   EXPECT_EQ(ticks[0].base.bid_price_raw, 349'900'000'000LL);
   EXPECT_EQ(ticks[0].base.ask_price_raw, 350'100'000'000LL);
+  EXPECT_EQ(ticks[1].last_price_raw, 350'000'000'000LL);
+  EXPECT_EQ(ticks[1].turnover_delta, 350'000'000'000LL * 50);
   EXPECT_EQ(ticks[1].base.ts - ticks[0].base.ts, 1'000'000'000LL);
   EXPECT_EQ(feed.volume_resets(), 0u);
   EXPECT_EQ(feed.stats().decode_errors, 0u);
@@ -173,11 +179,10 @@ TEST(CtpFeedTest, CumulativeVolumeAndOpenInterestAreDifferenced) {
   feed.stop();
 }
 
-TEST(CtpFeedTest, NightSessionKeepsTradingDayAndConvertsGbkName) {
+TEST(CtpFeedTest, NightSessionUsesActionDayForMonotonicTimestamp) {
   auto adapter = std::make_unique<FakeAdapter>();
   auto* raw = adapter.get();
   CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
-  feed.set_sink(nullptr);
   ASSERT_TRUE(feed.start().has_value());
   ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
 
@@ -189,16 +194,46 @@ TEST(CtpFeedTest, NightSessionKeepsTradingDayAndConvertsGbkName) {
   ASSERT_TRUE(wait_until([&] { return feed.instrument_name("rb2601").has_value(); }));
   EXPECT_EQ(feed.instrument_name("rb2601").value(), "螺纹钢2601");
 
-  // 21:00 夜盘：TradingDay 是下一工作日，直接沿用 CTP 字段，不自行推算自然日。
-  auto data = quote("21:00:00", 100, 10);
-  data.trading_day = "20261208";
-  raw->emit_quote(data);
+  // 周五夜盘 12-04 21:00 归属 TradingDay=12-07，但 ts 必须用自然日 ActionDay=12-04。
+  auto night = quote("21:00:00", 100, 10);
+  night.action_day = "20261204";
+  night.trading_day = "20261207";
+  raw->emit_quote(night);
+
+  // 下周一 09:00 日盘：TradingDay 不变，ActionDay 变 12-07；时间轴必须继续前进。
+  auto morning = quote("09:00:00", 150, 12);
+  morning.action_day = "20261207";
+  morning.trading_day = "20261207";
+  raw->emit_quote(morning);
+
   std::vector<CtpTick> ticks;
-  ASSERT_TRUE(wait_for_ticks(feed, 1, &ticks));
-  EXPECT_EQ(ticks[0].trading_day, "20261208");
+  ASSERT_TRUE(wait_for_ticks(feed, 2, &ticks));
+  EXPECT_EQ(ticks[0].trading_day, "20261207");
+  EXPECT_EQ(ticks[1].trading_day, "20261207");
   EXPECT_EQ(ticks[0].base.ts,
-            qft::market_ctp::ctp_session_time_ns("20261208", "21:00:00", 0).value());
+            qft::market_ctp::ctp_session_time_ns("20261204", "21:00:00", 0).value());
+  EXPECT_EQ(ticks[1].base.ts,
+            qft::market_ctp::ctp_session_time_ns("20261207", "09:00:00", 0).value());
+  EXPECT_GT(ticks[1].base.ts, ticks[0].base.ts);
+  EXPECT_EQ(feed.stats().timestamp_regressions, 0u);
   EXPECT_EQ(ticks[0].instrument_name_utf8, "螺纹钢2601");
+  feed.stop();
+}
+
+TEST(CtpFeedTest, OpenInterestDecreaseIsKeptAndNotCountedAsReset) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  raw->emit_quote(quote("09:00:00", 100, 50));
+  raw->emit_quote(quote("09:00:01", 110, 40));  // 减仓 10 手，合法业务数据
+  std::vector<CtpTick> ticks;
+  ASSERT_TRUE(wait_for_ticks(feed, 2, &ticks));
+  EXPECT_EQ(ticks[1].volume_delta, 10);
+  EXPECT_EQ(ticks[1].open_interest_delta, -10);
+  EXPECT_EQ(feed.volume_resets(), 0u);
   feed.stop();
 }
 
@@ -238,6 +273,51 @@ TEST(CtpFeedTest, DisconnectBackfillsInstrumentsAndResetsVolumeBaseline) {
   EXPECT_EQ(ticks[0].volume_delta, 0);   // 重连后首帧只重建基线
   EXPECT_EQ(ticks[1].volume_delta, 20);  // 不把旧累计量当成负成交
   EXPECT_EQ(feed.volume_resets(), 0u);
+  feed.stop();
+}
+
+TEST(CtpSessionCalendarTest, ChineseFuturesBreaksAreIdle) {
+  const qft::market_ctp::CtpSessionCalendar calendar;
+  EXPECT_TRUE(calendar.is_active("20261207", "09:00:00"));
+  EXPECT_TRUE(calendar.is_active("20261207", "21:00:00"));
+  EXPECT_TRUE(calendar.is_active("20261207", "02:29:00"));  // 夜盘跨午夜
+  EXPECT_TRUE(calendar.is_idle("20261207", "02:31:00"));
+  EXPECT_TRUE(calendar.is_idle("20261207", "15:30:00"));
+}
+
+TEST(CtpSessionCalendarTest, LoadsSessionsFromM1CalendarTable) {
+  const auto root = std::filesystem::temp_directory_path() / "qft-ctp-calendar-test";
+  std::filesystem::remove_all(root);
+  std::filesystem::create_directories(root);
+  const auto csv = root / "calendars.csv";
+  {
+    std::ofstream out(csv, std::ios::trunc);
+    out << "exchange,trade_date,is_trading_day,sessions_json,note\n"
+        << "SHFE,2026-12-07,true,\"[[\"\"22:00\"\",\"\"23:00\"\"]]\",custom\n";
+  }
+  ASSERT_TRUE(qft::storage::import_reference_csv(qft::storage::ReferenceKind::calendars,
+                                                 csv, root)
+                  .has_value());
+  const auto loaded = qft::market_ctp::CtpSessionCalendar::from_storage(root, "SHFE");
+  ASSERT_TRUE(loaded.has_value());
+  EXPECT_TRUE(loaded->is_active("20261207", "22:30:00"));
+  EXPECT_TRUE(loaded->is_idle("20261207", "09:30:00"));
+  std::filesystem::remove_all(root);
+}
+
+TEST(CtpFeedTest, NonTradingIdleDoesNotTriggerReconnect) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  raw->emit_quote(quote("15:30:00", 100, 10));  // 日盘收盘后的正常静默
+  ASSERT_TRUE(wait_until([&] { return feed.idle(); }));
+  const auto before = feed.stats().reconnect_count;
+  std::this_thread::sleep_for(150ms);
+  EXPECT_EQ(feed.stats().reconnect_count, before);
+  EXPECT_EQ(feed.state(), FeedState::Subscribed);
   feed.stop();
 }
 

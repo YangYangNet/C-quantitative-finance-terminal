@@ -28,7 +28,8 @@ struct CtpInstrument {
 
 struct CtpDepthMarketData {
   std::string symbol;
-  std::string trading_day;  // CTP TradingDay（YYYYMMDD），夜盘归属权威字段
+  std::string action_day;   // CTP ActionDay（YYYYMMDD，自然日），用来拼 ts
+  std::string trading_day;  // CTP TradingDay（YYYYMMDD），仅作夜盘归属/结算元数据
   std::string update_time;  // CTP UpdateTime（HH:MM:SS）
   std::int32_t update_millisec = 0;
   double last_price = 0.0;
@@ -45,15 +46,17 @@ struct CtpTick {
   qft::market::MarketTick base;
   std::string trading_day;
   std::string instrument_name_utf8;
+  std::int64_t last_price_raw = 0;   // CTP LastPrice，1e-8 定点；权威成交价
   std::int64_t volume_delta = 0;
+  std::int64_t turnover_delta = 0;   // last_price_raw * volume_delta，1e-8 定点
   std::int64_t open_interest_delta = 0;
 };
 
-// 用 TradingDay + UpdateTime + UpdateMillisec 生成会话时间键（epoch ns）。
-// 注意：这里把 CTP 给的 TradingDay 当日期直接编码，夜盘不自行推算自然日；
-// 它保证同一交易日内严格递增，但不是实时延迟测量用的墙上时钟。
+// 用 CTP ActionDay（实际自然日）+ UpdateTime + UpdateMillisec 生成 epoch ns。
+// TradingDay 是结算归属元数据（周五夜盘属于下周一），不能拿来拼时间轴：
+// 那样 12-04 21:00 会落到 12-07 21:00，次日 09:00 反而向前回退。
 [[nodiscard]] std::optional<std::int64_t> ctp_session_time_ns(
-    std::string_view trading_day, std::string_view update_time,
+    std::string_view action_day, std::string_view update_time,
     std::int32_t update_millisec) noexcept;
 
 // double 价格 -> 1e-8 定点；非有限值或溢出返回 nullopt。

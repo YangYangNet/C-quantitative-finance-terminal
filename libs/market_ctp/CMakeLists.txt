@@ -1,6 +1,7 @@
 add_library(qft_market_ctp STATIC
     src/ctp_feed.cpp
     src/ctp_md_api.cpp
+    src/ctp_session_calendar.cpp
     src/ctp_types.cpp
 )
 
