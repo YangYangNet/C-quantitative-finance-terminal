@@ -4,15 +4,20 @@
 #include <qft/core/version.hpp>
 #include <qft/engine/engine.hpp>
 #include <qft/engine/report.hpp>
+#include <qft/market/bar_writer.hpp>
+#include <qft/market/tick_recorder.hpp>
 #include <qft/storage/bar_store.hpp>
 #include <qft/storage/dataset.hpp>
 #include <qft/storage/replay_feed.hpp>
 #include <qft/storage/reference_data.hpp>
 
+#include "optimize_selection.hpp"
+
 #include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -40,6 +45,11 @@ void print_usage() {
             << "  qft-cli import parquet --file <parquet> --tf <tf> --exchange <X> [--data-dir <dir>]\n"
             << "  qft-cli verify --dataset bars --tf <tf> [--exchange <X>] [--symbol <S>]\n"
             << "                 [--data-dir <dir>] [--expect-rows <n>] [--from <ts>] [--to <ts>]\n"
+            << "  qft-cli verify --dataset ticks --file <parquet> [--symbol <S>]\n"
+            << "  qft-cli merge --parts <part-*.parquet> --out <parquet>  (合并中断录制分片)\n"
+            << "  qft-cli compact --data-root <数据湖根目录> --tf <tf> [--exchange <X>]\n"
+               "                  [--live-root <dir>]  (合并 <root>/live/bars 下按日分片)\n"
+            << "                 (把 <dir>/live 下同一天的实时 bar 分片合并为单文件)\n"
             << "  qft-cli replay --dataset bars --tf <tf> [--symbol <S>] [--exchange <X>]\n"
             << "                 [--data-dir <dir>] [--limit <n>]  (默认 5，0 = 全部)\n"
             << "  qft-cli snapshot --data-dir <dir> [--tf <tf>]   (数据集快照 ID)\n"
@@ -61,6 +71,9 @@ void print_usage() {
             << "                   [--reserve <ratio>] [--out <equity.csv>]\n"
             << "                   [--trades <trades.csv>] [--report <metrics.json>]\n"
             << "                   [--html <equity.html>]  (信号次根 open 成交 + buy&hold 对比)\n"
+            << "                   [--run-dir <dir> | --run-id <id>]\n"
+            << "                      (归档到 <dir> 或 runs/<id>/：equity.csv / trades.csv /\n"
+            << "                       metrics.json / report.html / manifest.json，含月度收益表)\n"
             << "  qft-cli optimize --tf <tf> --symbol <S> [--exchange <X>] [--data-dir <dir>]\n"
             << "                   --fast <lo-hi> --slow <lo-hi> [--walk] [--folds <n>]\n"
             << "                   [--cash <yuan>] [--fee <rate>] [--slippage <bps>]\n"
@@ -149,6 +162,36 @@ bool parse_range(const std::string& text, std::int64_t& low, std::int64_t& high)
   };
   return parse_part(std::string_view{text}.substr(0, dash), low) &&
          parse_part(std::string_view{text}.substr(dash + 1), high) && low > 0 && high >= low;
+}
+
+// manifest 里的字符串只来自命令行参数，做最小 JSON 转义即可。
+std::string json_text(const std::string& s) {
+  std::string out;
+  for (char c : s) {
+    switch (c) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default: out += c; break;
+    }
+  }
+  return out;
+}
+
+// 文件内容指纹用 FNV-1a 64（无新增依赖），仅用于归档自检；不冒充 SHA-256。
+std::uint64_t fnv1a64_file(const std::filesystem::path& path) {
+  std::uint64_t hash = 14695981039346656037ULL;
+  std::ifstream in(path, std::ios::binary);
+  char buffer[8192];
+  while (in.read(buffer, sizeof(buffer)) || in.gcount() > 0) {
+    for (std::streamsize i = 0; i < in.gcount(); ++i) {
+      hash ^= static_cast<unsigned char>(buffer[i]);
+      hash *= 1099511628211ULL;
+    }
+  }
+  return hash;
 }
 
 // 参数扫描用的切片 Feed：只持有原始 bars 的引用与 [begin,end) 区间，不复制数据。
@@ -301,8 +344,28 @@ int run_import(const std::vector<std::string>& args) {
 
 int run_verify(const std::vector<std::string>& args) {
   const auto dataset = option_value(args, "--dataset").value_or("bars");
+  if (dataset == "ticks") {
+    const auto file = option_value(args, "--file");
+    if (!file || file->empty()) {
+      std::cerr << "verify --dataset ticks 需要 --file <parquet>\n";
+      return 2;
+    }
+    const auto result =
+        qft::market::verify_ticks(*file, option_value(args, "--symbol").value_or(""));
+    if (!result) return report_error(result.error());
+    const bool passed = result->ok();
+    std::cout << (passed ? "校验通过" : "校验未通过") << "：ticks\n"
+              << "  行数：" << result->rows << "\n"
+              << "  时间范围：" << qft::storage::format_timestamp_ns(result->min_ts) << " ~ "
+              << qft::storage::format_timestamp_ns(result->max_ts) << "\n"
+              << "  空值/合约不符：" << result->null_violations << "\n"
+              << "  价格非法/买卖交叉：" << result->crossed_violations << "\n"
+              << "  回退/乱序 ts：" << result->duplicate_violations << "\n"
+              << "  同一毫秒 ts（仅报告）：" << result->duplicate_ts << "\n";
+    return passed ? 0 : 1;
+  }
   if (dataset != "bars") {
-    std::cerr << "当前仅支持 --dataset bars\n";
+    std::cerr << "仅支持 --dataset bars|ticks\n";
     return 2;
   }
   qft::storage::VerifyOptions options;
@@ -341,6 +404,49 @@ int run_verify(const std::vector<std::string>& args) {
             << "    重复 (symbol,ts)：" << result->duplicate_violations << "\n"
             << "    间隔>周期（仅报告，不参与判定）：" << result->gap_violations << "\n";
   return passed ? 0 : 1;
+}
+
+int run_merge(const std::vector<std::string>& args) {
+  const auto parts = option_value(args, "--parts");
+  const auto out = option_value(args, "--out");
+  if (!parts || parts->empty() || !out || out->empty()) {
+    std::cerr << "merge 需要 --parts <part-*.parquet> --out <parquet>\n";
+    return 2;
+  }
+  const auto result = qft::market::merge_tick_parts(*parts, *out);
+  if (!result) return report_error(result.error());
+  const auto verified = qft::market::verify_ticks(*out);
+  if (!verified) return report_error(verified.error());
+  std::cout << "已合并分片到 " << *out << "（" << verified->rows << " 行，回退 ts "
+            << verified->duplicate_violations << "）\n";
+  return verified->ok() ? 0 : 1;
+}
+
+int run_compact(const std::vector<std::string>& args) {
+  const auto root = option_value(args, "--data-root");
+  const auto tf = option_value(args, "--tf");
+  if (!root || root->empty() || !tf || tf->empty()) {
+    std::cerr << "compact 需要 --data-root <数据湖根目录> --tf <tf> [--exchange <X>]\n"
+                 "（实时分区固定为 <data-root>/live/bars/...）\n";
+    return 2;
+  }
+  const auto exchange = option_value(args, "--exchange").value_or("BINANCE");
+  auto live_root = std::filesystem::path(*root) / "live";
+  // 常见误用：把 qft-live --bars-root 传进来的又一层 live 补上，变成 live/live。
+  if (std::filesystem::path(*root).filename() == "live") {
+    live_root = *root;
+    std::cerr << "提示：--data-root 应为数据湖根目录；已按 <dir>/live 处理，不再追加 live\n";
+  }
+  if (const auto explicit_live = option_value(args, "--live-root")) {
+    live_root = *explicit_live;
+  }
+  const auto target = live_root / "bars" / ("tf=" + *tf) / ("exchange=" + exchange);
+  std::cout << "compact 目标：" << target.string() << '\n';
+  const auto result = qft::market::compact_live_bars(live_root, *tf, exchange);
+  if (!result) return report_error(result.error());
+  std::cout << "compact 完成：输入 " << result->input_files << " 个文件，输出 "
+            << result->output_files << " 个按日文件，" << result->rows << " 行\n";
+  return 0;
 }
 
 int run_replay(const std::vector<std::string>& args) {
@@ -609,6 +715,30 @@ int run_backtest(const std::vector<std::string>& args) {
     return 2;
   }
 
+  const auto run_dir_arg = option_value(args, "--run-dir");
+  const auto run_id_arg = option_value(args, "--run-id");
+  if (run_dir_arg && run_id_arg) {
+    std::cerr << "--run-dir 与 --run-id 不能同时使用\n";
+    return 2;
+  }
+  if (run_id_arg) {
+    const bool safe = !run_id_arg->empty() && run_id_arg->find("..") == std::string::npos &&
+                      std::all_of(run_id_arg->begin(), run_id_arg->end(), [](char c) {
+                        return std::isalnum(static_cast<unsigned char>(c)) || c == '-' ||
+                               c == '_' || c == '.';
+                      });
+    if (!safe) {
+      std::cerr << "--run-id 只允许字母、数字、'-'、'_'、'.'，且不能含 '..'\n";
+      return 2;
+    }
+  }
+  const bool archive_run = run_dir_arg || run_id_arg;
+  if (archive_run && (option_value(args, "--out") || option_value(args, "--trades") ||
+                      option_value(args, "--report") || option_value(args, "--html"))) {
+    std::cerr << "归档模式（--run-dir/--run-id）不能与 --out/--trades/--report/--html 混用\n";
+    return 2;
+  }
+
   std::int64_t fast = 5;
   std::int64_t slow = 20;
   std::int64_t cash_yuan = 1000000;
@@ -690,13 +820,7 @@ int run_backtest(const std::vector<std::string>& args) {
             << " slippage_bps=" << slippage_bps
             << " lookahead_violations=" << result.lookahead_violations
             << " expired_orders=" << result.expired_orders
-            << " ended_reason=" << (result.ended_reason == qft::engine::EndReason::ArithmeticSaturated
-                                        ? "arithmetic_saturated"
-                                        : (result.ended_reason == qft::engine::EndReason::LookaheadViolation
-                                               ? "lookahead_violation"
-                                               : (result.ended_reason == qft::engine::EndReason::InsufficientCash
-                                                      ? "insufficient_cash" : "end_of_feed")))
-            << '\n';
+            << " ended_reason=" << qft::cli::end_reason_name(result.ended_reason) << '\n';
   if (!metrics.cagr_available) {
     std::cerr << "提示：回测提前终止，cagr 写 null（原因：arithmetic_saturated/lookahead/"
               << "insufficient_cash），不用 0 冒充年化收益。\n";
@@ -731,10 +855,30 @@ int run_backtest(const std::vector<std::string>& args) {
     std::cerr << "提示：" << result.invalid_bars << " 根 bar 价格非法(<=0)，未撮合、按上一有效价盯市。\n";
   }
 
-  if (const auto out = option_value(args, "--out")) {
-    std::ofstream csv(*out);
+  std::optional<std::string> out_path = option_value(args, "--out");
+  std::optional<std::string> trades_path = option_value(args, "--trades");
+  std::optional<std::string> report_path = option_value(args, "--report");
+  std::optional<std::string> html_path = option_value(args, "--html");
+  std::optional<std::filesystem::path> archive_dir;
+  if (archive_run) {
+    archive_dir = run_dir_arg ? std::filesystem::path(*run_dir_arg)
+                              : std::filesystem::path("runs") / *run_id_arg;
+    std::error_code ec;
+    std::filesystem::create_directories(*archive_dir, ec);
+    if (ec || !std::filesystem::is_directory(*archive_dir)) {
+      std::cerr << "无法创建归档目录: " << archive_dir->string() << ' ' << ec.message() << '\n';
+      return 2;
+    }
+    out_path = (*archive_dir / "equity.csv").string();
+    trades_path = (*archive_dir / "trades.csv").string();
+    report_path = (*archive_dir / "metrics.json").string();
+    html_path = (*archive_dir / "report.html").string();
+  }
+
+  if (out_path) {
+    std::ofstream csv(*out_path);
     if (!csv) {
-      std::cerr << "无法写入 --out: " << *out << '\n';
+      std::cerr << "无法写入 equity: " << *out_path << '\n';
       return 2;
     }
     csv << "ts,equity,position\n";  // position 为小数数量（1e-8 定点转人读）
@@ -742,28 +886,73 @@ int run_backtest(const std::vector<std::string>& args) {
       csv << qft::storage::format_timestamp_ns(point.ts) << ',' << money(point.equity_raw) << ','
           << qft::core::Decimal::from_raw(point.position_raw).to_string(8) << '\n';
     }
-    std::cout << "equity 曲线已写入 " << *out << " (" << result.equity_curve.size() << " 行)\n";
+    std::cout << "equity 曲线已写入 " << *out_path << " (" << result.equity_curve.size()
+              << " 行)\n";
   }
-  if (const auto trades = option_value(args, "--trades")) {
-    if (!qft::engine::write_trades_csv(result, *trades)) {
-      std::cerr << "无法写入 --trades: " << *trades << '\n';
+  if (trades_path) {
+    if (!qft::engine::write_trades_csv(result, *trades_path)) {
+      std::cerr << "无法写入 trades: " << *trades_path << '\n';
       return 2;
     }
-    std::cout << "交易明细已写入 " << *trades << " (" << result.trades.size() << " 行)\n";
+    std::cout << "交易明细已写入 " << *trades_path << " (" << result.trades.size() << " 行)\n";
   }
-  if (const auto report = option_value(args, "--report")) {
-    if (!qft::engine::write_metrics_json(metrics, *report)) {
-      std::cerr << "无法写入 --report: " << *report << '\n';
+  if (report_path) {
+    if (!qft::engine::write_metrics_json(metrics, *report_path)) {
+      std::cerr << "无法写入 metrics: " << *report_path << '\n';
       return 2;
     }
-    std::cout << "绩效报告已写入 " << *report << '\n';
+    std::cout << "绩效报告已写入 " << *report_path << '\n';
   }
-  if (const auto html = option_value(args, "--html")) {
-    if (!qft::engine::write_equity_html(result, *html)) {
-      std::cerr << "无法写入 --html: " << *html << '\n';
+  if (html_path) {
+    if (!qft::engine::write_equity_html(result, *html_path)) {
+      std::cerr << "无法写入 HTML: " << *html_path << '\n';
       return 2;
     }
-    std::cout << "equity 曲线 HTML 已写入 " << *html << '\n';
+    std::cout << "equity 报告（含月度收益表）已写入 " << *html_path << '\n';
+  }
+
+  if (archive_dir) {
+    const std::string run_id = run_id_arg ? *run_id_arg : archive_dir->filename().string();
+    const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::system_clock::now().time_since_epoch())
+                            .count();
+    const std::vector<std::pair<std::string, std::filesystem::path>> files = {
+        {"equity.csv", out_path ? std::filesystem::path(*out_path) : std::filesystem::path{}},
+        {"trades.csv", trades_path ? std::filesystem::path(*trades_path) : std::filesystem::path{}},
+        {"metrics.json", report_path ? std::filesystem::path(*report_path) : std::filesystem::path{}},
+        {"report.html", html_path ? std::filesystem::path(*html_path) : std::filesystem::path{}}};
+    std::ofstream mf(*archive_dir / "manifest.json", std::ios::binary);
+    if (!mf) {
+      std::cerr << "无法写入 manifest.json\n";
+      return 2;
+    }
+    mf << "{\n  \"schema_version\": 1,\n"
+       << "  \"run_id\": \"" << json_text(run_id) << "\",\n"
+       << "  \"created_at\": \"" << qft::storage::format_timestamp_ns(now_ns) << "\",\n"
+       << "  \"symbol\": \"" << json_text(feed_options.symbol) << "\",\n"
+       << "  \"timeframe\": \"" << json_text(feed_options.timeframe) << "\",\n"
+       << "  \"exchange\": \"" << json_text(feed_options.exchange) << "\",\n"
+       << "  \"fast\": " << fast << ",\n  \"slow\": " << slow << ",\n"
+       << "  \"cash\": " << cash_yuan << ",\n"
+       << "  \"fee_rate\": " << fee_rate << ",\n"
+       << "  \"slippage_bps\": " << slippage_bps << ",\n"
+       << "  \"bars_processed\": " << result.bars_processed << ",\n"
+       << "  \"ended_reason\": \"" << qft::cli::end_reason_name(result.ended_reason) << "\",\n"
+       << "  \"files\": [\n";
+    bool first = true;
+    for (const auto& [name, path] : files) {
+      if (path.empty() || !std::filesystem::exists(path)) continue;
+      if (!first) mf << ",\n";
+      first = false;
+      mf << "    {\"name\": \"" << name << "\", \"size_bytes\": " << std::filesystem::file_size(path)
+         << ", \"fnv1a64\": \"" << std::hex << fnv1a64_file(path) << std::dec << "\"}";
+    }
+    mf << "\n  ]\n}\n";
+    if (!mf) {
+      std::cerr << "manifest.json 写入失败\n";
+      return 2;
+    }
+    std::cout << "回测归档已写入 " << archive_dir->string() << " (manifest.json)\n";
   }
   return 0;
 }
@@ -782,6 +971,14 @@ struct OptimizeFold {
   double oos_drawdown = 0.0;
   double oos_fee_ratio = 0.0;
   int oos_trades = 0;
+  qft::engine::EndReason ended_reason = qft::engine::EndReason::EndOfFeed;  // 训练集最优组合
+  std::size_t train_bars_processed = 0;
+  qft::engine::EndReason oos_ended_reason = qft::engine::EndReason::EndOfFeed;
+  std::size_t oos_bars_processed = 0;
+  std::size_t bankrupt_combos = 0;  // 训练窗内因资金不足终止的组合数
+  std::size_t min_bankrupt_bar = 0;
+  std::size_t max_bankrupt_bar = 0;
+  std::vector<qft::cli::OptimizeCandidate> candidates;  // 全部候选（含破产），供诊断表用
 };
 
 int run_optimize(const std::vector<std::string>& args) {
@@ -918,33 +1115,61 @@ int run_optimize(const std::vector<std::string>& args) {
     return static_cast<double>(s.final_equity_raw) / static_cast<double>(initial_cash) - 1.0;
   };
 
-  for (auto& split : splits) {
-    double best_score = -std::numeric_limits<double>::infinity();
+  for (std::size_t fold_index = 0; fold_index < splits.size(); ++fold_index) {
+    auto& split = splits[fold_index];
+    std::size_t hard_errors = 0;
     for (const auto& [fast, slow] : combos) {
       qft::engine::MaCrossStrategy strategy(static_cast<std::size_t>(fast),
                                             static_cast<std::size_t>(slow));
       SliceFeed train_feed(bars, 0, split.train_bars);
       const auto summary =
           qft::engine::run_backtest_summary(train_feed, strategy, make_config());
-      if (summary.ended_reason == qft::engine::EndReason::ArithmeticSaturated ||
-          summary.ended_reason == qft::engine::EndReason::LookaheadViolation ||
-          summary.ended_reason == qft::engine::EndReason::InsufficientCash ||
-          summary.lookahead_violations > 0) {
+      // 溢出/未来函数是结果不可信；资金不足是策略在真实成本下破产的有效观测。
+      if (summary.lookahead_violations > 0 ||
+          qft::cli::is_hard_error(summary.ended_reason)) {
+        ++hard_errors;
         continue;
       }
-      const double score = ret_of(summary) - summary.max_drawdown;  // 目标：净收益 - 回撤
-      if (score > best_score) {
-        best_score = score;
-        split.fast = fast;
-        split.slow = slow;
-        split.train_return = ret_of(summary);
-        split.train_drawdown = summary.max_drawdown;
-        split.score = score;
+      const double ret = ret_of(summary);
+      qft::cli::OptimizeCandidate candidate{
+          .fast = fast,
+          .slow = slow,
+          .ret = ret,
+          .drawdown = summary.max_drawdown,
+          .score = ret - summary.max_drawdown,  // 目标：净收益 - 回撤
+          .ended_reason = summary.ended_reason,
+          .bars_processed = summary.bars_processed,
+          .termination_bar = summary.termination_bar};
+      if (qft::cli::is_bankrupt(candidate)) {
+        ++split.bankrupt_combos;
+        if (split.min_bankrupt_bar == 0 || candidate.termination_bar < split.min_bankrupt_bar) {
+          split.min_bankrupt_bar = candidate.termination_bar;
+        }
+        split.max_bankrupt_bar = std::max(split.max_bankrupt_bar, candidate.termination_bar);
       }
+      split.candidates.push_back(candidate);
     }
-    if (split.fast == 0) {
-      std::cerr << "训练区间内没有可用参数组合\n";
+    if (split.candidates.empty()) {
+      std::cerr << "训练区间内没有可用参数组合：" << combos.size() << " 组中 " << hard_errors
+                << " 组因定点溢出或未来函数被淘汰\n";
       return 2;
+    }
+    std::sort(split.candidates.begin(), split.candidates.end(), qft::cli::prefer_candidate);
+    const auto& best = split.candidates.front();
+    split.fast = best.fast;
+    split.slow = best.slow;
+    split.train_return = best.ret;
+    split.train_drawdown = best.drawdown;
+    split.score = best.score;
+    split.ended_reason = best.ended_reason;
+    split.train_bars_processed = best.bars_processed;
+
+    if (split.bankrupt_combos == split.candidates.size()) {
+      std::cerr << "诊断：第 " << (fold_index + 1) << " 折训练窗 "
+                << split.bankrupt_combos << "/" << split.candidates.size()
+                << " 组均以 insufficient_cash 终止（第 " << split.min_bankrupt_bar << "~"
+                << split.max_bankrupt_bar << " 根）；这是真实成本下的策略破产结论，"
+                << "已保留并排在候选表末尾。建议降低换手或费率。\n";
     }
     qft::engine::MaCrossStrategy best_strategy(static_cast<std::size_t>(split.fast),
                                                static_cast<std::size_t>(split.slow));
@@ -954,6 +1179,8 @@ int run_optimize(const std::vector<std::string>& args) {
     split.oos_drawdown = oos.max_drawdown;
     split.oos_fee_ratio = static_cast<double>(oos.total_fee_raw) / static_cast<double>(initial_cash);
     split.oos_trades = static_cast<int>(oos.trade_count);
+    split.oos_ended_reason = oos.ended_reason;
+    split.oos_bars_processed = oos.bars_processed;
     if (oos.lookahead_violations > 0) {
       std::cerr << "错误：样本外发现 " << oos.lookahead_violations << " 次未来函数违规\n";
       return 1;
@@ -968,9 +1195,11 @@ int run_optimize(const std::vector<std::string>& args) {
   const auto date_of = [](const std::string& iso) { return iso.substr(0, 10); };
   std::cout << std::left << std::setw(6) << "fold" << std::setw(10) << "train" << std::setw(10)
             << "oobars" << std::setw(7) << "fast" << std::setw(7) << "slow" << std::setw(11)
-            << "train_ret" << std::setw(11) << "train_dd" << std::setw(11) << "oos_ret"
+            << "train_ret" << std::setw(11) << "train_dd" << std::setw(20) << "ended_reason"
+            << std::setw(16) << "bars_processed" << std::setw(11) << "oos_ret"
             << std::setw(11) << "oos_dd" << std::setw(12) << "oos_trades" << std::setw(11)
-            << "oos_fee" << std::setw(23) << "train_window" << std::setw(23) << "oos_window"
+            << "oos_fee" << std::setw(20) << "oos_ended_reason" << std::setw(18)
+            << "oos_bars" << std::setw(23) << "train_window" << std::setw(23) << "oos_window"
             << '\n';
   for (std::size_t i = 0; i < splits.size(); ++i) {
     const auto& s = splits[i];
@@ -979,10 +1208,30 @@ int run_optimize(const std::vector<std::string>& args) {
     std::cout << std::left << std::setw(6) << (i + 1) << std::setw(10) << s.train_bars
               << std::setw(10) << (s.test_end - s.test_begin) << std::setw(7) << s.fast
               << std::setw(7) << s.slow << std::setw(11) << s.train_return
-              << std::setw(11) << s.train_drawdown << std::setw(11) << s.oos_return
+              << std::setw(11) << s.train_drawdown << std::setw(20)
+              << qft::cli::end_reason_name(s.ended_reason) << std::setw(16)
+              << s.train_bars_processed << std::setw(11) << s.oos_return
               << std::setw(11) << s.oos_drawdown << std::setw(12) << s.oos_trades
-              << std::setw(11) << s.oos_fee_ratio << std::setw(23) << train_window
-              << std::setw(23) << oos_window << '\n';
+              << std::setw(11) << s.oos_fee_ratio << std::setw(20)
+              << qft::cli::end_reason_name(s.oos_ended_reason) << std::setw(18)
+              << s.oos_bars_processed << std::setw(23) << train_window << std::setw(23)
+              << oos_window << '\n';
+  }
+
+  // 全部候选都破产时仍给一张逐组合诊断表，避免用户以为工具坏了。
+  for (std::size_t i = 0; i < splits.size(); ++i) {
+    const auto& s = splits[i];
+    if (s.bankrupt_combos != s.candidates.size()) continue;
+    std::cout << "\n诊断表：第 " << (i + 1) << " 折训练窗全部组合破产（按存活根数排序）\n"
+              << std::left << std::setw(7) << "fast" << std::setw(7) << "slow"
+              << std::setw(12) << "train_ret" << std::setw(12) << "train_dd"
+              << std::setw(20) << "ended_reason" << std::setw(16) << "bars_processed" << '\n';
+    for (const auto& c : s.candidates) {
+      std::cout << std::left << std::setw(7) << c.fast << std::setw(7) << c.slow
+                << std::setw(12) << c.ret << std::setw(12) << c.drawdown
+                << std::setw(20) << qft::cli::end_reason_name(c.ended_reason)
+                << std::setw(16) << c.bars_processed << '\n';
+    }
   }
 
   if (const auto out = option_value(args, "--out")) {
@@ -991,15 +1240,18 @@ int run_optimize(const std::vector<std::string>& args) {
       std::cerr << "无法写入 --out: " << *out << '\n';
       return 2;
     }
-    csv << "fold,train_bars,oos_bars,fast,slow,train_return,train_drawdown,oos_return,"
-           "oos_drawdown,oos_trades,oos_fee_ratio,train_from,train_to,oos_from,oos_to\n";
+    csv << "fold,train_bars,oos_bars,fast,slow,train_return,train_drawdown,ended_reason,"
+           "bars_processed,oos_return,oos_drawdown,oos_trades,oos_fee_ratio,"
+           "oos_ended_reason,oos_bars_processed,train_from,train_to,oos_from,oos_to\n";
     for (std::size_t i = 0; i < splits.size(); ++i) {
       const auto& s = splits[i];
       csv << (i + 1) << ',' << s.train_bars << ',' << (s.test_end - s.test_begin) << ','
           << s.fast << ',' << s.slow << ',' << s.train_return << ',' << s.train_drawdown << ','
+          << qft::cli::end_reason_name(s.ended_reason) << ',' << s.train_bars_processed << ','
           << s.oos_return << ',' << s.oos_drawdown << ',' << s.oos_trades << ','
-          << s.oos_fee_ratio << ',' << s.train_from << ',' << s.train_to << ',' << s.oos_from
-          << ',' << s.oos_to << '\n';
+          << s.oos_fee_ratio << ',' << qft::cli::end_reason_name(s.oos_ended_reason) << ','
+          << s.oos_bars_processed << ',' << s.train_from << ',' << s.train_to << ','
+          << s.oos_from << ',' << s.oos_to << '\n';
     }
     std::cout << "样本外结果表已写入 " << *out << '\n';
   }
@@ -1108,6 +1360,8 @@ int main(int argc, char* argv[]) {
   if (args[0] == "config") return run_config(args);
   if (args[0] == "import") return run_import(args);
   if (args[0] == "verify") return run_verify(args);
+  if (args[0] == "merge") return run_merge(args);
+  if (args[0] == "compact") return run_compact(args);
   if (args[0] == "replay") return run_replay(args);
   if (args[0] == "snapshot") return run_snapshot(args);
   if (args[0] == "export") return run_export(args);

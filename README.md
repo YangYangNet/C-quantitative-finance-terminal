@@ -303,7 +303,13 @@ Feed 复用 M1 的 `storage::ReplayFeed`。策略在 bar 收口产生信号，
 下一根 `open ± 滑点` 成交；`fill_ts > signal_ts` 由 §8 断言强制。
 旧的同根 close 口径 ADR-016 已被 [ADR-017](docs/reference/adr.md) 取代。
 
-- `backtest` 输出 equity CSV、交易明细 CSV、`metrics.json` 与叠加 buy & hold 的 HTML 曲线。
+- `backtest` 输出 equity CSV、交易明细 CSV、`metrics.json` 与叠加 buy & hold 的 HTML 曲线；
+  加 `--run-id <id>`（写入 `runs/<id>/`）或 `--run-dir <dir>` 可把四份产物收进同一目录，
+  另附 `manifest.json`（参数、终止原因、文件大小与 FNV-1a64 指纹）。归档模式不能与
+  `--out/--trades/--report/--html` 混用。实测一次零费率全年回测归档为
+  `runs/verify-1/`，含 525600 行 equity、33302 行成交、12 个月收益表。
+- HTML 报告含**月度收益表**（UTC 自然月，首月期初=初始资金，之后接上月月末），
+  涨红跌绿，与净值曲线在同一文件里。热力图仍未实现。
 - `optimize` 做网格搜索与 walk-forward 样本外验证，输出可复现结果表。
 - 数量按 **1e-8 定点小数** 计算（`--step` 默认 0.0001、`--reserve` 默认 1%、
   `--min-notional` 默认 10 元），不再要求整手；现金不足时以
@@ -351,16 +357,152 @@ $qft backtest --tf 1m --symbol BENCH1M --exchange BENCHX --data-dir D:\qfterm-da
 
 ```powershell
 $qft optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
-  --fast 3-20 --slow 20-60 --walk --folds 2 --cash 200000 --fee 0.0005 --slippage 2 `
+  --fast 3-20 --slow 20-60 --walk --folds 2 --cash 200000 --fee 0 --slippage 2 `
   --out optimize.csv
 ```
 
 实测 737 组合（`fast < slow`，已排除 fast==slow 的零交易退化组合）、2 折
-walk-forward：fold1 训练窗 `2025-01-01~2025-05-02` 的 `train_ret=-0.9099`、
-OOS `-0.9112`；fold2 训练窗 `2025-01-01~2025-09-01` 的 `train_ret=-0.9920`、
-OOS `-0.9272`。两折训练结果不再相同（旧版整数手 sizing 让差异窗口没有交易）。
-输出表含 `train_window/oos_window` 起止日期，`optimize` 用 `vector<BarRow>`
-全量载入（1M 根约 64MB），网格再大需注意内存。详见 [回测子系统](docs/subsystems/backtest.md)。
+walk-forward：fold1 训练窗 `2025-01-01~2025-05-02` 的 `train_ret=-0.4909`、
+OOS `-0.5162`；fold2 训练窗 `2025-01-01~2025-09-01` 的 `train_ret=-0.7544`、
+OOS `-0.5823`，两折均 `end_of_feed`。真实费率 `--fee 0.0005 --slippage 2`
+同样能跑（fold1 `-0.9099`/OOS `-0.9112`，fold2 `-0.9920`/OOS `-0.9272`），
+但费用吃掉大部分权益；不带 `--walk` 时训练窗更长，整组参数可能在窗口内破产。
+
+**破产是一等结果，不是参数错误**：例如
+`--fast 3-6 --slow 20-23 --cash 200000 --fee 0.0005 --slippage 2` 的单区间切分，
+16/16 组均在第 192621~264176 根以 `insufficient_cash` 终止。`optimize` 保留这些
+候选（`return≈-1`、`dd≈1`、`ended_reason=insufficient_cash`），排在正常结束组合之后，
+同组内按存活根数排序，并输出逐组合诊断表与"建议降低换手或费率"，退出码为 0。
+主表新增 `ended_reason`/`bars_processed` 两列（样本外对应
+`oos_ended_reason`/`oos_bars_processed`）。输出表含 `train_window/oos_window`
+起止日期，`optimize` 用 `vector<BarRow>` 全量载入（1M 根约 64MB），网格再大需注意内存。
+详见 [回测子系统](docs/subsystems/backtest.md)。
+
+## M4 起步 · 实时行情
+
+`libs/market` 提供与 `BrokerPort` 对称的 `MarketDataPort`
+（`start/stop/state/set_sink/subscribe/unsubscribe/stats/snapshot`），
+`qft-live` 用独立 IO 线程接 Binance USDⓈ-M 公共 WebSocket（域名可配，默认
+`wss://fstream.binance.com/public/ws`），tick 经有界队列落 Parquet，
+30Hz `QTimer` 把单调快照推给 UI。`--streams` 支持逗号分隔组合流，也可写全名
+（`btcusdt@bookTicker` 会自动剥掉 `symbol@` 前缀）。连接被拒/DNS/TLS 失败与
+连上后断开都会按 1s→2s→…→30s 退避重连；握手成功但 5s 无数据会置 `stale`
+并提示检查流名，持续 20s 静默会主动断链重连（TCP 半开时两个断开信号都不会来），
+不会停在 `subscribed` 假装收数（见 ADR-021）。
+
+```powershell
+.\build\debug\apps\live\qft-live.exe --symbol BTCUSDT --streams bookTicker `
+  --duration 1800 --record D:\qfterm-data\live\btcusdt.parquet
+qft-cli verify --dataset ticks --file D:\qfterm-data\live\btcusdt.parquet --symbol BTCUSDT
+```
+
+Qt Core/Network DLL 由构建脚本拷到 exe 旁，无需手动改 `PATH`。
+清 `PATH`、TLS 插件部署后重测的 8 秒真实行情探针（2026-12-04）：
+`msgs=2621 decode_errors=0 reconnects=0 dropped=0 timestamp_regressions=0`，
+连接建立后快照约 30Hz；录制 2621 行经 `verify --dataset ticks` 校验通过
+（回退/乱序 ts 为 0）。旧值 3237 来自部署改动之前、Qt 插件前缀仍指向安装目录的探针，已作废。
+拒连到本地 `wss://127.0.0.1:9/ws` 的 6 秒探针 `reconnects=3`。本地假 WS 服务的
+自动化测试覆盖"拒连重试/断线重连续收/静默 5s 置 Stale"；CI 另用 `scripts/smoke_live.ps1`
+在清 PATH 下验证部署后的 exe 能进入 `subscribed` 并收到 tick。
+WebSocket 用 `QSslSocket` 自实现（本机 Qt 无 WebSockets 模块，见 ADR-020）。
+
+30 分钟真实录制跑满约 29 分钟后被会话边界终止（非行情停摆），日志全程
+`subscribed`、无 `stale`；264 个分片经 `verify --dataset ticks --file
+".../live-30m-v2_parts/*.parquet"` 校验：`rows=1081344`、回退/乱序 ts 0，
+但最后约 90 秒未满批次未落盘、进程未自然收口。glob 校验让中断录制仍可验收。
+
+第三次长稳（2026-12-05）跑了 24 分 14 秒后被外部终止，198 个分片经
+`qft-cli merge --parts .../part-*.parquet --out ...` 合并为 794069 行、
+覆盖 21m58s、回退/乱序 ts 0。60 秒优雅收口对照运行 `msgs=45324 dropped=0`
+且录制恰好 45324 行，说明收口路径无损；但硬杀仍会丢掉端口队列积压
+（本次约 83 秒），`--flush-ms` 只约束录制器 buffer，不能拿来宣称硬杀丢失 ≤1s。
+
+写湖的 1m 必须是交易所 kline，不能是 bookTicker 自算：后者用中点价和挂单量
+之和，既对不上官方 bar，又会经 anti-join 堵住后来导入的官方 klines。现在
+`qft-live --streams kline_1m --bars-root D:\qfterm-data` 只落 `x=true` 的闭合根，
+`close_ts=ts+60s`、volume 取交易所成交量，写到 `D:\qfterm-data\live`，
+与官方 `D:\qfterm-data\bars` 物理隔离；回测只读后者。`qft-cli compact
+--data-root D:\qfterm-data --tf 1m` 按天合并实时分片，幂等且按
+`(symbol, ts)` 去重；`--data-root` 填数据湖根目录（不是 `...\live`）。
+
+两类验证不要混为一谈：
+
+- `QFT_KLINE_RECONCILE_ROOT=... qft_kline_parse_tests` 是**字段映射往返测试**
+  （官方 bar → kline JSON → `parse_kline` → 比回原值，本地 3 个交易日约
+  4320 根一致）。它只能证明 JSON→字段的映射、单位和时间口径没写错，
+  **不能证明实时订阅收到的 kline 与官方数据对过账**。
+- 真正的对账用交叉流：`qft-live --streams kline_1m,aggTrade --duration 320`。
+  用 aggTrade 成交价/量累加成分钟 bar，校验 kline 的 OHLCV（OHLC 容差
+  1 tick，成交额容差按笔数）。启动时所在分钟与断线分钟自动跳过。
+  退出时打印 `crossflow minutes=... matched=... mismatches=...`，不一致返回 3。
+  **验收命令**：
+  ```powershell
+  .\build\debug\apps\live\qft-live.exe --symbol BTCUSDT --streams kline_1m,aggTrade --duration 600
+  ```
+  门槛：`minutes >= 8 且 matched = minutes 且 mismatches = 0 且 trades > 10000`。
+  最新实测 10 分钟：`crossflow minutes=9 matched=9 mismatches=0 trades=16111`，
+  `msgs=17854 decode_errors=0 reconnects=0 dropped=0 snapshots=4071`，退出码 0，达标
+  （本轮未带 `--bars-root`，所以 `bars_written=0` 是预期值）。
+  `QFT_LIVE_DEBUG=1` 每 100 条打印外层 `stream` 与内层 `e` 的累计分布，
+  启动时打印拼出的 `websocket_url` 与 `config.streams`。三路流诊断已确认
+  `bookTicker/kline_1m/aggTrade` **全部订到并推送**（分布见下方端点说明）；
+  但 Spot 的 `<symbol>@bookTicker` 无 `E` 字段，`parse_book_ticker` 要求 E，
+  该路会进 `decode_errors`——这是已知的跨端点限制（不影响 kline 写湖与
+  交叉对拍，二者走 `on_kline`/`on_agg_trade`）。用
+  `QFT_LIVE_DEBUG=1 qft-live --streams bookTicker,kline_1m,aggTrade --duration 10`
+  可确认三路是否都订到：启动打印 `websocket_url`/`config.streams`，运行每
+  100 条打印 `stream | e` 分布（实测三路均到达）。
+
+USD(S)-M `/public/ws` 不提供 kline，未显式指定端点时会切到 Spot 公共行情端点
+（见 [行情子系统 §6.1 / §6.3](docs/subsystems/market-data.md)）。
+
+桌面实时面板：
+
+```powershell
+.\build\debug\apps\desktop\qfterm.exe --live --live-symbol BTCUSDT
+```
+
+状态栏常驻 `feed_state / 延迟 p99 / msgs/s / 丢弃 / 重连 / 缺口`；
+末根按 30Hz 局部更新，断线恢复在时间区间上画灰带并写
+`data/gaps/binance/<UTC 日期>.jsonl`。sink 回调只在 IO 线程入队，
+Qt 控件仅由 UI 线程的定时器驱动。
+
+杀网 30 秒已用本地 TCP 中继（`scripts/proxy_outage.py`，把连接转发到
+`data-stream.binance.vision` 并定时断开 30 秒）对被测进程验证：断流期间
+`disconnected/failed → connecting` 多次重试，窗口结束后行情恢复推送
+（交易所 ts 跳过约 44 秒空白后接续）。**这是连接级断流，不是物理拔网线**，
+且缺口靠 kline 时间连续性体现，不会触发 `Stale` 专用日志。
+
+短窗口 75 秒断网曾出现 `bars_written=0` 且实时目录为空，结尾 `state=disconnected`
+只是收口时 `port.stop()` 写入的正常状态，不代表恢复失败。为区分"恢复后没收到
+闭合根"与"写盘线程退出"，`qft-live` 现在输出带 epoch 的状态事件、60 秒心跳和
+`klines/closed/bars_written` 计数，并把缺口写到
+`<bars-root>/gaps/binance/<UTC 日期>.jsonl`（收口断连不记假缺口）。
+180 秒复跑（`--outage-start 40 --outage-duration 30`）：断流前
+`bars_written=1`，恢复后增长到 `3`，状态事件 `epoch_s=…160 disconnected` →
+`…192 subscribed` 与 `OUTAGE START/END` 对齐，缺口 JSONL 一条；
+`msgs=3742 decode_errors=0 reconnects=5 dropped=0 snapshots=1055 bars_written=3`，
+退出码 0。结论：写盘线程一直存活，75 秒 0 根是剩余窗口没覆盖到完整闭合分钟，
+不是订阅或写盘故障。快照计数同时修正：断连清空 `latest_`，只有内容变化才推送，
+`snapshots <= msgs_total` 由离线回归测试守住（ADR-025）。`minutes=0` 的提示
+改为"尚未收满一个闭合分钟，建议至少跑 3 分钟"，不再诱导排查订阅。
+
+**30 分钟自然收口 + 杀网 30 秒（2026-12-05，Binance 收口轮）**：同一轮
+`--duration 1800` 经本地中继跑满 30 分钟，第 300 秒插入 30 秒断流
+（`OUTAGE START 1796452629 / END 1796452659`，恢复 `subscribed` 于 `…661`，
+缺口 JSONL 一条），`EXIT=0` 自然退出，非会话杀。结果：
+`msgs=54180 decode_errors=0 reconnects=5 dropped=0 snapshots=13614
+bars_written=30 gaps=1`；断流前 `bars_written=5`、恢复后逐分钟增长到 30，
+交叉对拍 `minutes=28 matched=28 mismatches=0 trades=51603`（断流/恢复分钟跳过）。
+30 个分片经 `qft-cli compact --data-root <root> --tf 1m` 合成单个按日文件
+`part-2026-12-05.parquet`；`verify --dataset bars --data-dir <root>/live --tf 1m
+--exchange BINANCE` 给出 30 行、`06:32~07:01Z`、high<low / 空值 / OHLC 越界 /
+重复 (symbol,ts) / 间隔>周期 **全部为 0**。首轮被会话中断、v3 被外部杀的问题
+已消除。此前无断流的 30 分钟 `msgs=906 bars_written=30 reconnects=0` 同样自然收口。
+
+**尚未完成**：CTP（建议单独一轮，不与 Binance 收尾混改）、`depth20`、
+崩溃恢复与回放。不要用 8 秒探针宣称达成路线图的 4 小时指标；桌面面板尚未做
+真实网络长稳验证。杀网已验证到"连接级断流 + 自动重连恢复"，但非物理断网。
 
 ## 目录结构
 
@@ -368,8 +510,11 @@ OOS `-0.9272`。两折训练结果不再相同（旧版整数手 sizing 让差�
 libs/core/       配置、Decimal、Result、日志、版本
 libs/indicators/ SMA / EMA 纯函数
 libs/engine/     M3：BacktestClock、Strategy/双均线、SimBroker、回测与报告
+libs/market/     M4：MarketDataPort、Binance 解析、有界队列、tick 录制、1m 聚合（无 Qt）
+libs/market_ws/  M4：BinancePort / WS 客户端（Qt，独立库）
 storage/         Parquet 导入、DuckDB 查询/校验、ReplayFeed、快照/导出
-apps/desktop/    Qt Widgets 图表（qfterm）
+apps/desktop/    Qt Widgets 图表（qfterm）+ LiveFeedBridge 实时面板
+apps/live/       M4：qft-live（独立 IO 线程 + 30Hz 快照 + 录制）
 apps/cli/        命令行（qft-cli）
 tests/           单元测试、集成测试、黄金基准
 scripts/         构建与验证脚本

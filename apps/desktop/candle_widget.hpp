@@ -7,6 +7,7 @@
 #include <QWidget>
 
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
@@ -30,6 +31,12 @@ class CandleWidget : public QWidget {
   void setBars(std::vector<qft::storage::BarRow> bars);
   // 把更早的一页接到现有数据前面，保持当前视窗仍停在原来的 K 线上。
   void prependBars(std::vector<qft::storage::BarRow> older);
+  // 实时末根更新：同 ts 则替换，新 ts 则追加。只重算末根 MA，不 invalidateLod、不触发
+  // 全量 rebuild，供 30Hz 快照驱动（step=1 立即反映，粗层下次重建时跟上）。
+  void updateLastBar(const qft::storage::BarRow& bar);
+  // 断网缺口：按 bar 时间戳在图上画灰色竖带。切周期/合约时清空。
+  void addGap(std::int64_t start_ns, std::int64_t end_ns);
+  void clearGaps() noexcept { gaps_.clear(); }
   // 翻页返回 0 行或失败后调用：清掉"已请求"标记，让用户还能继续往前翻。
   void resetEarlierRequest() noexcept { earlier_requested_ = false; }
   void setLoading(bool loading) noexcept;
@@ -102,11 +109,14 @@ class CandleWidget : public QWidget {
   void invalidateLod() noexcept;
   [[nodiscard]] LodBar lodBar(std::size_t raw_index, std::size_t step) const noexcept;
   void recomputeIndicators();
+  // 只重算序列末尾 period-1 个 MA 值（实时末根更新用，O(period)）。
+  void refreshTailSma(MaSeries& series, std::size_t period);
   // 前置 older 根后增量更新 MA：deque 头部扩 added 位，只重算前 added+period-1 个窗口。
   void prependSma(MaSeries& series, std::size_t period, std::size_t added);
   void requestEarlierIfNeeded(bool hitting_left);
   void drawGrid(QPainter& painter, const PlotBox& box, double min_price, double max_price,
                 double max_volume) const;
+  void drawGaps(QPainter& painter, const PlotBox& box) const;
   void drawCandles(QPainter& painter, const PlotBox& box, double min_price, double max_price,
                    double max_volume, std::size_t bucket_step) const;
   void drawCrosshair(QPainter& painter, const PlotBox& box, double min_price,
@@ -115,6 +125,11 @@ class CandleWidget : public QWidget {
   void drawLoadingState(QPainter& painter) const;
 
   std::deque<qft::storage::BarRow> bars_;
+  struct FeedGap {
+    std::int64_t start_ns = 0;
+    std::int64_t end_ns = 0;
+  };
+  std::vector<FeedGap> gaps_;
   MaSeries ma5_;
   MaSeries ma10_;
   MaSeries ma20_;

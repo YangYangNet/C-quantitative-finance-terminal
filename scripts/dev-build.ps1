@@ -8,7 +8,9 @@
 param(
     [string]$Preset = 'debug',
     [switch]$Configure,
+    [switch]$UseManifest,
     [switch]$NoTest,
+    [string[]]$Target = @(),
     [string]$Run,
     [string[]]$RunArgs = @()
 )
@@ -53,7 +55,13 @@ $env:VCPKG_ROOT = 'D:/Tools/vcpkg'
 $env:QT_ROOT = 'D:/Qt/6.12.1/msvc2022_64'
 
 Set-Location $ProjectDir
-$extra = @('-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_MANIFEST_INSTALL=OFF')
+# 已按 manifest 模式配置过的 build 目录不能中途改回离线模式（vcpkg 会报错），
+# 复用这类目录时显式传 -UseManifest。
+$extra = @()
+if (-not $UseManifest) {
+    $extra = @('-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_MANIFEST_INSTALL=OFF',
+               '-DZ_VCPKG_CHECK_MANIFEST_MODE=OFF')
+}
 
 if ($Configure) {
     Write-Host "==> cmake --preset $Preset" -ForegroundColor Cyan
@@ -61,7 +69,11 @@ if ($Configure) {
     if ($LASTEXITCODE -ne 0) { Write-Error "configure failed"; exit 1 }
 }
 Write-Host "==> cmake --build --preset $Preset" -ForegroundColor Cyan
-cmake --build --preset $Preset
+if ($Target.Count -gt 0) {
+    cmake --build --preset $Preset --target @Target
+} else {
+    cmake --build --preset $Preset
+}
 if ($LASTEXITCODE -ne 0) { Write-Error "build failed"; exit 1 }
 
 if (-not $NoTest) {

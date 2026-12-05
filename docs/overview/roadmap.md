@@ -142,6 +142,54 @@
 - 2 倍速回放 1 天 tick，事件顺序与录制一致。
 - 实时聚合 1m 与交易所公布 Bar 对比，OHLCV 一致。
 
+### 6.1 当前进度（2026-12-04）
+
+已落地：Binance USDⓈ-M 公共 `bookTicker` WS（域名可配）、`MarketDataPort` 端口、
+独立 IO 线程 + 有界队列 + 30Hz 快照、指数退避重连（`socketError` 与 `disconnected`
+双入口）、5s 静默置 `Stale`、流名前缀归一化、timestamp 单调闸门、
+tick 批量写 Parquet 与 `qft-cli verify --dataset ticks` 校验，qft-live 自带 Qt DLL。
+清 PATH、TLS 插件部署后的 8 秒真实行情探针 `msgs=2621 decode_errors=0
+timestamp_regressions=0`，录制 2621 行校验通过；本地假 WS 服务自动化测试覆盖
+拒连重试、断线重连续收、静默 Stale，CI 冒烟校验部署后的 exe 独立收数。
+
+早期 30 分钟录制的数据侧已通过（1081344 行 / 约 27 分钟覆盖、回退 ts 0、
+全程无 `stale`），但进程被会话边界终止、未自然收口；2026-12-05 已用真实
+kline 跑满 30 分钟并自然收口（详见下文）。
+杀网 30 秒已用本地 TCP 中继（`scripts/proxy_outage.py`）做连接级断流验证：
+断流期间多次退避重试，窗口结束后交易所 ts 接续推送（约 44 秒空白含重连退避）；
+这是连接级断流、非物理拔网线，缺口靠 kline 时间连续性体现。
+
+1m 写湖已改为交易所 kline：`qft-live --streams kline_1m --bars-root <dir>` 只落
+`x=true` 的闭合根（`o/h/l/c/v/q` 原生、`close_ts=ts+60s`），写到 `<dir>/live`
+与官方 bars 物理隔离；官方数据始终优先。`qft-cli compact` 按天合并分片。
+bookTicker 自算 bar（中点价 + 挂单量之和）已禁止写湖，只供桌面末根展示（ADR-023）。
+验证分两层：`QFT_KLINE_RECONCILE_ROOT` 下的 `KlineParseTest` 是
+官方 bar → JSON → `parse_kline` → 比回原值的**字段映射往返测试**（3 个交易日
+约 4320 根一致），不证明实时管道已对账；真正的对账是 `kline_1m` + `aggTrade`
+双流交叉验证，用成交价/量重建 OHLCV 校验 kline（见 ADR-024）。
+桌面 `qfterm --live` 由 `LiveFeedBridge` 在 UI 线程 33ms 批量排空 tick、驱动末根
+局部更新（同 ts 替换、新 ts 追加，只重算尾部 MA），状态栏常驻显示
+`feed_state / 校准延迟 p99 / msgs/s / 丢弃 / 重连 / 缺口`；延迟减掉稳态最小值
+消除本机时钟偏差，msgs/s 由 UI 对 `msgs_total` 相邻采样求差；
+缺口按最后一条有效行情时刻起算，图上画灰带并落 `data/gaps/binance/<date>.jsonl`。
+`qft-live` 同样在恢复时写 `<bars-root>/gaps/binance/<UTC 日期>.jsonl`，并输出带
+epoch 的状态事件与 60s 心跳；`snapshots` 只在内容变化时计数，保证不高于 `msgs`。
+sink 回调只在 IO 线程入有界队列，不碰 Qt 控件（见 ADR-022 / ADR-025）。
+
+双流交叉对拍 10 分钟验收：9 个完整分钟 / 16111 笔成交 / 9-9 匹配 / 0 不一致（门槛 minutes>=8、matched=minutes、mismatch=0、trades>10000）；
+compact 已幂等（已合并文件参与去重、临时文件原子替换、误传 `...\live` 路径可识别）。
+30 分钟自然收口（2026-12-05）跑满：`EXIT=0 bars_written=30`，compact 合成单个
+按日文件，verify 30 行连续无缺口、质量计数全 0，replay 回读一致。
+180 秒断网回归补上 qft-live 侧证据：带 epoch 的状态事件/心跳、缺口 JSONL，
+`bars_written` 从断流前 1 增长到恢复后 3；`snapshots` 只在内容变化时计数，
+`snapshots <= msgs_total` 有回归测试。短窗口提示改为"尚未收满一个闭合分钟，
+建议至少跑 3 分钟"（ADR-025）。
+最终一轮把 30 秒断流并入 30 分钟：`EXIT=0`、`bars_written=30`（断流前 5 → 恢复后 30）、
+缺口 JSONL 一条、`crossflow minutes=28 matched=28 mismatches=0 trades=51603`；
+compact 合成单个按日 parquet，verify 30 行且质量计数全 0。Binance 侧 M4 收口完成。
+未完成：CTP 行情（建议单独一轮）、`depth20` 归一化、崩溃恢复与回放，以及桌面面板的
+真实网络长稳截图。杀网仅验证到连接级断流 + 自动重连恢复，非物理断网。
+
 风险：CTP 环境（开户、仿真账号、非交易时段限制）、Binance 域名/限频变更。对策：先 Binance（无需开户）打通全链路，CTP 并行准备账号。
 
 学习点：WebSocket、TCP 私有协议、断线重连、Parquet 写入。

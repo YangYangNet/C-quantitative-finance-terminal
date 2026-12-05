@@ -1,4 +1,8 @@
 #include "candle_widget.hpp"
+#include "live_feed_bridge.hpp"
+
+#include <qft/market/binance_feed.hpp>
+#include <qft/market/binance.hpp>
 
 #include <QApplication>
 #include <QCloseEvent>
@@ -20,6 +24,7 @@
 #include <QSignalBlocker>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QtConcurrent/QtConcurrentRun>
@@ -32,6 +37,7 @@
 #include <qft/storage/reference_data.hpp>
 
 #include <algorithm>
+#include <deque>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -46,6 +52,12 @@ using SharedBarsResult = std::shared_ptr<BarsResult>;
 
 // 派生周期按这个顺序排在下拉框前面，数据湖里实际不存在的不列。
 const std::vector<QString> kPreferredTimeframes{"1m", "5m", "15m", "30m", "1h", "4h", "1d"};
+
+struct LiveOptions {
+  bool enabled = false;
+  QString symbol;
+  std::string ws_base;
+};
 
 std::vector<QString> available_timeframes(const std::filesystem::path& data_root) {
   const auto stored = qft::storage::list_bar_timeframes(data_root);
@@ -89,7 +101,8 @@ SharedBarsResult fetch_bars(const QuerySpec& spec) {
 class MainWindow : public QMainWindow {
  public:
   MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
-             bool bench_cycle = false, bool bench_paging = false, QWidget* parent = nullptr)
+             bool bench_cycle = false, bool bench_paging = false,
+             const LiveOptions& live = {}, QWidget* parent = nullptr)
       : QMainWindow(parent),
         data_root_(data_root),
         bench_mode_(bench_mode),
@@ -101,6 +114,10 @@ class MainWindow : public QMainWindow {
 
     chart_ = new CandleWidget(this);
     setCentralWidget(chart_);
+
+    // permanent widget 不会被 showMessage() 的临时提示覆盖，实时状态常驻。
+    live_status_ = new QLabel(QStringLiteral("feed=offline"), statusBar());
+    statusBar()->addPermanentWidget(live_status_);
 
     auto* watch_dock = new QDockWidget(QStringLiteral("自选"), this);
     watch_dock->setObjectName(QStringLiteral("watchlistDock"));
@@ -153,14 +170,34 @@ class MainWindow : public QMainWindow {
       }
     }
 
+    if (live.enabled && !live.symbol.isEmpty()) {
+      symbol_ = live.symbol;
+      if (!instruments_.contains(symbol_)) {
+        instruments_[symbol_] = Instrument{QStringLiteral("BINANCE"), QStringLiteral("实时行情")};
+      }
+      // 桥目前只聚合 1m；切到派生周期会让末根更新落不到当前视图上。
+      timeframe_ = QStringLiteral("1m");
+      const QSignalBlocker combo_blocker(timeframe_combo_);
+      const int index = timeframe_combo_->findText(timeframe_);
+      if (index >= 0) {
+        timeframe_combo_->setCurrentIndex(index);
+      } else {
+        // 空数据湖里没有 1m 可选，也要让下拉框与当前视图一致。
+        timeframe_combo_->insertItem(0, timeframe_);
+        timeframe_combo_->setCurrentIndex(0);
+      }
+    }
+
     connect(watch_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* current,
                                                                          QListWidgetItem*) {
       if (!current || current->text() == symbol_) return;
+      stop_live_if_mismatched(QStringLiteral("合约"));
       symbol_ = current->text();
       load_symbol(false, 0);
     });
     connect(timeframe_combo_, &QComboBox::currentTextChanged, this, [this](const QString& text) {
       if (text == timeframe_) return;
+      stop_live_if_mismatched(QStringLiteral("周期"));
       timeframe_ = text;
       load_symbol(false, 0);
     });
@@ -189,9 +226,100 @@ class MainWindow : public QMainWindow {
     } else {
       load_symbol(false, 0);
     }
+
+    if (live.enabled) start_live(live.ws_base, data_root);
   }
 
   void set_bench_symbol(const QString& symbol) { symbol_ = symbol; }
+
+  void start_live(const std::string& ws_base, const std::filesystem::path& data_root) {
+    qft::market::BinanceConfig config;
+    config.symbol = symbol_.toStdString();
+    if (!ws_base.empty()) config.base_url = ws_base;
+    // 端口实例由桥持有：局部构造会在退出 start_live() 时析构并断开连接。
+    bridge_ = new LiveFeedBridge(std::make_unique<qft::market::BinancePort>(config), this);
+    bridge_->set_symbol(symbol_);
+    bridge_->set_gap_log_dir(data_root / "gaps" / "binance");
+    connect(bridge_, &LiveFeedBridge::barUpdated, this, &MainWindow::on_live_bar);
+    connect(bridge_, &LiveFeedBridge::gapAdded, this, &MainWindow::on_live_gap);
+    connect(bridge_, &LiveFeedBridge::errorOccurred, this, [this](const QString& message) {
+      statusBar()->showMessage(message, 8000);
+    });
+    auto started = bridge_->start();
+    if (!started) {
+      live_status_->setText(QStringLiteral("feed=启动失败"));
+      statusBar()->showMessage(QStringLiteral("实时行情启动失败：%1")
+                                   .arg(QString::fromStdString(started.error().message)), 8000);
+      return;
+    }
+    msgs_timer_.start();  // msgs/s 用相邻采样的 msgs_total 差值算，端口字段恒为 0
+    last_msgs_total_ = bridge_->stats().msgs_total;
+    last_msgs_elapsed_ms_ = 0;
+    live_status_timer_ = new QTimer(this);
+    connect(live_status_timer_, &QTimer::timeout, this, &MainWindow::update_live_status);
+    live_status_timer_->start(500);
+    statusBar()->showMessage(QStringLiteral("实时行情已连接 %1").arg(symbol_), 4000);
+  }
+
+  // 桥只订阅 start_live() 时的合约与 1m 周期。视图切走后继续推旧数据会画错图，
+  // 宁可显式停流（末根已落盘），也不能假装新视图是实时的。
+  void stop_live_if_mismatched(const QString& reason) {
+    if (!bridge_ || !bridge_->running()) return;
+    bridge_->stop();
+    statusBar()->showMessage(
+        QStringLiteral("切换%1后已停止实时行情（末根已收口）").arg(reason), 5000);
+  }
+
+  void on_live_bar(const qft::storage::BarRow& bar) { chart_->updateLastBar(bar); }
+
+  void on_live_gap(qint64 start_ns, qint64 end_ns) {
+    chart_->addGap(start_ns, end_ns);
+    statusBar()->showMessage(QStringLiteral("行情缺口 %1 ~ %2，图上已标注")
+                                 .arg(start_ns)
+                                 .arg(end_ns), 6000);
+  }
+
+  void update_live_status() {
+    if (!bridge_) return;
+    const auto stats = bridge_->stats();
+    const qint64 elapsed = msgs_timer_.elapsed();
+    const double dt = static_cast<double>(elapsed - last_msgs_elapsed_ms_) / 1000.0;
+    if (dt > 0.05) {
+      msgs_per_sec_ =
+          static_cast<double>(stats.msgs_total - last_msgs_total_) / dt;
+      last_msgs_total_ = stats.msgs_total;
+      last_msgs_elapsed_ms_ = elapsed;
+    }
+    const double latency = bridge_->latency_ms();
+    if (latency > 0) {
+      latencies_.push_back(latency);
+      if (latencies_.size() > 100) latencies_.pop_front();
+    }
+    double p99 = latency;
+    if (!latencies_.empty()) {
+      std::vector<double> sorted(latencies_.begin(), latencies_.end());
+      std::sort(sorted.begin(), sorted.end());
+      p99 = sorted[std::min<std::size_t>(sorted.size() - 1,
+                                          sorted.size() * 99 / 100)];
+    }
+    // p99 > 1s 黄、> 5s 红（与 market-data.md §8.3 一致）。
+    if (p99 > 5000.0) {
+      live_status_->setStyleSheet(QStringLiteral("color:#ff6b6b"));
+    } else if (p99 > 1000.0) {
+      live_status_->setStyleSheet(QStringLiteral("color:#ffd166"));
+    } else {
+      live_status_->setStyleSheet({});
+    }
+    live_status_->setText(
+        QStringLiteral("feed=%1  延迟=%2ms p99=%3ms  msgs/s=%4  丢弃=%5  重连=%6  缺口=%7")
+            .arg(QString::fromLatin1(qft::market::feed_state_name(bridge_->state())))
+            .arg(latency, 0, 'f', 0)
+            .arg(p99, 0, 'f', 0)
+            .arg(msgs_per_sec_, 0, 'f', 0)
+            .arg(bridge_->dropped_ticks())
+            .arg(stats.reconnect_count)
+            .arg(bridge_->gap_count()));
+  }
 
   // 真实 GUI 翻页基准：show() 之后调用。加载 100 万根，先画最近一页，
   // 再连续把更早的页接到前面（模拟拖到最左），逐次记录 prepend 与整帧耗时。
@@ -257,6 +385,7 @@ class MainWindow : public QMainWindow {
     settings_->setValue(QStringLiteral("view/symbol"), symbol_);
     settings_->setValue(QStringLiteral("view/timeframe"), timeframe_);
     settings_->sync();
+    if (bridge_) bridge_->stop();  // 停端口 + 排空队列 + 吐末根，避免实时数据丢在内存里
     QMainWindow::closeEvent(event);
   }
 
@@ -532,6 +661,14 @@ class MainWindow : public QMainWindow {
   QListWidget* watch_list_ = nullptr;
   QComboBox* timeframe_combo_ = nullptr;
   QLabel* info_label_ = nullptr;
+  QLabel* live_status_ = nullptr;
+  QTimer* live_status_timer_ = nullptr;
+  LiveFeedBridge* bridge_ = nullptr;  // QObject 子对象，由 Qt 析构
+  std::deque<double> latencies_;
+  QElapsedTimer msgs_timer_;
+  std::uint64_t last_msgs_total_ = 0;
+  qint64 last_msgs_elapsed_ms_ = 0;
+  double msgs_per_sec_ = 0.0;
   QFutureWatcher<SharedBarsResult>* watcher_ = nullptr;
   QuerySpec pending_spec_;
   std::map<std::string, std::vector<qft::storage::BarRow>> bar_cache_;
@@ -565,6 +702,11 @@ int main(int argc, char* argv[]) {
   const bool bench_cycle = has_flag("--bench-cycle");
   const bool bench_paging = has_flag("--bench-paging");
   const bool bench_mode = has_flag("--bench") || bench_lod || bench_cycle || bench_paging;
+  LiveOptions live;
+  // 基准模式必须可复现：实时推送会污染计时，因此即使传了 --live 也不启动。
+  live.enabled = has_flag("--live") && !bench_mode;
+  live.symbol = QString::fromStdString(option_value("--live-symbol", "BTCUSDT"));
+  live.ws_base = option_value("--ws-base", "");
 
   const auto config_result = qft::core::load_config("config/config.toml");
   const qft::core::Config defaults{};
@@ -573,7 +715,7 @@ int main(int argc, char* argv[]) {
   qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
 
   MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
-                     bench_cycle, bench_paging};
+                     bench_cycle, bench_paging, live};
   if ((bench_paging || bench_lod || bench_cycle) && option_value("--symbol", "").size() > 0) {
     window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));
   }

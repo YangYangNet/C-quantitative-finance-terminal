@@ -2,7 +2,7 @@ add_executable(qft_cli main.cpp)
 
 set_target_properties(qft_cli PROPERTIES OUTPUT_NAME qft-cli)
 
-target_link_libraries(qft_cli PRIVATE qft_core qft_storage qft_engine)
+target_link_libraries(qft_cli PRIVATE qft_core qft_storage qft_engine qft_market)
 
 # vcpkg 默认链接 DuckDB 动态库；把 DLL 放到 exe 旁边，避免启动时找不到。
 if(WIN32 AND TARGET duckdb)

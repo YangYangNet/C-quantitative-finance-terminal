@@ -138,6 +138,12 @@ jobs:
           & ./build/debug/apps/cli/qft-cli.exe --version
           if ($LASTEXITCODE -ne 0) { throw 'qft-cli --version failed' }
 
+      # 部署后的 exe 必须能独立运行：清空 PATH 后经本地假 WS 收数，
+      # 同时断言 tls 插件已随 DLL 一起部署（漏拷时 wss 会静默失败）。
+      - name: Smoke test deployed qft-live
+        shell: pwsh
+        run: ./scripts/smoke_live.ps1 -Exe ./build/debug/apps/live/qft-live.exe -DurationSec 4
+
       # 无 Qt 链路：保证 core + cli + 测试在不装 Qt 的机器上也能构建。
       - name: Configure / Build / Test (core-only, no Qt)
         shell: pwsh

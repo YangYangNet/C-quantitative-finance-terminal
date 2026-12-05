@@ -516,4 +516,53 @@ TEST(Engine, TradeCsvAndEquityHtmlContainRequiredColumnsAndBenchmark) {
   std::filesystem::remove(html_path);
 }
 
+TEST(Engine, MonthlyReturnsChainFromInitialCashThenPreviousMonthEnd) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  qft::engine::BacktestResult result;
+  result.initial_cash_raw = 100 * kScale;
+  // 2024-12-31T23:59Z, 2025-01-01T00:00Z, 2025-01-02T00:00Z,
+  // 2025-02-01T00:00Z, 2025-02-02T00:00Z
+  const std::int64_t ts[5] = {1735684740LL * 1'000'000'000LL, 1735689600LL * 1'000'000'000LL,
+                              1735776000LL * 1'000'000'000LL, 1738368000LL * 1'000'000'000LL,
+                              1738454400LL * 1'000'000'000LL};
+  const std::int64_t equity[5] = {110, 110, 121, 121, 108};
+  for (std::size_t i = 0; i < 5; ++i) {
+    result.equity_curve.push_back({ts[i], equity[i] * kScale, 0});
+  }
+
+  const auto months = qft::engine::compute_monthly_returns(result, result.initial_cash_raw);
+  ASSERT_EQ(months.size(), 3U);
+  EXPECT_EQ(months[0].month, "2024-12");
+  EXPECT_EQ(months[0].begin_equity_raw, 100 * kScale);  // 首月用初始资金
+  EXPECT_EQ(months[0].end_equity_raw, 110 * kScale);
+  EXPECT_NEAR(months[0].ret, 0.10, 1e-12);
+  EXPECT_EQ(months[1].month, "2025-01");
+  EXPECT_EQ(months[1].begin_equity_raw, 110 * kScale);  // 之后接上月月末
+  EXPECT_NEAR(months[1].ret, 0.10, 1e-12);
+  EXPECT_EQ(months[2].month, "2025-02");
+  EXPECT_EQ(months[2].begin_equity_raw, 121 * kScale);
+  EXPECT_LT(months[2].ret, 0.0);
+  EXPECT_EQ(months[0].bars + months[1].bars + months[2].bars, result.equity_curve.size());
+}
+
+TEST(Engine, EquityHtmlRendersMonthlyReturnTable) {
+  constexpr std::int64_t kScale = qft::core::Decimal::kScale;
+  qft::engine::BacktestResult result;
+  result.initial_cash_raw = 100 * kScale;
+  result.equity_curve.push_back({1735689600LL * 1'000'000'000LL, 100 * kScale, 0});
+  result.equity_curve.push_back({1735776000LL * 1'000'000'000LL, 110 * kScale, 0});
+  result.equity_curve.push_back({1738368000LL * 1'000'000'000LL, 99 * kScale, 0});
+  result.mark_prices = {100 * kScale, 100 * kScale, 100 * kScale};
+
+  const auto path = std::filesystem::temp_directory_path() / "qft_monthly.html";
+  ASSERT_TRUE(qft::engine::write_equity_html(result, path.string()));
+  const auto html = read_file(path);
+  EXPECT_NE(html.find("月度收益"), std::string::npos);
+  EXPECT_NE(html.find("2025-01"), std::string::npos);
+  EXPECT_NE(html.find("2025-02"), std::string::npos);
+  EXPECT_NE(html.find("class=\"up\""), std::string::npos);
+  EXPECT_NE(html.find("class=\"down\""), std::string::npos);
+  std::filesystem::remove(path);
+}
+
 }  // namespace

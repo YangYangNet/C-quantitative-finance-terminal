@@ -327,6 +327,177 @@
 
 ---
 
+## ADR-020 · 用 QSslSocket 自实现最小 WebSocket 客户端
+
+- 日期：2026-12-04
+- 状态：Accepted
+
+**背景**：M4 要接 Binance USDⓈ-M 公共行情。本机 Qt 6.12.1 只装了 `QtNetwork`，没有 `QtWebSockets` 模块；新增 Qt 模块会破坏"纯 vcpkg + 现有 Qt 安装"的可复现构建。
+
+**决策**：行情适配器在独立 `QThread` 中用 `QSslSocket` 做 TLS + RFC6455 握手（`Sec-WebSocket-Key`/`101` 校验），自己解析文本帧（长度 7/16/64 位、分片续帧、ping→pong、close），不申请 permessage-deflate。`MarketDataPort` 只暴露 `start/stop/state/set_sink/subscribe/unsubscribe/stats/snapshot`；tick 经有界队列送录制线程，快照经 30Hz `QTimer` 推给 sink。重连用 1s→2s→…→30s 指数退避，连上即重新订阅（该 URL 本身已带订阅路径）。`StringView` 不得指向临时字符串——曾因 `unwrap_combined(text.toStdString())` 产生悬垂视图，解析出满屏 `0xdd`。
+
+**后果**：正面——零新增依赖，清 PATH 且 TLS 插件部署后的真实 Binance 8 秒探针 `msgs=2621 decode_errors=0 timestamp_regressions=0`，录制经 `qft-cli verify --dataset ticks` 通过。负面——只覆盖公共文本行情，不处理私有 listenKey 与二进制/压缩帧；CTP 仍另做适配器。30 分钟长稳与杀网重连补齐的验收尚未执行，不能宣称已达路线图 4 小时指标。
+
+---
+
+## ADR-021 · 连接失败与静默流的一等状态
+
+- 日期：2026-12-04
+- 状态：Accepted
+
+**背景**：ADR-020 的重连只挂在 `WsClient::disconnected` 上。连接被拒、DNS 失败、
+TLS 失败或非 101 响应时 socket 从未进入 Connected，`disconnected` 不会发出，
+`qft-live --ws-base wss://127.0.0.1:9/ws --duration 6` 实测停在 `state=failed`、
+`reconnects=0`——恰好覆盖不了"杀网 30 秒"场景。另外 `--streams btcusdt@bookTicker`
+被拼成 `btcusdt@btcusdt@bookTicker`，握手成功却 `msgs=0`，界面停在
+`subscribed`，用户以为在收数；`FeedState::Stale` 定义了却从未被置位。
+
+**决策**：把重连触发统一到 `Worker::schedule_reconnect()`，`socketError` 与
+`disconnected` 都调用；用 `reconnect_timer_.isActive()` 去重（两个信号常成对出现），
+`shutdown()` 置 `stopping_` 阻止主动关闭后的重试。5s 无有效 tick 置
+`FeedState::Stale` 并在 stderr 给出流名检查提示，收到数据后回 `Subscribed`；
+`stop()` 收敛到 `Disconnected`。`websocket_url` 剥掉纯字母数字的 `symbol@` 前缀。
+Qt 依赖拆到 `libs/market_ws`，`libs/market` 保持 Qt-free；部署函数抽到
+`cmake/qft_deploy.cmake`，桌面与实时程序共用。部署函数还必须同时拷贝
+`tls` 与 `networkinformation` 插件：Qt DLL 放到 exe 旁后插件前缀变为 exe 目录，
+只拷 Core/Network 会让 `QSslSocket` 找不到 TLS 后端。CI 用
+`scripts/smoke_live.ps1` 在清 PATH 下断言 `tls` 插件存在并经本地假 WS 收到 tick。
+握手 key 改用 16 字节随机数据（RFC6455 要求），不再用 `QUuid` 的 28 字节 base64。
+
+**后果**：正面——拒连 6 秒内重试 3 次；本地假 WS 服务的自动化测试覆盖
+"拒连重试 / 断线重连后续收 / 静默 5s 置 Stale / 持续静默 20s 强制重连"；清 PATH 的
+8 秒真实探针 `msgs=2621 decode_errors=0`，录制 2621 行 verify 通过。负面——5s 阈值
+是全局常量，低流动性品种可能产生误报，后续应下沉到 `BinanceConfig`；
+真实验证仍缺杀网 30 秒补齐，`reconnect_count` 计的是"排定重试次数"
+而非"成功重连次数"（代码注释与 UI 文案都必须写清），CI 冒烟用 `ws://` 所以只能
+通过插件存在性间接覆盖 TLS 部署。
+
+**长稳暴露的后续修复**：首轮 30 分钟真实录制暴露两个问题——① `Stale` 只报警不重连，
+TCP 半开静默约 17 分钟没有数据，`socketError`/`disconnected` 均不触发；
+现在持续 Stale 到 20s 主动 `abort()` 并排重连。② `TickRecorder` 分片用
+`VALUES` 推断 schema，`bid_qty` 在早期分片为 `INTEGER`、后期为 `BIGINT`，
+`finish()` 合并失败；现在所有数值列显式 `CAST(... AS BIGINT)`，并补跨数量级
+分片回归测试。③ `verify_ticks` 原先只接受单个文件，进程被强杀后 `finish()` 没跑、
+只剩分片时整段录制无法验收；现在接受 `part-*.parquet` 通配符（DuckDB
+`read_parquet` 原生支持），并用中断录制用例覆盖。
+
+**第二轮 30 分钟（2026-12-04）**：修复后重跑，日志全程 `subscribed`、无
+`stale`/`failed`，分片持续写入约 29 分钟；进程在会话边界被外部终止，
+`finish()` 未执行、最后约 90 秒未满批次丢失。分片 glob 校验结果：
+1081344 行、时间覆盖 27m16s、回退/乱序 ts 0、空值 0。**数据连续性通过，
+但自然收口与真实杀网 30 秒重连补齐仍未验证**，不得据本地假服务用例宣称达成。
+
+---
+
+## ADR-022 · 实时面板的 UI 线程批量桥接
+
+- 日期：2026-12-05
+- 状态：Accepted
+
+**背景**：`MarketDataSink` 的 `on_tick`/`on_snapshot`/`on_state` 都在行情 IO 线程
+调用，而 Qt 控件只能在 UI 线程改。若 sink 直接调 `CandleWidget::updateLastBar`，
+会同时踩线程亲和性与数据竞争；若每个 tick 都发一次 `update()`，30Hz 快照与
+每秒数百 tick 又会把绘制压垮。缺口同样需要判定口径：连接之初并非缺口，
+连续 `Stale` 不能重复记。
+
+**决策**：`LiveFeedBridge` 是 UI 线程上的 `QObject`，持有 `BinancePort`。
+`on_tick` 只做一次有界队列的 `try_push`（满即丢并计数），`on_snapshot` 只写
+原子延迟，`on_state` 只发带 `int` 的 queued signal。UI 线程 33ms 定时器批量
+排空队列、喂 `BarAggregator`，把闭合根与当前 forming 根发给 `CandleWidget`：
+同 ts 替换末根、新 ts 追加，只重算末尾 `period-1` 个 MA，不 invalidate LOD。
+状态栏用第二个 500ms 定时器读 stats，延迟取最近 100 个样本的 p99 并按
+1s/5s 阈值着色；丢弃数同时汇总端口队列与桥接队列。仅在"曾经健康 → 不健康
+→ 重新健康"时记一次缺口，起点为最后一条有效行情的交易所时间，图上画灰带，
+并落 `data/gaps/binance/<UTC 日期>.jsonl`。`BarAggregator::current()` 返回
+未闭合根副本，不改变 `feed()`/`finish()` 语义。
+
+**后果**：正面——离线假端口测试可以不连真 WS 验证末根顺序、缺口去重与 Jsonl
+落盘；UI 刷新率与 tick 速率解耦，百万根图上末根更新仍是 O(period)。负面——
+桥接队列与端口队列各有一份容量，丢弃统计必须相加才准确；缺口起止使用交易所
+时间与本地墙上时钟，跨时钟源会有秒级偏差，Jsonl 已标 `estimated:true`。
+桌面面板尚未做真实网络长稳验证，只用离线测试覆盖了 UI 侧逻辑。
+
+---
+
+## ADR-023 · 实时 bar 只采交易所 kline，与官方分区物理隔离
+
+**状态**：Accepted（2026-12-05）
+
+**背景**：M4 第二步用 bookTicker 的 bid/ask 中点当价格、`bid_qty + ask_qty`
+挂单量之和当成交量，把自算的 1m bar 写进 `bars/tf=1m`。这与 §6.1/§6.3 定义的
+交易所 kline 语义完全不同：① "实时 1m 与历史 1m 一致"对拍必败，不是精度问题；
+② 回测会拿挂单量当成交量；③ `write_live_bars` 走 anti-join，先落进去的劣质 bar
+会让后来导入的官方 klines 被判成"重复"跳过，反向堵死官方数据。
+
+**决策**：
+1. 写湖只订阅 `<symbol>@kline_<interval>`，直接落交易所 `o/h/l/c/v/q`；
+   `close_ts = ts + interval`（右开区间），不用交易所闭区间末毫秒 `T`；
+   `x=false` 的未闭合根不落盘。bookTicker 只留作 UI 快照与 tick 录制，
+   `BarAggregator` 仅服务桌面末根展示。
+2. 实时 bar 写 `<data_root>/live/bars/...`，与官方 `<data_root>/bars/...`
+   物理隔离；回测只读官方目录，官方数据永远优先。
+3. `qft-cli compact --data-root <dir> --tf 1m` 按天合并 `part-*.parquet`，
+   消除每分钟一个文件（1440/天、4.3 万/月）的膨胀。
+4. 延迟显示 `(arrival - event_time) - 稳态最小值` 以消掉本机时钟偏差；
+   `msgs/s` 由 UI 对端口 `msgs_total` 相邻采样求差（端口字段本身恒为 0）。
+
+**后果**：正面——`KlineParseTest` 用 3 个交易日约 4320 根官方 1m 做往返，
+字段映射逐根一致；真实 `kline_1m` 订阅 75 秒写出 1 根闭合 bar，
+`verify --dataset bars` 通过，官方 `bars/` 目录未受影响。
+注意往返测试**不证明实时数据与官方对账**，真正的交叉流验证见 ADR-024。负面——USD(S)-M 的
+`/public/ws` 不提供 kline（握手成功但零推送），未显式指定 `--ws-base` 时自动
+切到官方 Spot 端点，因此实时 kline 与 USD(S)-M bookTicker 并非同一市场；
+跨市场混用数据仍不成立。桌面面板仍用 bookTicker 中点做展示，不能与写湖的
+kline bar 混为一谈。
+
+---
+
+## ADR-024：用双流交叉验证替代往返测试作为实时数据对账
+
+**状态**：Accepted（2026-12-05）
+
+**背景**：`test_kline_reconcile.cpp` 的做法是"官方 BarRow → 反构造 kline JSON →
+`parse_kline` → 比回原值"。这是往返测试，只能证明 JSON→字段的映射与单位、
+时间口径没写错；把它描述成"实时数据已与官方 1m 对账"会让读者误判。
+另一处问题是 `compact` 不幂等：旧实现按错误的下标识别已合并文件，且不把它
+纳入输入；同一天追加分片时会覆盖掉旧行。
+
+**决策**：
+1. 往返测试改名为 `KlineParseTest`（`tests/test_kline_parse.cpp`），文档明确
+   其边界；真正的对账新增 `kline_1m` + `aggTrade` 双流交叉验证：
+   按成交时间分桶、按 `a` 恢复乱序，成交价重建 O/H/L/C、成交量求和重建 V、
+   `price×qty` 累加重建成交额，与 kline 逐分钟比较（OHLC 容差 1 tick）。
+2. `CrossFlowValidator` 跳过启动预热分钟与断线分钟，避免覆盖不全误报；
+   `qft-live` 在退出时打印汇总，不一致返回 3。离线 fixture 进 CI。
+3. `compact` 把已合并文件也作为输入，按 `(symbol, ts)` 用 `QUALIFY
+   row_number()` 去重；输出先写临时文件再替换；CLI `--data-root` 定义为
+   数据湖根目录，误传 `...\live` 时自动识别并提示。
+
+**后果**：正面——对账能覆盖解析错、时间桶错、单位错三类问题，且不需要
+REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部匹配、0 不一致，
+启动时那一分钟因采样窗口不完整被跳过。compact 重复执行不产生重复行，
+同一天追加分片不丢旧数据，实测已验证（先写临时文件再替换，避免失败丢数据）。
+负面——双流对拍依赖同一市场同时提供 kline 与 aggTrade；Spot 与 USD(S)-M
+不可混用。启动/断线分钟被跳过，因此对账覆盖率低于运行时长。杀网 30 秒为
+`scripts/proxy_outage.py` 的连接级断流（非物理断网），验证到自动重连恢复。
+
+---
+
+## ADR-025：快照按内容变化推送，断流缺口由 qft-live 自身落盘
+
+**状态**：Accepted（2026-12-05）
+
+**背景**：杀网复现暴露两处口径问题。① `SnapshotThrottle::latest()` 在断流后仍保留最后一条快照，30Hz 定时器每拍无条件 `snapshots++`，实测 `msgs=1533 snapshots=2242`——快照多于消息在语义上不可能。② 75 秒短跑断网 30 秒后 `bars_written=0`、实时目录空，既无法区分"恢复后没收到闭合根"与"写盘线程已退出"，也没有 qft-live 侧的缺口证据（只有桌面桥写 gaps）。此外 `minutes=0` 时打印"两路流是否都收到？"把排查方向误导到订阅上。
+
+**决策**：
+1. `SnapshotThrottle::clear()` 在 `disconnected` / `failed` / 持续 20s 静默强制断链时清空 `latest_`；定时器仅在 `Subscribed/Stale` 且 `ts/symbol/bid/ask` 与上次推送不同时才计入 `snapshots` 并回调 sink。
+2. `qft-live` 增加带 epoch 的状态事件、60s 心跳、`klines/closed` 计数；缺口从最后一条有效行情起算，在恢复时写入 `<bars-root>/gaps/binance/<UTC 日期>.jsonl`，同时让交叉对拍跳过恢复分钟。收口阶段的 `disconnected` 视为正常退出，不记假缺口。
+3. `minutes=0` 提示改为"尚未收满一个闭合分钟，建议至少跑 3 分钟"；断网回归统一用 `--duration 180` 而不是 75 秒，要求 `bars_written >= 2`。
+
+**后果**：正面——`snapshots <= msgs_total` 成为可断言的不变量（新增离线回归测试）；180 秒杀网实测断流前 `bars_written=1`、恢复后增长到 `3`，缺口 JSONL 一条，状态事件与 `OUTAGE START/END` 可对齐，证明写盘线程未退出，短窗口 0 根是闭合根采样窗口问题。最终 30 分钟 + 30 秒断流同轮：`bars_written` 断流前 5 → 恢复后 30，`snapshots=13614 <= msgs=54180`，缺口 1 条、退出码 0。负面——同一事件时间的连续快照若价格未变只推送一次，UI 不会收到"无变化的心跳"；缺口起止混用交易所时间与本地墙上时钟，JSONL 继续标 `estimated:true`。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -350,6 +521,12 @@
 | 017 | SimBroker 事件队列消除 look-ahead | Accepted |
 | 018 | 金额乘比率改用 128 位中间量 | Accepted |
 | 019 | 小数手 sizing 与资金不足显式终态 | Accepted |
+| 020 | QSslSocket 自实现最小 WebSocket 客户端 | Accepted |
+| 021 | 连接失败与静默流的一等状态 | Accepted |
+| 022 | 实时面板的 UI 线程批量桥接 | Accepted |
+| 023 | 实时 bar 只采交易所 kline，与官方分区物理隔离 | Accepted |
+| 024 | 双流交叉验证与 compact 幂等 | Accepted |
+| 025 | 快照按内容变化推送与 qft-live 缺口落盘 | Accepted |
 
 ---
 

@@ -85,6 +85,7 @@ void CandleWidget::setEarlierBarsCallback(EarlierBarsCallback callback) {
 
 void CandleWidget::setBars(std::vector<qft::storage::BarRow> bars) {
   bars_.assign(std::make_move_iterator(bars.begin()), std::make_move_iterator(bars.end()));
+  gaps_.clear();  // 整图替换意味着换了合约/周期，旧缺口不该留在新图上
   recomputeIndicators();
   earlier_requested_ = false;
   // 首屏固定默认档位（不足 240 根取实际根数），不沿用 resize 阶段被钳成的 0。
@@ -204,6 +205,53 @@ void CandleWidget::prependSma(MaSeries& series, std::size_t period, std::size_t 
   }
 }
 
+void CandleWidget::refreshTailSma(MaSeries& series, std::size_t period) {
+  if (period == 0 || bars_.empty()) return;
+  if (series.size() < bars_.size()) series.resize(bars_.size(), std::nullopt);
+  // 只有末尾 period-1 个窗口包含被改动的末根，前面的窗口内容不变。
+  const std::size_t tail = std::min<std::size_t>(period - 1, bars_.size());
+  const std::size_t begin = bars_.size() - tail;
+  double sum = 0.0;
+  // 从窗口起点重新累加，避免依赖早先缓存的 sum（末根被替换后旧 sum 已失效）。
+  for (std::size_t i = begin; i < bars_.size(); ++i) {
+    const std::size_t window_start = (i + 1 > period) ? i + 1 - period : 0;
+    sum = 0.0;
+    for (std::size_t j = window_start; j <= i; ++j) {
+      sum += static_cast<double>(bars_[j].close);
+    }
+    series[i] = (i + 1 >= period) ? std::optional<double>{sum / static_cast<double>(period)}
+                                  : std::nullopt;
+  }
+}
+
+void CandleWidget::updateLastBar(const qft::storage::BarRow& bar) {
+  if (bars_.empty() || bars_.back().ts != bar.ts) {
+    bars_.push_back(bar);
+    ma5_.push_back(std::nullopt);
+    ma10_.push_back(std::nullopt);
+    ma20_.push_back(std::nullopt);
+    // 视窗跟随最新根：保持可见根数不变，只把 first_ 往前挪。
+    if (bars_.size() > visible_count_) first_ = bars_.size() - visible_count_;
+  } else {
+    bars_.back() = bar;
+  }
+  refreshTailSma(ma5_, kMaShort);
+  refreshTailSma(ma10_, kMaMedium);
+  refreshTailSma(ma20_, kMaLong);
+  // 刻意不 invalidateLod()：粗层只影响最后一桶，下次正常重建跟上即可。
+  // step=1 时 paintEvent 直接读 bars_，末根立即呈现。
+  update();  // Qt 会合并同一帧内的多次请求，30Hz 不会变成 30 次重绘。
+}
+
+void CandleWidget::addGap(std::int64_t start_ns, std::int64_t end_ns) {
+  if (end_ns <= start_ns) return;
+  gaps_.push_back(FeedGap{start_ns, end_ns});
+  // 长稳运行不能让缺口数组无限增长；超出上限丢最早的，图上最近的缺口优先。
+  constexpr std::size_t kMaxGaps = 256;
+  if (gaps_.size() > kMaxGaps) gaps_.erase(gaps_.begin(), gaps_.end() - kMaxGaps);
+  update();
+}
+
 void CandleWidget::requestEarlierIfNeeded(bool hitting_left) {
   if (!hitting_left || bars_.empty() || loading_ || earlier_requested_ || !earlier_callback_) {
     return;
@@ -282,6 +330,7 @@ void CandleWidget::paintEvent(QPaintEvent*) {
   if (max_volume <= 0) max_volume = 1;
 
   drawGrid(painter, box, min_price, max_price, max_volume);
+  drawGaps(painter, box);  // 灰带在底层，蜡烛与 MA 覆盖其上仍然可读
   drawCandles(painter, box, min_price, max_price, max_volume, step);
   drawCrosshair(painter, box, min_price, max_price);
   drawLoadingState(painter);
@@ -341,6 +390,43 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
     painter.setPen(kText);
     painter.drawText(QRectF(x - 52, volume_y + 4, 104, 18), Qt::AlignHCenter,
                      axis_time(bars_[index].ts, span_ns));
+  }
+}
+
+void CandleWidget::drawGaps(QPainter& painter, const PlotBox& box) const {
+  if (gaps_.empty()) return;
+  const double pixel_per_bar = barWidth();
+  const int bottom = box.volume_top + box.volume_height;
+  // bars_ 按 ts 升序：用二分把时间区间映射成原始下标，缩放/翻页后位置不会漂。
+  const auto index_of_ts = [this](std::int64_t ts, bool upper) {
+    if (upper) {
+      return static_cast<std::size_t>(
+          std::upper_bound(bars_.begin(), bars_.end(), ts,
+                           [](std::int64_t value, const qft::storage::BarRow& bar) {
+                             return value < bar.ts;
+                           }) -
+          bars_.begin());
+    }
+    return static_cast<std::size_t>(
+        std::lower_bound(bars_.begin(), bars_.end(), ts,
+                         [](const qft::storage::BarRow& bar, std::int64_t value) {
+                           return bar.ts < value;
+                         }) -
+        bars_.begin());
+  };
+  painter.setPen(Qt::NoPen);
+  painter.setBrush(QColor(150, 156, 170, 46));
+  for (const FeedGap& gap : gaps_) {
+    const auto begin = index_of_ts(gap.start_ns, false);
+    const auto end = index_of_ts(gap.end_ns, true);
+    if (begin >= end) continue;  // 该缺口落在当前可见数据之外
+    const double left = std::max(static_cast<double>(box.left),
+                                 box.left + (static_cast<double>(begin) - first_) * pixel_per_bar);
+    const double right =
+        std::min(static_cast<double>(box.left + box.width),
+                 box.left + (static_cast<double>(end) - first_) * pixel_per_bar);
+    if (right <= left) continue;
+    painter.drawRect(QRectF(left, box.top, right - left, bottom - box.top));
   }
 }
 

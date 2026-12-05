@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace qft::engine {
 
@@ -39,6 +40,19 @@ struct Metrics {
 
 [[nodiscard]] Metrics compute_metrics(const BacktestResult& result,
                                       std::int64_t initial_cash_raw);
+
+// 按 UTC 自然月汇总权益曲线。首月期初用 initial_cash_raw，之后每月期初用
+// 上月月末权益，避免漏掉首月盈亏。bars 为该月覆盖的权益点数。
+struct MonthlyReturn {
+  std::string month;              // YYYY-MM（UTC）
+  std::int64_t begin_equity_raw = 0;
+  std::int64_t end_equity_raw = 0;
+  double ret = 0.0;               // 小数形式，0.05 = 5%
+  std::size_t bars = 0;
+};
+
+[[nodiscard]] std::vector<MonthlyReturn> compute_monthly_returns(
+    const BacktestResult& result, std::int64_t initial_cash_raw);
 
 // 输出 metrics.json。返回 true 表示写入成功。
 [[nodiscard]] bool write_metrics_json(const Metrics& metrics, const std::string& path);

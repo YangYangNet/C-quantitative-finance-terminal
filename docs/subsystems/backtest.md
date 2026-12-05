@@ -266,7 +266,8 @@ struct Metrics {
 - `equity.parquet`：`ts, equity, cash, position_value, drawdown, benchmark`。
 - `trades.parquet`（M3 CLI 先落地 CSV）：`signal_bar, signal_ts, fill_bar, fill_ts, side, qty, price, fee, pnl, entry_price, slippage`。
 - `orders.parquet`：订单全生命周期（含未成交/撤销）。
-- HTML 报告（M3，FR-BT-06）：净值曲线、回撤、月度收益热力图、交易分布、参数表。
+- HTML 报告（M3，FR-BT-06）：净值曲线、回撤、月度收益表（UTC 自然月）、交易分布、参数表；
+  热力图与交易分布图仍未实现。
 
 UI 直接读这些文件，不重新计算。
 
@@ -309,6 +310,8 @@ UI 直接读这些文件，不重新计算。
   后者供参数扫描且不分配 equity 数组。二者都兼容 `bool next()` 与 `Result<bool> next()`。
 - `compute_metrics` + `write_metrics_json` + `write_trades_csv` + `write_equity_html`：
   绩效指标、交易明细与自包含 HTML 净值曲线（叠加 buy & hold 基准）。
+- `compute_monthly_returns`：按 UTC 自然月汇总权益；首月期初取初始资金，
+  后续月份期初取上月月末，保证逐月衔接不重不漏。HTML 报告以表格呈现（涨红跌绿）。
 
 ### 15.1 执行模型（与 §2/§4.3 对齐）
 
@@ -431,7 +434,7 @@ BENCH1M 是合成大幅震荡数据，满仓复利撞 `int64` 上限，数字只
 
 ```powershell
 qft-cli optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfterm-data `
-  --fast 3-20 --slow 20-60 --walk --folds 2 --cash 200000 --fee 0.0005 --slippage 2 `
+  --fast 3-20 --slow 20-60 --walk --folds 2 --cash 200000 --fee 0 --slippage 2 `
   --out optimize.csv
 ```
 
@@ -439,10 +442,25 @@ qft-cli optimize --tf 1m --symbol BTCUSDT --exchange BINANCE --data-dir D:\qfter
 2 折 walk-forward（扩展窗口），输出每折训练参数、`train_return/train_dd`、
 `oos_return/oos_dd/oos_trades/oos_fee_ratio` 以及 `train_window/oos_window` 起止日期。
 本例两折训练参数均为 `fast=20 slow=60`，但训练区间不同：
-fold1 `2025-01-01~2025-05-02` 的 `train_return=-0.9099`、OOS `-0.9112`；
-fold2 `2025-01-01~2025-09-01` 的 `train_return=-0.9920`、OOS `-0.9272`。
-两折训练结果不再相同（旧版整数手 sizing 让差异窗口完全无交易，
-导致 `train_ret` 恒为 `-0.618426`）。`optimize` 用 `vector<BarRow>` 全量载入
+fold1 `2025-01-01~2025-05-02` 的 `train_return=-0.4909`、OOS `-0.5162`；
+fold2 `2025-01-01~2025-09-01` 的 `train_return=-0.7544`、OOS `-0.5823`，
+均 `end_of_feed`。真实费率 `--fee 0.0005 --slippage 2` 的同一 walk 网格仍然有效：
+fold1 `-0.9099`/OOS `-0.9112`，fold2 `-0.9920`/OOS `-0.9272`。
+
+### 15.4.1 破产候选的处理
+
+`insufficient_cash` 表示策略在真实成本下亏到无法继续交易，是有效结论而非参数非法。
+训练筛选只淘汰 `arithmetic_saturated` / `lookahead_violation`；破产候选保留：
+正常结束的组合排在前面，破产组排在后面，组内按 `bars_processed` 降序
+（活得久的优先），最后按 `score=return-max_drawdown` 排序。
+主表与 `--out` CSV 新增 `ended_reason`、`bars_processed`，样本外对应
+`oos_ended_reason`、`oos_bars_processed`。
+
+单区间切分（不带 `--walk`）时训练窗更长，可能全组破产。实测
+`--fast 3-6 --slow 20-23 --cash 200000 --fee 0.0005 --slippage 2` 的 16 组
+全部在第 192621~264176 根终止：CLI 退出码为 0，主表照常输出
+（`return≈-1`、`dd≈1`），另附逐组合诊断表与"建议降低换手或费率"提示。
+排序规则由 `tests/test_optimize.cpp` 覆盖。`optimize` 用 `vector<BarRow>` 全量载入
 （1M 根约 64MB），网格再大需注意内存。
 
 ### 15.5 已知限制与后续
@@ -450,17 +468,28 @@ fold2 `2025-01-01~2025-09-01` 的 `train_return=-0.9920`、OOS `-0.9272`。
 - 当前 `ReplayFeed` 全量入内存（1M 根约 72MB；5 年 1m 约 180 万根会到 130MB+）；
   后续需加流式分页。
 - `MaCrossStrategy::bars_` 无界增长（1M 根约 8MB），后续换定长 ring buffer。
-- 仍不建模成交量、排队位置、涨跌停、保证金与主力连续；完整 HTML 报告的
-  回撤曲线/月度热力图见 §12，尚未实现。
+- 仍不建模成交量、排队位置、涨跌停、保证金与主力连续；HTML 报告的
+  回撤曲线/月度热力图/交易分布图见 §12，尚未实现（月度收益表已落地）。
 - 参数扫描是单进程；蒙特卡洛重排与 Sharpe/Calmar 目标见 §10，尚未实现。
 - 小数手默认 `--step 0.0001`、`--min-notional 10`；费用高到亏穿下限时以
   `insufficient_cash` 终止，样本不覆盖完整区间。想跑满全年需降低换手/费率，
   或显式调小这两个参数（`--min-notional 0.00000001 --step 0.00000001` 可把
   终止推迟到 11 月，但此时权益已接近 0，只是数值延命，不是有效样本）。
 
-M3 到此收尾，下一步进入 M4（CTP/Binance 实时行情）；在此之前还可补
-SimBroker 成交约束（participation、涨跌停/一字板）、多合约组合层、
-把一次回测的 equity/trades/metrics/html 收进 `runs/{run_id}/`。
+### 15.6 运行归档
+
+`backtest --run-id <id>` 写入 `runs/<id>/`，`--run-dir <dir>` 写入指定目录，
+两者都把 equity/trades/metrics/html 四份产物统一命名为
+`equity.csv` / `trades.csv` / `metrics.json` / `report.html`，并写
+`manifest.json`（run_id、UTC 创建时间、品种/周期/参数、终止原因、每个文件的
+字节数与 FNV-1a64 指纹）。归档模式不与四个单文件路径参数混用；
+`--run-id` 限制为字母数字、`-`、`_`、`.`，且拒绝 `..`。
+`report.html` 除净值曲线外还含月度收益表（UTC 自然月，首月期初=初始资金，
+之后接上月月末），涨红跌绿。实测 2025 BTCUSDT 全年零费率回测归档包含
+525600 行 equity、33302 行成交和 12 行月度收益。
+
+M3 到此收尾，下一步进入 M4（实时行情）；在此之前还可补
+SimBroker 成交约束（participation、涨跌停/一字板）、多合约组合层。
 
 ---
 

@@ -48,7 +48,11 @@ public:
 } // namespace qft::engine
 ```
 
-`FeedStats`：`msgs_total`、`msgs_per_sec`、`last_msg_ts`、`latency_p50/p99`、`gap_count`、`decode_errors`、`reconnect_count`。状态栏直接显示这些数字。
+`FeedStats`：`msgs_total`、`msgs_per_sec`、`last_msg_ts`、`decode_errors`、
+`reconnect_count`（排定重试次数）、`dropped_ticks`、`timestamp_regressions`、
+`snapshots`、`timer_ticks`。延迟 p50/p99 与 `gap_count` 不由端口计算：桌面桥接层
+用最近 100 个"本地时间 - 交易所事件时间"样本算 p99，缺口由状态切换判定，
+两者一起显示在状态栏（见 §11.1）。
 
 ## 3. 归一化规则
 
@@ -154,6 +158,16 @@ public:
 - 夜盘与日盘之间不跨 bar 合并；交易日切换时强制封口。
 - `volume` 用累计值差分；检测到累计值回退（新交易日/重置）时，把当前值当作增量。
 
+**实时写入的硬约束（ADR-023）**：`BarAggregator` 由 bookTicker 驱动，价格取
+bid/ask 中点、成交量取 `bid_qty + ask_qty` 挂单量之和，**不是交易所 kline 语义**；
+它只允许喂给桌面末根展示，**不得写 `bars/` 分区**。写湖必须订阅
+`<symbol>@kline_<interval>`，直接落交易所 `o/h/l/c/v/q`；`close_ts = ts + tf`
+（右开区间，不取交易所闭区间末毫秒 `T`）；`x=false` 的未闭合根不落盘。
+实时 bar 写到 `<data_root>/live/bars/...`，与官方 `<data_root>/bars/...` 物理隔离，
+避免 anti-join 把后来导入的官方 klines 判成"重复"跳过；回测只读官方目录，
+**官方数据始终优先**。实时分区用 `qft-cli compact --data-root <root> --tf 1m`
+按天合并 `part-*.parquet`，抑制每天 1440 个小文件。
+
 ### 6.2 其他周期
 
 5m/15m/30m/1h 由 1m 聚合（保证一致），日线由 tick 或 1m 聚合：
@@ -168,6 +182,29 @@ public:
 ### 6.3 聚合正确性验证
 
 每个交易日抽样 3 个合约，用交易所公布的 1m Bar 对比：OHLC 完全一致，volume 误差 ≤ 1 手（集合竞价归属差异）。不通过则不允许用于回测。
+
+实时路径的验证分两层，**不能混为一谈**：
+
+1. **字段映射往返测试**（`tests/test_kline_parse.cpp`，`KlineParseTest`）：设置
+   `QFT_KLINE_RECONCILE_ROOT` 指向含官方 BINANCE 1m 的数据湖后，用官方 bar
+   反构造 kline WS 事件，经 `parse_kline` 比回原值；本地实测 2025-01-01 起
+   3 个交易日约 4320 根一致（turnover 仅在官方非零时比对）。它只证明
+   "JSON 字段 → KlineRow 映射"没写错，**不证明实时管道收到的 kline 与官方一致**。
+   未设置环境变量时跳过，CI 不依赖外部数据。
+2. **交叉流对拍**（`qft-live --streams kline_1m,aggTrade`）：同一分钟同时订阅
+   kline 与逐笔成交，用 aggTrade 的成交价重建 O/H/L/C、成交量求和重建 V、
+   `price×qty` 累加重建成交额，再与 kline 的 `o/h/l/c/v/q` 比。这一步覆盖
+   "解析错、时间桶错、单位错"三类问题，且不需要 REST/API key。
+   `CrossFlowValidator` 跳过启动预热分钟与断线分钟，避免覆盖不全误报；
+   不一致返回码 3。离线 fixture 见 `tests/test_kline_crossflow.cpp`。
+   本地 10 分钟验收 `--duration 600`：**9 个完整分钟、16576 笔成交、9/9 匹配、
+   0 不一致**（`crossflow minutes=9 matched=9 mismatches=0 trades=16576`，
+   `msgs=18445 decode_errors=0 reconnects=0 dropped=0`，退出码 0）。
+   验收门槛：`minutes >= 8 且 matched = minutes 且 mismatches = 0 且 trades > 10000`。
+
+**注意：USD(S)-M 的 `/public/ws` 不提供 kline，未显式指定 `--ws-base` 时自动
+切到官方 Spot 端点 `wss://data-stream.binance.vision/ws`；对拍用的是同一市场的
+官方数据，跨市场混用不成立。**
 
 ## 7. 复权与换月
 
@@ -287,6 +324,147 @@ struct ReplayOptions {
 | 覆盖不足 | 交易日 bar 数 < 预期的 95% | Warning |
 
 报告在 UI 的"数据健康"面板可见；回测启动时若数据有 Error，直接拒绝；有 Warning 则要求勾选"已知悉"。
+
+## 11.1 M4 已落地实现（2026-12-04）
+
+`libs/market` 提供与 `BrokerPort` 对称的 `MarketDataPort`
+（`start/stop/state/stats/set_sink/subscribe/unsubscribe/snapshot`）以及
+`FeedState`、`FeedStats`、`MarketTick`、`MarketSnapshot`。实现要点：
+
+- `BinanceConfig::base_url` 默认 `wss://fstream.binance.com/public/ws`，可改成 testnet/代理；
+  单流走 `/ws/<symbol>@<stream>`，多流走 `/stream?streams=...`（URL 由 `websocket_url` 生成）。
+  `--streams` 只写流名即可；写全名（`btcusdt@bookTicker`）会自动剥掉 `symbol@` 前缀，
+  避免拼成 `btcusdt@btcusdt@bookTicker`。以 `!` 开头的跨 symbol 流保持原样。
+- `libs/market_ws` 承载 Qt 相关的 WS 客户端与 `BinancePort`（PIMPL 藏 Qt 类型），
+  `libs/market` 保持 Qt-free，`core-only` 预设仍能无 Qt 构建。`qft-live` 的 `WsClient`
+  用 `QSslSocket` 实现 RFC6455 握手与文本帧解析（见 ADR-020）；`ws://` 走明文、`wss://`
+  走 TLS，便于本地假服务器测试。
+- `Worker` 位于独立 IO 线程。`socketError`（连接被拒/DNS/TLS 失败/非 101 响应）与
+  `disconnected`（连上后断开）**都**调用 `schedule_reconnect()`；计时器在跑时不重复排，
+  `shutdown()` 置 `stopping_` 阻止主动关闭后重试。退避 1s→2s→…→30s，`FeedState` 与
+  `reconnect_count` 可观测。此前只挂 `disconnected`，导致"杀网时连接直接失败"永不重连。
+- 握手成功但 5s 内没有有效 tick 时置 `FeedState::Stale`，stderr 打印
+  "5s 内未收到数据，检查 streams 名称"及当前 URL；恢复收数后回到 `Subscribed`。
+  持续静默到 20s 会主动 `abort()` 连接并排重连——TCP 还活着但没数据时
+  `socketError`/`disconnected` 都不会来，30 分钟长稳实测曾因此静默停摆约 17 分钟。
+  `stop()` 结束后状态明确为 `Disconnected`，不再停在 `subscribed`。
+- `TickRecorder` 每个分片的 `COPY (VALUES ...)` 必须显式 `CAST(... AS BIGINT)`，
+  否则 DuckDB 按批次推断类型（小 qty 为 `INTEGER`、大 qty 为 `BIGINT`），
+  合并时按首个文件 schema 读取会失败。已有跨数量级分片回归测试。
+- `verify --dataset ticks --file` 接受 `part-*.parquet` 通配符。进程被强杀时
+  `finish()` 没跑、只剩分片，仍可校验（DuckDB `read_parquet` 原生支持 glob），
+  避免整段录制因收口失败而无法验收。
+- tick 进有界队列（默认 65536，满则丢并计数 `dropped_ticks`），录制线程批量写
+  `part-*.parquet`，`finish()` 合并成目标文件；schema 为
+  `ts BIGINT, symbol VARCHAR, bid_price BIGINT, bid_qty BIGINT, ask_price BIGINT, ask_qty BIGINT`
+  （价格/数量为 1e-8 定点 raw，`ts` 为 UTC ns）。
+- `SnapshotThrottle` 拒绝时间戳回退（`timestamp_regressions` 计数），UI 由 30Hz
+  `QTimer` 读最新快照，因此界面不会"闪回"。`--streams` 支持逗号分隔组合流。
+
+```powershell
+qft-live --symbol BTCUSDT --ws-base wss://fstream.binance.com/public/ws `
+  --streams bookTicker --duration 1800 --record D:\qfterm-data\live\btcusdt.parquet
+qft-cli verify --dataset ticks --file D:\qfterm-data\live\btcusdt.parquet --symbol BTCUSDT
+```
+
+清 PATH、TLS 插件部署后重测的 8 秒公共行情探针（2026-12-04）：
+`msgs=2621 decode_errors=0 reconnects=0 dropped=0 timestamp_regressions=0`；
+连接建立后快照节拍约 30Hz；录制 2621 行经 `verify --dataset ticks` 校验通过，
+回退/乱序 ts 为 0。旧值 3237 来自部署改动前（当时 Qt 插件前缀仍指向安装目录），已作废。
+同一毫秒内的多条 bookTicker 只做报告、不判失败（Binance `E` 为毫秒精度）。
+
+自动化重连测试 `tests/test_market_reconnect.cpp` 用本地 `QTcpServer` 假 WS 服务覆盖
+五条路径：连接被拒 6 秒内 `reconnects=3`；连上后断开 → 重连 → 再收一条 tick；
+握手后静默 5 秒进入 `Stale`；持续静默 20 秒主动断链重连；**端到端"杀网"
+用例**——首连收数后设 3s 拒连窗口（socketError 直接失败路径），窗口结束
+重连续收，录制 `finish()` 后 `verify_ticks` 通过、`回退/重复段=0`。这把
+"杀网重连补齐"从手动拔网线变成约 8s 的确定性测试，但仍不等于真实网络环境。
+Debug/Release 全量测试 111/111（core-only 103/103）。Windows 下 `qft-live.exe`
+旁已部署 Qt Core/Network DLL、`tls` 与 `networkinformation` 插件，无需手工设 `PATH`。
+
+**30 分钟长稳（2026-12-04，中断收口）**：清 PATH 的部署版 exe 跑 `--duration 1800`
+真实 bookTicker，日志全程 `subscribed`、无 `stale`/`failed`，分片持续写入约 29 分钟；
+进程在会话边界被外部终止，`finish()` 未执行，最后约 90 秒未满批次未落盘。
+用新增的 glob 校验对 264 个分片验收：`rows=1081344`、
+`2026-12-04T11:27:18.067Z~11:54:33.969Z`、空值/合约不符 0、价格非法 0、
+回退/乱序 ts 0、同毫秒 ts 802801（仅报告）。**结论：数据连续性通过，但
+"进程自然收口 + 杀网 30 秒后补齐"仍未验证**——没有任何一次真实断网发生，
+不能用本地假服务的重连用例替代这项指标。
+
+**第三次长稳（2026-12-05，v3）**：`--flush-ms 1000` 跑满 24 分 14 秒后被外部
+终止，仍未自然收口；期间经历 3 段真实断线重连并恢复。198 个分片经
+`qft-cli merge --parts .../part-*.parquet --out ...` 合并为 794069 行，
+`verify --dataset ticks` 给出 `2026-12-05T03:01:39.696Z~03:23:37.728Z`、
+空值/合约不符 0、价格非法 0、回退/乱序 ts 0、同毫秒 590079（仅报告）。
+作为对照，60 秒优雅收口运行 `msgs=45324 dropped=0`，恰好录制 45324 行：
+**收口路径无损**。但 v3 分片的最新 ts 比进程终止时刻早约 83 秒——硬杀会
+丢掉端口有界队列里的积压，`--flush-ms` 只约束录制器 buffer，不能据此宣称
+"硬杀最坏丢失 ≤1s"；只有 Ctrl+C/`--duration` 收口会排空队列再合并。
+
+### 11.1 1m 实时聚合与桌面实时面板
+
+**已废除 bookTicker 自算 bar 写湖**。原来的 `BarAggregator` 用 bid/ask 中点当
+价格、`bid_qty + ask_qty` 挂单量之和当成交量，与交易所 kline 定义不同：对拍必败、
+污染回测、且 anti-join 会挡掉后续导入的官方 klines。现在 `qft-live --streams
+kline_1m --bars-root <dir>` 只落交易所 `x=true` 的闭合根，字段直接取
+`o/h/l/c/v/q`，`close_ts = ts + 60s`，写到 `<dir>/live/bars/...`；官方
+`<dir>/bars/...` 不受影响，回测始终读官方数据（见 §6.1 / ADR-023）。
+`qft-cli compact --data-root <数据湖根目录> --tf 1m` 把同一天的分片合成一个
+文件；`--data-root` 填 lake root（内部固定追加 `/live`，也接受误传的
+`...\live` 并给出提示，或用 `--live-root` 显式指定）。compact 幂等：
+已合并文件也参与输入，按 `(symbol, ts)` 去重，重复执行不产生重复行，
+同一天追加新分片也不会丢旧行；输出先写临时文件再替换。
+`BarAggregator` 仅保留给桌面末根展示，不再写数据湖。
+
+桌面 `qfterm --live [--live-symbol BTCUSDT] [--ws-base <url>]` 启用实时面板。
+`LiveFeedBridge`（ADR-022）是 UI 线程上的 `QObject`：sink 的 `on_tick` 只做
+一次非阻塞入队，33ms 定时器批量喂聚合器后发 `barUpdated`；`CandleWidget`
+同 ts 替换末根、新 ts 追加，只重算末尾 `period-1` 个 MA，不触发全量 LOD 重建。
+状态栏常驻显示 `feed_state / 延迟 p99 / msgs/s / 丢弃 / 重连 / 缺口`，其中
+延迟显示的是 `(arrival - event_time) - 稳态最小值`，消掉本机时钟偏差；
+原始值另由 `raw_latency_ms()` 保留诊断。`msgs/s` 由 UI 对端口 `msgs_total`
+相邻采样求差（端口字段本身恒为 0），丢弃数同时计入端口队列与桥接队列。
+`Stale`/`Failed`/`Disconnected` → `Subscribed` 判定一次缺口，起点取最后一条
+有效行情时刻，图上画灰带并追加 `data/gaps/binance/<UTC 日期>.jsonl`；
+首次连上、连续 Stale 不重复记缺口。
+
+**真实杀网 30 秒（2026-12-05，连接级）**：`scripts/proxy_outage.py` 把
+`ws://127.0.0.1:18765/ws` 转发到 `data-stream.binance.vision:443`，第 10 秒
+断开所有连接并拒绝新连接 30 秒。被测进程日志打出 `OUTAGE START/END`，
+状态走 `subscribed → disconnected/failed → connecting`（多次退避重试），
+窗口结束后交易所 ts 从 `1796444676` 跳到 `1796444720`（约 44 秒空白 =
+30 秒断流 + 重连退避）并持续推送至结束。**这是连接级断流，不是物理拔网线**；
+由于是 TCP 断链而非"连着但无数据"，不触发 `Stale` 专用日志，缺口靠 kline
+时间连续性体现。此前 v3 长稳暴露的"socketError 不排重连"已由此路径覆盖。
+
+**180 秒断网回归（2026-12-05，ADR-025）**：75 秒短跑在 30 秒断流后
+`bars_written=0`、实时目录空，结尾 `state=disconnected` 只是收口状态。
+`qft-live` 增加带 epoch 的状态事件、60s 心跳、`klines/closed` 计数，并在恢复时
+把缺口写入 `<bars-root>/gaps/binance/<UTC 日期>.jsonl`（收口断连不记假缺口）；
+对拍同时跳过恢复分钟。用 `--duration 180 --outage-start 40 --outage-duration 30`
+复跑：`bars_written` 从断流前 1 增长到恢复后 3，缺口 JSONL 一条，
+`msgs=3742 snapshots=1055 bars_written=3`，退出码 0——写盘线程未退出，
+75 秒 0 根是窗口未覆盖完整闭合分钟。快照计数改为断连清空 `latest_`、
+内容变化才推送，`snapshots <= msgs_total` 纳入离线回归测试。
+`minutes=0` 提示改为"尚未收满一个闭合分钟，建议至少跑 3 分钟"。
+
+**30 分钟自然收口（2026-12-05）**：`--duration 1800` 真实 `kline_1m` 跑满，
+`EXIT=0` 自然结束，`msgs=906 bars_written=30 reconnects=0 dropped=0`，写出 30
+个分片；`qft-cli compact --data-root <root> --tf 1m` 合成单个
+`part-2026-12-05.parquet`。`verify --dataset bars --data-dir <root>/live` 给出
+30 行、`04:06~04:35Z` 连续 30 根（间隔>周期 0）、空值/OHLC 越界/重复 (symbol,ts)
+均为 0；`replay` 回读 OHLCV 一致。此前两轮被会话边界/外部杀导致 `finish()` 未
+执行的问题，在自然收口路径上已消除。
+
+**30 分钟收口 + 30 秒断流同轮（最终验收）**：`--duration 1800` 经中继跑满，
+`OUTAGE START 1796452629 / END 1796452659`，恢复于 `…661`，`EXIT=0`；
+`msgs=54180 decode_errors=0 reconnects=5 dropped=0 snapshots=13614
+bars_written=30 gaps=1`，断流前 5 根、恢复后增长到 30 根，缺口 JSONL 一条。
+交叉对拍 `minutes=28 matched=28 mismatches=0 trades=51603`；compact 合成单个
+`part-2026-12-05.parquet`，verify 30 行、五类质量计数全 0（含间隔>周期 0）。
+
+**尚未完成**：CTP 行情（单独一轮）、`depth20` 归一化、崩溃恢复与回放。路线图 §6 的 4 小时
+指标不能据 8 秒探针或中断录制宣称达成；桌面面板也尚未做真实网络长稳验证。
 
 ## 12. 数据许可
 

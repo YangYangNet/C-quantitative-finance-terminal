@@ -123,6 +123,39 @@ Metrics compute_metrics(const BacktestResult& result, std::int64_t initial_cash_
   return m;
 }
 
+std::vector<MonthlyReturn> compute_monthly_returns(const BacktestResult& result,
+                                                   std::int64_t initial_cash_raw) {
+  std::vector<MonthlyReturn> months;
+  if (result.equity_curve.empty()) return months;
+
+  std::string current;
+  MonthlyReturn cur;
+  for (const auto& point : result.equity_curve) {
+    const std::string month = qft::storage::format_timestamp_ns(point.ts).substr(0, 7);
+    if (month != current) {
+      if (!current.empty()) months.push_back(cur);
+      current = month;
+      cur = MonthlyReturn{
+          .month = month,
+          .begin_equity_raw = months.empty() ? initial_cash_raw : months.back().end_equity_raw,
+          .end_equity_raw = point.equity_raw,
+          .bars = 1};
+    } else {
+      cur.end_equity_raw = point.equity_raw;
+      ++cur.bars;
+    }
+  }
+  if (!current.empty()) months.push_back(cur);
+  for (auto& m : months) {
+    if (m.begin_equity_raw > 0) {
+      m.ret = finite(static_cast<double>(m.end_equity_raw) /
+                         static_cast<double>(m.begin_equity_raw) -
+                     1.0);
+    }
+  }
+  return months;
+}
+
 bool write_metrics_json(const Metrics& m, const std::string& path) {
   std::ofstream out(path, std::ios::binary);
   if (!out) return false;
@@ -295,7 +328,11 @@ bool write_equity_html(const BacktestResult& result, const std::string& path,
       << ".meta{color:#666;font-size:13px;margin:8px 0}"
       << ".legend{font-size:13px;margin:6px 0}.swatch{display:inline-block;width:18px;"
       << "height:3px;vertical-align:middle;margin-right:5px}"
-      << ".strategy{background:#c0392b}.benchmark{background:#2980b9}</style></head><body>\n"
+      << ".strategy{background:#c0392b}.benchmark{background:#2980b9}"
+      << ".monthly{border-collapse:collapse;font-size:13px;margin-top:18px}"
+      << ".monthly th,.monthly td{border:1px solid #ddd;padding:4px 10px;text-align:right}"
+      << ".monthly th{background:#f2f2f2}.up{color:#c0392b}.down{color:#1e8449}"
+      << "</style></head><body>\n"
       << "<h2>" << json_escape(title) << "</h2>\n"
       << "<div class=\"meta\">bars=" << result.bars_processed
       << " | points=" << idx.size()
@@ -320,7 +357,25 @@ bool write_equity_html(const BacktestResult& result, const std::string& path,
       << "</text>\n"
       << "<text x=\"" << (width - right) << "\" y=\"" << (height - 12)
       << "\" text-anchor=\"end\">" << last_ts << "</text>\n"
-      << "</svg>\n</body></html>\n";
+      << "</svg>\n";
+
+  // 月度收益表：首月期初=初始资金，之后每月期初=上月月末，逐月衔接不重不漏。
+  const auto monthly = compute_monthly_returns(result, result.initial_cash_raw);
+  if (!monthly.empty()) {
+    out << "<h3>月度收益（UTC）</h3>\n"
+        << "<table class=\"monthly\"><thead><tr><th>月份</th><th>期初权益</th>"
+           "<th>期末权益</th><th>收益率</th><th>bars</th></tr></thead><tbody>\n";
+    for (const auto& m : monthly) {
+      std::ostringstream pct;
+      pct << std::fixed << std::setprecision(2) << (m.ret * 100.0) << '%';
+      out << "<tr><td>" << json_escape(m.month) << "</td><td>" << yuan(m.begin_equity_raw)
+          << "</td><td>" << yuan(m.end_equity_raw) << "</td><td class=\""
+          << (m.ret >= 0.0 ? "up" : "down") << "\">" << pct.str() << "</td><td>" << m.bars
+          << "</td></tr>\n";
+    }
+    out << "</tbody></table>\n";
+  }
+  out << "</body></html>\n";
   return static_cast<bool>(out);
 }
 

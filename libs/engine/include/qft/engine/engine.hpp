@@ -203,7 +203,6 @@ struct BacktestResult {
   std::size_t expired_insufficient_cash = 0;
   std::size_t expired_invalid_price = 0;
   std::size_t expired_already_held = 0;
-  std::size_t insufficient_cash_terminations = 0;  // 资金不足以继续交易而终止的次数（0/1）
   std::int64_t total_fee_raw = 0;   // 累计手续费（定点 1e-8）
 };
 
@@ -339,7 +338,6 @@ BacktestResult run_backtest_impl(FeedT& feed, Strategy& strategy, const Backtest
       if (rejection == ExpiredReason::InsufficientCash) {
         ++result.expired_orders;
         ++result.expired_insufficient_cash;
-        ++result.insufficient_cash_terminations;
         broker.clear_pending();
         stop_insufficient = true;
       } else if (config.max_pending_bars > 0 &&
