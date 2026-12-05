@@ -30,6 +30,8 @@ class CtpMdApiAdapter {
   virtual ~CtpMdApiAdapter() = default;
   virtual void set_events(CtpMdEvents* events) noexcept = 0;
   [[nodiscard]] virtual qft::core::Result<void> connect(const CtpLoginConfig& config) = 0;
+  // 柜台连上后由工作线程调用；绝不在 SPI 回调里发起 API 调用（避免重入）。
+  virtual void login() = 0;
   virtual void subscribe(const std::vector<std::string>& symbols) = 0;
   virtual void query_instruments() = 0;
   virtual void disconnect() noexcept = 0;

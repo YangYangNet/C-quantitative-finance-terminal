@@ -176,6 +176,8 @@ struct CtpFeed::Impl final : CtpMdEvents {
   // ---- CtpMdEvents：厂商回调只写原子量/有界队列，绝不碰 sink 或业务状态 ----
   void on_ctp_front_connected() noexcept override {
     backoff_ms_.store(base_backoff_ms_, std::memory_order_relaxed);
+    // SPI 回调只置标志；ReqUserLogin 必须由工作线程发起，避免 API 重入。
+    needs_login_.store(true, std::memory_order_release);
     request_state(qft::market::FeedState::Connected);
   }
 
@@ -283,6 +285,9 @@ struct CtpFeed::Impl final : CtpMdEvents {
       process_instrument_queue();
       process_quote_queue();
 
+      if (needs_login_.exchange(false, std::memory_order_acq_rel)) {
+        adapter_->login();
+      }
       if (needs_query_.exchange(false, std::memory_order_acq_rel)) {
         adapter_->query_instruments();
       }
@@ -312,6 +317,7 @@ struct CtpFeed::Impl final : CtpMdEvents {
           [this, reconnect_at] {
             return stopping_.load(std::memory_order_acquire) ||
                    reconnect_due_ns_.load(std::memory_order_acquire) != reconnect_at ||
+                   needs_login_.load(std::memory_order_acquire) ||
                    needs_query_.load(std::memory_order_acquire) ||
                    needs_resubscribe_.load(std::memory_order_acquire) ||
                    state_dirty_.load(std::memory_order_acquire);
@@ -513,6 +519,7 @@ struct CtpFeed::Impl final : CtpMdEvents {
   mutable std::mutex instrument_mutex_;
   std::unordered_map<std::string, SymbolState> symbol_states_;  // worker 独占
 
+  std::atomic<bool> needs_login_{false};
   std::atomic<bool> needs_query_{false};
   std::atomic<bool> needs_resubscribe_{false};
   std::atomic<bool> reset_baselines_{false};

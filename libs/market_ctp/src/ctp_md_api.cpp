@@ -11,6 +11,7 @@ class UnavailableCtpMdApiAdapter final : public CtpMdApiAdapter {
         qft::core::Status::internal_error,
         "CTP 厂商 API 适配器未注入：请把实现 CtpMdApiAdapter 的适配器传给 CtpFeed"));
   }
+  void login() override {}
   void subscribe(const std::vector<std::string>&) override {}
   void query_instruments() override {}
   void disconnect() noexcept override {}

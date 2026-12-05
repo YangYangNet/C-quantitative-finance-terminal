@@ -3,6 +3,8 @@
 #include <qft/market/cross_flow_validator.hpp>
 #include <qft/market/tick_recorder.hpp>
 
+#include "ctp_main.hpp"
+
 #include <QCoreApplication>
 #include <QStringList>
 #include <QTimer>
@@ -192,8 +194,12 @@ std::string option(const QStringList& args, const QString& name, const std::stri
 }
 
 void print_usage() {
-  std::cout << "用法: qft-live [--symbol <SYMBOL>] [--streams <name[,name...]>] "
-               "[--ws-base <ws(s)://host[:port]/path>]\n"
+  std::cout << "用法: qft-live [--feed binance] [--symbol <SYMBOL>] "
+               "[--streams <name[,name...]>] [--ws-base <ws(s)://host[:port]/path>]\n"
+               "             --feed ctp --front tcp://host:port [--broker-id ID] "
+               "[--user-id ID] [--password PWD] [--app-id ID] [--auth-code CODE]\n"
+               "                         [--data-root <root>] [--bars-root <root>] "
+               "[--exchange SHFE]\n"
                "             [--duration <秒>] [--record <ticks.parquet>] "
                "[--flush-ms <毫秒>]\n"
                "             [--bars-root <data-root>] [--bar-exchange <X>]\n"
@@ -210,12 +216,22 @@ void print_usage() {
 
 }  // namespace
 
+bool qft_live_stop_requested() noexcept {
+  return g_stop_requested.load(std::memory_order_relaxed);
+}
+
 int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
   const auto args = app.arguments();
   if (args.contains(QStringLiteral("--help")) || args.contains(QStringLiteral("-h"))) {
     print_usage();
     return 0;
+  }
+  const auto feed = option(args, QStringLiteral("--feed"), "binance");
+  if (feed == "ctp") return run_ctp(args);
+  if (feed != "binance") {
+    std::cerr << "未知 --feed=" << feed << "（可选 binance / ctp）\n";
+    return 2;
   }
   qft::market::BinanceConfig config;
   config.symbol = option(args, QStringLiteral("--symbol"), config.symbol);

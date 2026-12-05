@@ -38,11 +38,13 @@ class FakeAdapter final : public CtpMdApiAdapter {
 
   qft::core::Result<void> connect(const CtpLoginConfig&) override {
     connect_calls_.fetch_add(1);
-    if (auto* events = events_.load()) {
-      events->on_ctp_front_connected();
-      events->on_ctp_login_succeeded();
-    }
+    if (auto* events = events_.load()) events->on_ctp_front_connected();
     return qft::core::Result<void>::ok();
+  }
+
+  void login() override {
+    login_calls_.fetch_add(1);
+    if (auto* events = events_.load()) events->on_ctp_login_succeeded();
   }
 
   void subscribe(const std::vector<std::string>& symbols) override {
@@ -67,6 +69,7 @@ class FakeAdapter final : public CtpMdApiAdapter {
   }
 
   [[nodiscard]] int connect_calls() const { return connect_calls_.load(); }
+  [[nodiscard]] int login_calls() const { return login_calls_.load(); }
   [[nodiscard]] int query_calls() const { return query_calls_.load(); }
   [[nodiscard]] int subscribe_calls() const { return subscribe_calls_.load(); }
   [[nodiscard]] std::vector<std::string> subscribed() const {
@@ -77,6 +80,7 @@ class FakeAdapter final : public CtpMdApiAdapter {
  private:
   std::atomic<CtpMdEvents*> events_{nullptr};
   std::atomic<int> connect_calls_{0};
+  std::atomic<int> login_calls_{0};
   std::atomic<int> query_calls_{0};
   std::atomic<int> subscribe_calls_{0};
   std::atomic<int> disconnect_calls_{0};
