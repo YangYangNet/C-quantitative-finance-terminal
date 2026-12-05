@@ -111,11 +111,12 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     auto* spi = spi_;
     spi_ = nullptr;
     if (api) {
-      // Release() 只释放接口；CTP 内部线程可能仍在 OnRtnDepthMarketData 中。
-      // Join() 等待线程退出后才能销毁 SPI，否则是 use-after-free。
-      // 二者都必须由 CtpFeed 工作线程调用，绝不能在 SPI 回调里重入。
+      // 真实 SDK 的 Release() 内部已 Stop/Join 工作线程（栈上可见
+      // CThread::Join()），之后再调 Join() 是对已释放对象的 use-after-free，
+      // 实测退出码 0xC0000409。先摘掉 SPI 防止回调打进将销毁的对象，
+      // 再 Release()，由它完成线程收口。
+      api->RegisterSpi(nullptr);
       api->Release();
-      api->Join();
     }
     delete spi;
   }
