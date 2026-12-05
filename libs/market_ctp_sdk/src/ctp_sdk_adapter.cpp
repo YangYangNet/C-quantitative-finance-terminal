@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <utility>
@@ -35,6 +36,8 @@ void copy_field(char* destination, std::size_t size, const std::string& value) {
 
 class CtpSdkAdapter final : public CtpMdApiAdapter {
  public:
+  ~CtpSdkAdapter() override { disconnect(); }
+
   void set_events(CtpMdEvents* events) noexcept override { events_.store(events); }
 
   qft::core::Result<void> connect(const CtpLoginConfig& config) override {
@@ -68,7 +71,8 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     copy_field(request.Password, sizeof(request.Password), config_.password);
     copy_field(request.AppID, sizeof(request.AppID), config_.app_id);
     copy_field(request.AuthCode, sizeof(request.AuthCode), config_.auth_code);
-    const int result = api->ReqUserLogin(&request, next_request_id()++);
+    const int request_id = next_request_id();
+    const int result = api->ReqUserLogin(&request, request_id);
     if (result != 0 && events_.load()) {
       events_.load()->on_ctp_login_failed("ReqUserLogin 发送失败，错误码 " +
                                           std::to_string(result));
@@ -85,21 +89,31 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     api->SubscribeMarketData(pointers.data(), static_cast<int>(pointers.size()));
   }
 
-  void query_instruments() override {
+  void query_instruments(const std::vector<std::string>& symbols) override {
     auto* api = api_.load();
-    if (!api) return;
-    CThostFtdcQryInstrumentField request{};
-    api->ReqQryInstrument(&request, next_request_id()++);
+    if (!api || symbols.empty()) return;
+    // 只查订阅合约：空 InstrumentID 会拉全市场合约表，几千条回调会把 4096
+    // 有界队列打满并污染 dropped_ticks（断线指标）。
+    for (const auto& symbol : symbols) {
+      CThostFtdcQryInstrumentField request{};
+      copy_field(request.InstrumentID, sizeof(request.InstrumentID), symbol);
+      const int request_id = next_request_id();
+      api->ReqQryInstrument(&request, request_id);
+    }
   }
 
   void disconnect() noexcept override {
     auto* api = api_.exchange(nullptr);
-    if (api) {
-      api->Release();
-      api = nullptr;
-    }
-    delete spi_;
+    auto* spi = spi_;
     spi_ = nullptr;
+    if (api) {
+      // Release() 只释放接口；CTP 内部线程可能仍在 OnRtnDepthMarketData 中。
+      // Join() 等待线程退出后才能销毁 SPI，否则是 use-after-free。
+      // 二者都必须由 CtpFeed 工作线程调用，绝不能在 SPI 回调里重入。
+      api->Release();
+      api->Join();
+    }
+    delete spi;
   }
 
   void on_front_connected() noexcept {
@@ -120,11 +134,18 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     }
   }
 
+  void on_request_error(int error_id, std::string_view message) noexcept {
+    // 查询/订阅类请求失败只计数，保持 Subscribed；只有登录失败才进入重连路径。
+    request_errors_.fetch_add(1, std::memory_order_relaxed);
+    if (auto* events = events_.load()) events->on_ctp_request_error(error_id, message);
+  }
+
   void on_instrument(const CThostFtdcInstrumentField& field) noexcept {
     CtpInstrument instrument;
     instrument.symbol = field_string(field.InstrumentID);
     instrument.exchange = field_string(field.ExchangeID);
     instrument.name_gbk = field_string(field.InstrumentName);  // CTP 原样 GBK
+    instrument.volume_multiple = static_cast<int>(field.VolumeMultiple);
     if (auto* events = events_.load()) events->on_ctp_rtn_instrument(instrument);
   }
 
@@ -136,8 +157,8 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     data.update_time = field_string(field.UpdateTime);
     data.update_millisec = field.UpdateMillisec;
     data.last_price = field.LastPrice;
-    data.volume = field.Volume;
-    data.open_interest = field.OpenInterest;
+    data.volume = static_cast<std::int64_t>(field.Volume);
+    data.open_interest = static_cast<std::int64_t>(field.OpenInterest);
     data.bid_price1 = field.BidPrice1;
     data.ask_price1 = field.AskPrice1;
     data.bid_volume1 = field.BidVolume1;
@@ -159,8 +180,11 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
       owner_->on_login_result(ok, ok ? std::string_view{} : field_string(info->ErrorMsg));
     }
 
-    void OnRspQryInstrument(CThostFtdcInstrumentField* instrument, CThostFtdcRspInfoField*,
+    void OnRspQryInstrument(CThostFtdcInstrumentField* instrument, CThostFtdcRspInfoField* info,
                             int, bool) override {
+      if (info && info->ErrorID != 0) {
+        owner_->on_request_error(info->ErrorID, field_string(info->ErrorMsg));
+      }
       if (instrument) owner_->on_instrument(*instrument);
     }
 
@@ -170,7 +194,7 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
 
     void OnRspError(CThostFtdcRspInfoField* info, int, bool) override {
       if (info && info->ErrorID != 0) {
-        owner_->on_login_result(false, field_string(info->ErrorMsg));
+        owner_->on_request_error(info->ErrorID, field_string(info->ErrorMsg));
       }
     }
 
@@ -185,6 +209,7 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
   std::atomic<CtpMdEvents*> events_{nullptr};
   std::atomic<CThostFtdcMdApi*> api_{nullptr};
   CtpMdSpi* spi_ = nullptr;  // worker 独占，回调只走 owner_
+  std::atomic<std::uint64_t> request_errors_{0};
   CtpLoginConfig config_;
   std::atomic<int> request_id_{1};
 };
