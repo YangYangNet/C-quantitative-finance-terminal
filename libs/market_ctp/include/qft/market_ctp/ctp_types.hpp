@@ -34,7 +34,8 @@ struct CtpDepthMarketData {
   std::string update_time;  // CTP UpdateTime（HH:MM:SS）
   std::int32_t update_millisec = 0;
   double last_price = 0.0;
-  std::int64_t volume = 0;          // CTP 当日累计成交量
+  std::int64_t volume = 0;          // CTP 当日累计成交量（手）
+  double turnover = 0.0;            // CTP 当日累计成交额（元）；真实行情 API 自带
   std::int64_t open_interest = 0;   // CTP 当日累计持仓量
   double bid_price1 = 0.0;
   double ask_price1 = 0.0;

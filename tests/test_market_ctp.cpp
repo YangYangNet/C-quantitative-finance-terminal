@@ -446,4 +446,27 @@ TEST(CtpFeedTest, CachedVolumeMultipleUpdatesWhenInstrumentArrivesLate) {
   feed.stop();
 }
 
+// 真实 CTP 深度行情自带累计成交额：差分它就是权威成交额，不能再拿
+// 价格 × 手数 × 乘数重算（真实 MdApi 也没有 ReqQryInstrument 可查乘数）。
+TEST(CtpFeedTest, TurnoverDeltaUsesExchangeTurnoverWhenAvailable) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  auto first = quote("09:00:00", 100, 100);
+  first.turnover = 350'000.0;
+  auto second = quote("09:00:01", 150, 110);
+  second.turnover = 525'700.0;  // 差分 175700 元
+  raw->emit_quote(first);
+  raw->emit_quote(second);
+
+  std::vector<CtpTick> ticks;
+  ASSERT_TRUE(wait_for_ticks(feed, 2, &ticks));
+  EXPECT_EQ(ticks[1].turnover_delta, 17'570'000'000'000LL);
+  EXPECT_EQ(feed.volume_resets(), 0u);
+  feed.stop();
+}
+
 }  // namespace

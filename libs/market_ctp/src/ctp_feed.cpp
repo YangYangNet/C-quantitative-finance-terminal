@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -53,6 +54,11 @@ struct SymbolState {
   std::string trading_day;
   std::int64_t volume = 0;
   std::int64_t open_interest = 0;
+  // 真实行情自带累计成交额，优先差分它；只有当它不可用时才回退到
+  // 价格 × 成交量差分 × 合约乘数（桩头/旧柜台）。
+  std::int64_t turnover_raw = 0;
+  std::int64_t turnover_delta = 0;
+  bool has_turnover = false;
   // 合约乘数缓存：只在建状态/换交易日或合约表回填时取一次，
   // 避免每笔 tick 都去抢 instrument_mutex_。
   int volume_multiple = 1;
@@ -447,12 +453,19 @@ struct CtpFeed::Impl final : CtpMdEvents {
     // 累计归零不能产生负成交，置 0 并计数，让验收日志能解释跳变。
     std::int64_t volume_delta = 0;
     std::int64_t oi_delta = 0;
+    // 真实 CTP 深度行情自带当日累计成交额（元），是权威口径；桩头/旧柜台
+    // 没有该字段时再回退到价格 × 手数 × 乘数。
+    const auto raw_turnover =
+        data.turnover > 0.0 ? ctp_price_to_raw(data.turnover) : std::nullopt;
     SymbolState& state = symbol_states_[data.symbol];
     if (!state.initialized || state.trading_day != data.trading_day) {
       state.initialized = true;
       state.trading_day = data.trading_day;
       state.volume = data.volume;
       state.open_interest = data.open_interest;
+      state.has_turnover = raw_turnover.has_value();
+      state.turnover_raw = raw_turnover.value_or(0);
+      state.turnover_delta = 0;
       state.volume_multiple = lookup_volume_multiple(data.symbol);
     } else {
       volume_delta = data.volume - state.volume;
@@ -464,6 +477,18 @@ struct CtpFeed::Impl final : CtpMdEvents {
       // 减仓是正常业务：OpenInterest 负增量必须原样保留，不能算累计量重置。
       state.volume = data.volume;
       state.open_interest = data.open_interest;
+      if (state.has_turnover && raw_turnover) {
+        const auto delta = *raw_turnover - state.turnover_raw;
+        if (delta < 0) {
+          ++volume_resets_;  // 换日/重连导致成交额归零，必须能在日志里解释
+          state.turnover_delta = 0;
+        } else {
+          state.turnover_delta = delta;
+        }
+        state.turnover_raw = *raw_turnover;
+      } else {
+        state.turnover_delta = 0;  // 用下面的回退公式
+      }
     }
 
     CtpTick tick;
@@ -477,13 +502,16 @@ struct CtpFeed::Impl final : CtpMdEvents {
     tick.instrument_name_utf8 = lookup_instrument_name(data.symbol);
     tick.last_price_raw = *last;
     tick.volume_delta = volume_delta;
-    // CTP Volume 是"手"；成交额 = 价格 × 手数 × 合约乘数。乘数来自
-    // CThostFtdcInstrumentField::VolumeMultiple，未查到时保守取 1；
-    // 已在 SymbolState 缓存，只有建状态/换交易日/合约表回填时才加锁取一次。
+    // 真实 CTP 直接给累计成交额，差分即元；没有该字段时才用
+    // 价格 × 手数 × 合约乘数回退（乘数已在 SymbolState 缓存，不在每 tick 抢锁）。
     // price_raw 已是 1e-8 定点，饱和乘避免大数溢出。
     tick.volume_multiple = state.volume_multiple;
-    const auto notional_lots = qft::core::saturated_mul(volume_delta, tick.volume_multiple);
-    tick.turnover_delta = qft::core::saturated_mul(*last, notional_lots);
+    if (state.has_turnover && raw_turnover) {
+      tick.turnover_delta = state.turnover_delta;
+    } else {
+      const auto notional_lots = qft::core::saturated_mul(volume_delta, tick.volume_multiple);
+      tick.turnover_delta = qft::core::saturated_mul(*last, notional_lots);
+    }
     tick.open_interest = data.open_interest;
     tick.open_interest_delta = oi_delta;
     if (!ticks_.try_push(tick)) {
