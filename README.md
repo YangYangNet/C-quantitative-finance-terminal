@@ -500,6 +500,15 @@ bars_written=30 gaps=1`；断流前 `bars_written=5`、恢复后逐分钟增长�
 重复 (symbol,ts) / 间隔>周期 **全部为 0**。首轮被会话中断、v3 被外部杀的问题
 已消除。此前无断流的 30 分钟 `msgs=906 bars_written=30 reconnects=0` 同样自然收口。
 
+**15 分钟证据链（2026-12-05）**：`--duration 900` 双流跑满并在仓库内留存
+完整日志 `logs/m4-close-900.log`。`EXIT=0` 自然退出，
+`msgs=26897 decode_errors=0 reconnects=5 dropped=0 timestamp_regressions=0
+snapshots=7413 bars_written=14 gaps=2`；期间两次短时重连均自动恢复并记入
+`gaps/binance/<date>.jsonl`。交叉对拍 `minutes=11 matched=11 mismatches=0
+trades=19731`；14 个分片 `compact` 合成单个按日 parquet，`verify` 14 行，
+high<low / 空值 / OHLC 越界 / 重复 (symbol,ts) 全 0，间隔>周期 1 为报告项
+（对应两次缺口，不参与判定）。以后不必重跑即可复核收口证据。
+
 **尚未完成**：CTP（建议单独一轮，不与 Binance 收尾混改）、`depth20`、
 崩溃恢复与回放。不要用 8 秒探针宣称达成路线图的 4 小时指标；桌面面板尚未做
 真实网络长稳验证。杀网已验证到"连接级断流 + 自动重连恢复"，但非物理断网。

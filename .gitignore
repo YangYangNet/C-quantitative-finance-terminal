@@ -58,6 +58,8 @@ CMakeUserPresets.json
 # Temporary files
 *.tmp
 *.log
+# 收口证据日志需要入库，避免以后重复跑长测
+!logs/m4-close-900.log
 *.bak
 *.swp
 
