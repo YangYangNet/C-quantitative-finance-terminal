@@ -19,7 +19,6 @@ namespace qft::market_ctp {
 namespace {
 
 constexpr std::int64_t kStaleThresholdNs = 5'000'000'000LL;
-constexpr std::int64_t kStaleReconnectNs = 20'000'000'000LL;
 constexpr int kQueueDrainBatch = 256;
 
 std::int64_t steady_ns() noexcept {
@@ -56,17 +55,26 @@ struct SymbolState {
   std::int64_t open_interest = 0;
 };
 
+struct InstrumentInfo {
+  std::string name_utf8;
+  int volume_multiple = 1;  // CTP VolumeMultiple；未查到时按 1（不虚增成交额）
+};
+
 }  // namespace
 
 struct CtpFeed::Impl final : CtpMdEvents {
   Impl(std::unique_ptr<CtpMdApiAdapter> adapter, CtpLoginConfig config,
        std::vector<std::string> symbols, int snapshot_hz,
        std::chrono::milliseconds reconnect_base_delay, std::size_t queue_capacity,
-       CtpSessionCalendar calendar)
+       CtpSessionCalendar calendar, CtpWallClock wall_clock,
+       std::chrono::milliseconds stale_reconnect_after)
       : adapter_(std::move(adapter)),
         config_(std::move(config)),
         symbols_(std::move(symbols)),
         calendar_(std::move(calendar)),
+        wall_clock_(std::move(wall_clock)),
+        stale_reconnect_ns_(static_cast<std::int64_t>(stale_reconnect_after.count()) *
+                            1'000'000LL),
         base_backoff_ms_(static_cast<std::uint64_t>(reconnect_base_delay.count())),
         backoff_ms_(base_backoff_ms_),
         snapshot_interval_ns_((1'000'000'000LL /
@@ -162,13 +170,17 @@ struct CtpFeed::Impl final : CtpMdEvents {
 
   [[nodiscard]] std::optional<std::string> instrument_name(std::string_view symbol) const {
     std::lock_guard<std::mutex> lock(instrument_mutex_);
-    const auto it = instrument_names_.find(std::string(symbol));
-    if (it == instrument_names_.end()) return std::nullopt;
-    return it->second;
+    const auto it = instrument_info_.find(std::string(symbol));
+    if (it == instrument_info_.end()) return std::nullopt;
+    return it->second.name_utf8;
   }
 
   [[nodiscard]] std::uint64_t volume_resets() const noexcept {
     return volume_resets_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t request_errors() const noexcept {
+    return request_errors_.load(std::memory_order_relaxed);
   }
 
   [[nodiscard]] bool idle() const noexcept { return idle_.load(std::memory_order_acquire); }
@@ -205,6 +217,13 @@ struct CtpFeed::Impl final : CtpMdEvents {
     (void)reason;
     request_state(qft::market::FeedState::Failed);
     schedule_reconnect();
+  }
+
+  void on_ctp_request_error(int error_id, std::string_view message) noexcept override {
+    (void)error_id;
+    (void)message;
+    // 查询无权限/订阅流控不是登录失败：只计数，保持 Subscribed。
+    request_errors_.fetch_add(1, std::memory_order_relaxed);
   }
 
   void on_ctp_rtn_instrument(const CtpInstrument& instrument) noexcept override {
@@ -276,7 +295,7 @@ struct CtpFeed::Impl final : CtpMdEvents {
       }
       if (clear_instruments_.exchange(false, std::memory_order_acq_rel)) {
         std::lock_guard<std::mutex> lock(instrument_mutex_);
-        instrument_names_.clear();
+        instrument_info_.clear();
       }
       if (reset_snapshot_emission_.exchange(false, std::memory_order_acq_rel)) {
         has_emitted_snapshot_ = false;
@@ -289,7 +308,8 @@ struct CtpFeed::Impl final : CtpMdEvents {
         adapter_->login();
       }
       if (needs_query_.exchange(false, std::memory_order_acq_rel)) {
-        adapter_->query_instruments();
+        const auto symbols = symbols_snapshot();
+        if (!symbols.empty()) adapter_->query_instruments(symbols);
       }
       if (needs_resubscribe_.exchange(false, std::memory_order_acq_rel)) {
         const auto symbols = symbols_snapshot();
@@ -346,9 +366,11 @@ struct CtpFeed::Impl final : CtpMdEvents {
     }
     const auto last = last_activity_ns_.load(std::memory_order_relaxed);
     if (last == 0) return;
-    // 15:00–21:00、02:30–09:00 的静默是正常休市，不是断线；按 M1 交易时段表
-    // 判 Idle，避免每天固定刷 reconnect_count 掩盖真实故障。
-    const bool idle = calendar_.is_idle(last_action_day_, last_update_time_);
+    // 两个条件互相独立：是否休市看"现在"的墙钟交易时段，是否超时看
+    // now - last_activity。绝不能用最后一条 tick 的时间判休市：15:00 静默
+    // 断线后那个时间永远是休市，会导致整个夜盘都不重连且不报错。
+    const auto wall_now = wall_clock_ ? wall_clock_() : std::chrono::system_clock::now();
+    const bool idle = !calendar_.is_active_at(wall_now);
     idle_.store(idle, std::memory_order_release);
     if (idle) {
       if (current == qft::market::FeedState::Stale) {
@@ -356,10 +378,10 @@ struct CtpFeed::Impl final : CtpMdEvents {
       }
       return;
     }
-    if (now - last >= kStaleReconnectNs) {
-    throttle_.clear();
-    reset_snapshot_emission_.store(true, std::memory_order_release);
-    last_activity_ns_.store(0, std::memory_order_relaxed);
+    if (now - last >= stale_reconnect_ns_) {
+      throttle_.clear();
+      reset_snapshot_emission_.store(true, std::memory_order_release);
+      last_activity_ns_.store(0, std::memory_order_relaxed);
       request_state(qft::market::FeedState::Disconnected);
       schedule_reconnect();
     } else if (now - last >= kStaleThresholdNs &&
@@ -381,7 +403,9 @@ struct CtpFeed::Impl final : CtpMdEvents {
         continue;
       }
       std::lock_guard<std::mutex> lock(instrument_mutex_);
-      instrument_names_[raw.data.symbol] = *name;
+      InstrumentInfo& info = instrument_info_[raw.data.symbol];
+      info.name_utf8 = *name;
+      info.volume_multiple = raw.data.volume_multiple > 0 ? raw.data.volume_multiple : 1;
     }
   }
 
@@ -411,9 +435,6 @@ struct CtpFeed::Impl final : CtpMdEvents {
       stats_.decode_errors.fetch_add(1, std::memory_order_relaxed);
       return;
     }
-    last_action_day_ = data.action_day;
-    last_update_time_ = data.update_time;
-
     // CTP Volume/OpenInterest 是当日累计值，必须做差分；换交易日或重连后的
     // 累计归零不能产生负成交，置 0 并计数，让验收日志能解释跳变。
     std::int64_t volume_delta = 0;
@@ -447,8 +468,13 @@ struct CtpFeed::Impl final : CtpMdEvents {
     tick.instrument_name_utf8 = lookup_instrument_name(data.symbol);
     tick.last_price_raw = *last;
     tick.volume_delta = volume_delta;
-    // price_raw 已是 1e-8 定点，volume_delta 是整数手；乘积即 1e-8 定点成交额。
-    tick.turnover_delta = qft::core::saturated_mul(*last, volume_delta);
+    // CTP Volume 是"手"；成交额 = 价格 × 手数 × 合约乘数。乘数来自
+    // CThostFtdcInstrumentField::VolumeMultiple，未查到时保守取 1。
+    // price_raw 已是 1e-8 定点，饱和乘避免大数溢出。
+    tick.volume_multiple = lookup_volume_multiple(data.symbol);
+    const auto notional_lots = qft::core::saturated_mul(volume_delta, tick.volume_multiple);
+    tick.turnover_delta = qft::core::saturated_mul(*last, notional_lots);
+    tick.open_interest = data.open_interest;
     tick.open_interest_delta = oi_delta;
     if (!ticks_.try_push(tick)) {
       stats_.dropped_ticks.fetch_add(1, std::memory_order_relaxed);
@@ -466,8 +492,14 @@ struct CtpFeed::Impl final : CtpMdEvents {
 
   [[nodiscard]] std::string lookup_instrument_name(std::string_view symbol) const {
     std::lock_guard<std::mutex> lock(instrument_mutex_);
-    const auto it = instrument_names_.find(std::string(symbol));
-    return it == instrument_names_.end() ? std::string{} : it->second;
+    const auto it = instrument_info_.find(std::string(symbol));
+    return it == instrument_info_.end() ? std::string{} : it->second.name_utf8;
+  }
+
+  [[nodiscard]] int lookup_volume_multiple(std::string_view symbol) const noexcept {
+    std::lock_guard<std::mutex> lock(instrument_mutex_);
+    const auto it = instrument_info_.find(std::string(symbol));
+    return it == instrument_info_.end() ? 1 : it->second.volume_multiple;
   }
 
   void publish_snapshot() noexcept {
@@ -501,8 +533,11 @@ struct CtpFeed::Impl final : CtpMdEvents {
   std::atomic<bool> state_dirty_{false};
   SharedStats stats_;
   CtpSessionCalendar calendar_;
+  CtpWallClock wall_clock_;
+  const std::int64_t stale_reconnect_ns_ = 20'000'000'000LL;
   std::atomic<bool> idle_{false};
   std::atomic<std::uint64_t> volume_resets_{0};
+  std::atomic<std::uint64_t> request_errors_{0};
   std::atomic<std::int64_t> started_ns_{0};
   std::atomic<std::int64_t> last_activity_ns_{0};
   std::atomic<std::uint64_t> session_epoch_{0};
@@ -515,7 +550,7 @@ struct CtpFeed::Impl final : CtpMdEvents {
   qft::market::BoundedQueue<CtpTick> ticks_;
   qft::market::BoundedQueue<RawQuote> raw_quotes_;
   qft::market::BoundedQueue<RawInstrument> raw_instruments_;
-  std::unordered_map<std::string, std::string> instrument_names_;
+  std::unordered_map<std::string, InstrumentInfo> instrument_info_;
   mutable std::mutex instrument_mutex_;
   std::unordered_map<std::string, SymbolState> symbol_states_;  // worker 独占
 
@@ -533,8 +568,6 @@ struct CtpFeed::Impl final : CtpMdEvents {
 
   // 以下字段只由 worker 线程读写；回调只能置上面的原子量或队列。
   std::int64_t next_snapshot_ns_ = 0;
-  std::string last_action_day_;
-  std::string last_update_time_;
   bool has_emitted_snapshot_ = false;
   qft::market::MarketSnapshot last_emitted_;
 };
@@ -542,10 +575,12 @@ struct CtpFeed::Impl final : CtpMdEvents {
 CtpFeed::CtpFeed(std::unique_ptr<CtpMdApiAdapter> adapter, CtpLoginConfig config,
                  std::vector<std::string> symbols, int snapshot_hz,
                  std::chrono::milliseconds reconnect_base_delay, std::size_t queue_capacity,
-                 CtpSessionCalendar calendar)
+                 CtpSessionCalendar calendar, CtpWallClock wall_clock,
+                 std::chrono::milliseconds stale_reconnect_after)
     : impl_(std::make_unique<Impl>(std::move(adapter), std::move(config), std::move(symbols),
                                    snapshot_hz, reconnect_base_delay, queue_capacity,
-                                   std::move(calendar))) {}
+                                   std::move(calendar), std::move(wall_clock),
+                                   stale_reconnect_after)) {}
 
 CtpFeed::~CtpFeed() { stop(); }
 
@@ -576,6 +611,8 @@ std::optional<std::string> CtpFeed::instrument_name(std::string_view symbol) con
 }
 
 std::uint64_t CtpFeed::volume_resets() const noexcept { return impl_->volume_resets(); }
+
+std::uint64_t CtpFeed::request_errors() const noexcept { return impl_->request_errors(); }
 
 bool CtpFeed::idle() const noexcept { return impl_->idle(); }
 

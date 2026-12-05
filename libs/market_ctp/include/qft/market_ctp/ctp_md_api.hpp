@@ -21,6 +21,9 @@ class CtpMdEvents {
   virtual void on_ctp_front_disconnected(std::int32_t reason) noexcept = 0;
   virtual void on_ctp_login_succeeded() noexcept = 0;
   virtual void on_ctp_login_failed(std::string_view reason) noexcept = 0;
+  // 非登录请求（ReqQryInstrument/SubscribeMarketData 等）的错误只记数/日志，
+  // 不能走 login_failed，否则查询权限问题会变成每分钟一次的重连风暴。
+  virtual void on_ctp_request_error(int error_id, std::string_view message) noexcept = 0;
   virtual void on_ctp_rtn_instrument(const CtpInstrument& instrument) noexcept = 0;
   virtual void on_ctp_rtn_depth_market_data(const CtpDepthMarketData& data) noexcept = 0;
 };
@@ -33,7 +36,8 @@ class CtpMdApiAdapter {
   // 柜台连上后由工作线程调用；绝不在 SPI 回调里发起 API 调用（避免重入）。
   virtual void login() = 0;
   virtual void subscribe(const std::vector<std::string>& symbols) = 0;
-  virtual void query_instruments() = 0;
+  // 只查订阅合约；空集合不能发全市场 ReqQryInstrument（会淹没有界队列）。
+  virtual void query_instruments(const std::vector<std::string>& symbols) = 0;
   virtual void disconnect() noexcept = 0;
 };
 

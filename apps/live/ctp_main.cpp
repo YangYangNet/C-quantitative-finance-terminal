@@ -73,11 +73,14 @@ class CtpOneMinuteBars {
       current_->high = tick.last_price_raw;
       current_->low = tick.last_price_raw;
       current_->close = tick.last_price_raw;
+      // BarRow::open_interest 是收盘持仓水平，不是分钟持仓变化量。
+      current_->open_interest = tick.open_interest;
       return closed;
     }
     current_->high = std::max(current_->high, tick.last_price_raw);
     current_->low = std::min(current_->low, tick.last_price_raw);
     current_->close = tick.last_price_raw;
+    current_->open_interest = tick.open_interest;  // 最新水平值，delta 只用于监控
     return std::nullopt;
   }
 
@@ -85,7 +88,6 @@ class CtpOneMinuteBars {
     if (!current_) return;
     current_->volume += tick.volume_delta;
     current_->turnover += tick.turnover_delta;
-    current_->open_interest += tick.open_interest_delta;
   }
 
   [[nodiscard]] std::optional<qft::storage::BarRow> finish() {
@@ -112,11 +114,8 @@ class CtpConsoleSink final : public MarketDataSink {
     ticks_->fetch_add(1, std::memory_order_relaxed);
     last_data_ns_.store(wall_now_ns(), std::memory_order_relaxed);
   }
-  void on_snapshot(const MarketSnapshot& snap) noexcept override {
-    if (snap.ts <= last_ts_) return;
-    last_ts_ = snap.ts;
-    std::cout << "snapshot ts=" << snap.ts << " bid=" << snap.bid_price_raw
-              << " ask=" << snap.ask_price_raw << '\n';
+  void on_snapshot(const MarketSnapshot&) noexcept override {
+    // 30Hz 逐条打印会在 30 分钟内刷 5 万行并拖慢主循环；收口只看心跳和最终统计。
   }
 
   [[nodiscard]] std::int64_t last_data_ns() const noexcept {
@@ -126,7 +125,6 @@ class CtpConsoleSink final : public MarketDataSink {
  private:
   std::atomic<std::uint64_t>* ticks_ = nullptr;
   std::atomic<std::int64_t> last_data_ns_{0};
-  std::int64_t last_ts_ = 0;
 };
 
 }  // namespace
@@ -250,7 +248,7 @@ int run_ctp(const QStringList& args) {
               << qft::market::feed_state_name(feed.state()) << " idle=" << feed.idle()
               << " msgs=" << stats.msgs_total << " ticks=" << ticks_seen.load()
               << " bars_written=" << bars_written.load() << " drops=" << stats.dropped_ticks
-              << '\n';
+              << " request_errors=" << feed.request_errors() << '\n';
   });
   heartbeat.start(60'000);
 
@@ -268,6 +266,7 @@ int run_ctp(const QStringList& args) {
             << " timestamp_regressions=" << stats.timestamp_regressions
             << " snapshots=" << stats.snapshots << " ticks=" << ticks_seen.load()
             << " bars_written=" << bars_written.load()
+            << " request_errors=" << feed.request_errors()
             << " state=" << qft::market::feed_state_name(feed.state()) << '\n';
   return rc;
 }

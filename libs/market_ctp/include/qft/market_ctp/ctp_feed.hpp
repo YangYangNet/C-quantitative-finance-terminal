@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstddef>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -19,6 +20,9 @@
 // UI 线程只通过 snapshot()/instrument_name() 读快照，不与行情线程裸共享。
 namespace qft::market_ctp {
 
+// 可注入墙钟，便于离线验证"15:00 静默断线后到 21:00 必须重连"。
+using CtpWallClock = std::function<std::chrono::system_clock::time_point()>;
+
 class CtpFeed final : public qft::market::MarketDataPort {
  public:
   explicit CtpFeed(std::unique_ptr<CtpMdApiAdapter> adapter, CtpLoginConfig config,
@@ -26,7 +30,10 @@ class CtpFeed final : public qft::market::MarketDataPort {
                    std::chrono::milliseconds reconnect_base_delay =
                        std::chrono::milliseconds(1000),
                    std::size_t queue_capacity = 4096,
-                   CtpSessionCalendar calendar = {});
+                   CtpSessionCalendar calendar = {},
+                   CtpWallClock wall_clock = {},
+                   std::chrono::milliseconds stale_reconnect_after =
+                       std::chrono::milliseconds(20000));
   ~CtpFeed() override;
 
   [[nodiscard]] qft::core::Result<void> start() override;
@@ -46,6 +53,9 @@ class CtpFeed final : public qft::market::MarketDataPort {
 
   // 累计量出现负增量（重连/换日后的重置）时的计数，便于验收日志解释差分跳变。
   [[nodiscard]] std::uint64_t volume_resets() const noexcept;
+
+  // 非登录请求（查询/订阅）错误计数；这类错误不进入 Failed/重连路径。
+  [[nodiscard]] std::uint64_t request_errors() const noexcept;
 
   // 当前是否处于正常休市静默（非交易时段）：此状态下不触发 Stale 重连。
   [[nodiscard]] bool idle() const noexcept;

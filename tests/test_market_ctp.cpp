@@ -53,7 +53,11 @@ class FakeAdapter final : public CtpMdApiAdapter {
     subscribe_calls_.fetch_add(1);
   }
 
-  void query_instruments() override { query_calls_.fetch_add(1); }
+  void query_instruments(const std::vector<std::string>& symbols) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    queried_ = symbols;
+    query_calls_.fetch_add(1);
+  }
   void disconnect() noexcept override { disconnect_calls_.fetch_add(1); }
 
   void emit_instrument(const CtpInstrument& instrument) {
@@ -68,6 +72,10 @@ class FakeAdapter final : public CtpMdApiAdapter {
     if (auto* events = events_.load()) events->on_ctp_front_disconnected(8);
   }
 
+  void emit_request_error(int error_id, std::string_view message) {
+    if (auto* events = events_.load()) events->on_ctp_request_error(error_id, message);
+  }
+
   [[nodiscard]] int connect_calls() const { return connect_calls_.load(); }
   [[nodiscard]] int login_calls() const { return login_calls_.load(); }
   [[nodiscard]] int query_calls() const { return query_calls_.load(); }
@@ -75,6 +83,10 @@ class FakeAdapter final : public CtpMdApiAdapter {
   [[nodiscard]] std::vector<std::string> subscribed() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return subscribed_;
+  }
+  [[nodiscard]] std::vector<std::string> queried() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return queried_;
   }
 
  private:
@@ -86,6 +98,7 @@ class FakeAdapter final : public CtpMdApiAdapter {
   std::atomic<int> disconnect_calls_{0};
   mutable std::mutex mutex_;
   std::vector<std::string> subscribed_;
+  std::vector<std::string> queried_;
 };
 
 class CountingSink final : public MarketDataSink {
@@ -146,6 +159,21 @@ CtpDepthMarketData quote(std::string time, std::int64_t volume, std::int64_t ope
   return data;
 }
 
+// MSVC 的 system_clock::duration 是 100ns，不能直接从 nanoseconds 构造。
+std::chrono::system_clock::time_point wall_from_ns(std::int64_t ns) {
+  return std::chrono::system_clock::time_point(
+      std::chrono::duration_cast<std::chrono::system_clock::duration>(
+          std::chrono::nanoseconds{ns}));
+}
+
+// ctp_session_time_ns 把日期时间当 UTC 编；中国墙钟需偏移 +08:00。
+std::chrono::system_clock::time_point wall_tp(std::string_view day,
+                                              std::string_view hhmmss) {
+  const auto ns = qft::market_ctp::ctp_session_time_ns(day, hhmmss, 0).value() -
+                  std::chrono::duration_cast<std::chrono::nanoseconds>(8h).count();
+  return wall_from_ns(ns);
+}
+
 TEST(CtpFeedTest, CumulativeVolumeAndOpenInterestAreDifferenced) {
   auto adapter = std::make_unique<FakeAdapter>();
   auto* raw = adapter.get();
@@ -158,6 +186,7 @@ TEST(CtpFeedTest, CumulativeVolumeAndOpenInterestAreDifferenced) {
            raw->query_calls() >= 1;
   }));
   EXPECT_EQ(raw->subscribed(), std::vector<std::string>({"rb2601"}));
+  EXPECT_EQ(raw->queried(), std::vector<std::string>({"rb2601"}));
 
   raw->emit_quote(quote("21:00:00", 100, 10));
   raw->emit_quote(quote("21:00:01", 150, 12));
@@ -171,6 +200,8 @@ TEST(CtpFeedTest, CumulativeVolumeAndOpenInterestAreDifferenced) {
   EXPECT_EQ(ticks[0].open_interest_delta, 0);
   EXPECT_EQ(ticks[1].open_interest_delta, 2);
   EXPECT_EQ(ticks[2].open_interest_delta, 3);
+  EXPECT_EQ(ticks[0].open_interest, 10);  // 水平值，不是差分
+  EXPECT_EQ(ticks[2].open_interest, 15);
   EXPECT_EQ(ticks[0].base.bid_price_raw, 349'900'000'000LL);
   EXPECT_EQ(ticks[0].base.ask_price_raw, 350'100'000'000LL);
   EXPECT_EQ(ticks[1].last_price_raw, 350'000'000'000LL);
@@ -312,16 +343,75 @@ TEST(CtpSessionCalendarTest, LoadsSessionsFromM1CalendarTable) {
 TEST(CtpFeedTest, NonTradingIdleDoesNotTriggerReconnect) {
   auto adapter = std::make_unique<FakeAdapter>();
   auto* raw = adapter.get();
-  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  std::atomic<std::int64_t> wall_ns{
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          wall_tp("20261207", "15:30:00").time_since_epoch())
+          .count()};
+  const qft::market_ctp::CtpWallClock clock = [&wall_ns] {
+    return wall_from_ns(wall_ns.load());
+  };
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"}, 30, 20ms, 4096, {}, clock,
+               120ms);
   ASSERT_TRUE(feed.start().has_value());
   ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
 
   raw->emit_quote(quote("15:30:00", 100, 10));  // 日盘收盘后的正常静默
   ASSERT_TRUE(wait_until([&] { return feed.idle(); }));
   const auto before = feed.stats().reconnect_count;
-  std::this_thread::sleep_for(150ms);
+  std::this_thread::sleep_for(200ms);
   EXPECT_EQ(feed.stats().reconnect_count, before);
   EXPECT_EQ(feed.state(), FeedState::Subscribed);
+
+  // 回归：最后一条 tick 还是 15:30，但墙钟已经到 21:05 夜盘，必须重连。
+  wall_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    wall_tp("20261207", "21:05:00").time_since_epoch())
+                    .count());
+  ASSERT_TRUE(wait_until([&] { return feed.stats().reconnect_count > before; }));
+  EXPECT_FALSE(feed.idle());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+  feed.stop();
+}
+
+TEST(CtpFeedTest, RequestErrorsDoNotTriggerLoginFailureReconnect) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  const auto before = feed.stats().reconnect_count;
+  raw->emit_request_error(13, "ReqQryInstrument: no permission");
+  ASSERT_TRUE(wait_until([&] { return feed.request_errors() == 1u; }));
+  std::this_thread::sleep_for(120ms);
+  EXPECT_EQ(feed.stats().reconnect_count, before);
+  EXPECT_EQ(feed.state(), FeedState::Subscribed);
+  EXPECT_EQ(feed.stats().decode_errors, 0u);
+  feed.stop();
+}
+
+TEST(CtpFeedTest, OpenInterestLevelAndContractMultiplierAreKept) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  CtpInstrument instrument;
+  instrument.symbol = "rb2601";
+  instrument.exchange = "SHFE";
+  instrument.volume_multiple = 10;  // rb 合约乘数
+  raw->emit_instrument(instrument);
+  ASSERT_TRUE(wait_until([&] { return feed.instrument_name("rb2601").has_value(); }));
+
+  raw->emit_quote(quote("09:00:00", 100, 50));
+  raw->emit_quote(quote("09:00:01", 150, 40));  // 减仓 10 手
+  std::vector<CtpTick> ticks;
+  ASSERT_TRUE(wait_for_ticks(feed, 2, &ticks));
+  EXPECT_EQ(ticks[1].volume_multiple, 10);
+  EXPECT_EQ(ticks[1].open_interest, 40);
+  EXPECT_EQ(ticks[1].open_interest_delta, -10);
+  EXPECT_EQ(ticks[1].turnover_delta, 350'000'000'000LL * 50 * 10);
+  EXPECT_EQ(feed.volume_resets(), 0u);
   feed.stop();
 }
 

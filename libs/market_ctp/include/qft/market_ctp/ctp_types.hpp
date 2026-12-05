@@ -24,6 +24,7 @@ struct CtpInstrument {
   std::string symbol;
   std::string exchange;
   std::string name_gbk;  // CTP 原始 GBK 字节，义项由 gbk_to_utf8 转换
+  int volume_multiple = 0;  // CThostFtdcInstrumentField::VolumeMultiple
 };
 
 struct CtpDepthMarketData {
@@ -47,9 +48,11 @@ struct CtpTick {
   std::string trading_day;
   std::string instrument_name_utf8;
   std::int64_t last_price_raw = 0;   // CTP LastPrice，1e-8 定点；权威成交价
-  std::int64_t volume_delta = 0;
-  std::int64_t turnover_delta = 0;   // last_price_raw * volume_delta，1e-8 定点
-  std::int64_t open_interest_delta = 0;
+  std::int64_t volume_delta = 0;     // 差分成交量（手）
+  int volume_multiple = 1;           // 合约乘数，来自 CTP 合约表
+  std::int64_t turnover_delta = 0;   // 价格 × 手数 × 乘数，1e-8 定点成交额
+  std::int64_t open_interest = 0;    // 当日持仓水平（绝对值），bar 用这个字段
+  std::int64_t open_interest_delta = 0;  // 仅用于减仓监控，不能当水平值累加进 bar
 };
 
 // 用 CTP ActionDay（实际自然日）+ UpdateTime + UpdateMillisec 生成 epoch ns。

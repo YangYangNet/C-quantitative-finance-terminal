@@ -13,7 +13,7 @@ class UnavailableCtpMdApiAdapter final : public CtpMdApiAdapter {
   }
   void login() override {}
   void subscribe(const std::vector<std::string>&) override {}
-  void query_instruments() override {}
+  void query_instruments(const std::vector<std::string>&) override {}
   void disconnect() noexcept override {}
 };
 
