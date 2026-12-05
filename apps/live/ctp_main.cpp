@@ -248,7 +248,8 @@ int run_ctp(const QStringList& args) {
               << qft::market::feed_state_name(feed.state()) << " idle=" << feed.idle()
               << " msgs=" << stats.msgs_total << " ticks=" << ticks_seen.load()
               << " bars_written=" << bars_written.load() << " drops=" << stats.dropped_ticks
-              << " request_errors=" << feed.request_errors() << '\n';
+              << " request_errors=" << feed.request_errors()
+              << " volume_resets=" << feed.volume_resets() << '\n';
   });
   heartbeat.start(60'000);
 
@@ -267,6 +268,9 @@ int run_ctp(const QStringList& args) {
             << " snapshots=" << stats.snapshots << " ticks=" << ticks_seen.load()
             << " bars_written=" << bars_written.load()
             << " request_errors=" << feed.request_errors()
+            << " volume_resets=" << feed.volume_resets()
+            << " idle=" << feed.idle()
+            << " bars_root=" << (std::filesystem::path(bars_root) / "ctp" / "live").string()
             << " state=" << qft::market::feed_state_name(feed.state()) << '\n';
   return rc;
 }
