@@ -1,6 +1,14 @@
 #include <qft/market_ctp_sdk/ctp_sdk_adapter.hpp>
 
+// 厂商头文件是 GBK 编码且带大量未引用形参，项目 /WX 下会把 C4828/C4100
+// 当错误。只在包含点屏蔽，项目自身代码仍保持 /W4 /WX。
+#if defined(_MSC_VER)
+#pragma warning(push, 0)
+#endif
 #include <ThostFtdcMdApi.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -47,7 +55,8 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     }
     disconnect();
     config_ = config;
-    auto* api = CThostFtdcMdApi::CreateFtdMdApi("");
+    // 真实 SDK 的工厂函数名是 CreateFtdcMdApi（不是桩头里的 CreateFtdMdApi）。
+    auto* api = CThostFtdcMdApi::CreateFtdcMdApi("");
     if (!api) {
       return qft::core::Result<void>::fail(qft::core::make_error(
           qft::core::Status::internal_error, "CreateFtdMdApi 失败"));
@@ -69,8 +78,9 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     copy_field(request.BrokerID, sizeof(request.BrokerID), config_.broker_id);
     copy_field(request.UserID, sizeof(request.UserID), config_.user_id);
     copy_field(request.Password, sizeof(request.Password), config_.password);
-    copy_field(request.AppID, sizeof(request.AppID), config_.app_id);
-    copy_field(request.AuthCode, sizeof(request.AuthCode), config_.auth_code);
+    // 真实 CThostFtdcReqUserLoginField 没有 AppID/AuthCode：那是 TraderApi
+    // ReqAuthenticate 的字段。行情会话不发送认证请求，配置里的两项留给
+    // 后续 libs/trade_ctp 使用，避免把交易认证塞进行情登录。
     const int request_id = next_request_id();
     const int result = api->ReqUserLogin(&request, request_id);
     if (result != 0 && events_.load()) {
@@ -89,17 +99,11 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     api->SubscribeMarketData(pointers.data(), static_cast<int>(pointers.size()));
   }
 
-  void query_instruments(const std::vector<std::string>& symbols) override {
-    auto* api = api_.load();
-    if (!api || symbols.empty()) return;
-    // 只查订阅合约：空 InstrumentID 会拉全市场合约表，几千条回调会把 4096
-    // 有界队列打满并污染 dropped_ticks（断线指标）。
-    for (const auto& symbol : symbols) {
-      CThostFtdcQryInstrumentField request{};
-      copy_field(request.InstrumentID, sizeof(request.InstrumentID), symbol);
-      const int request_id = next_request_id();
-      api->ReqQryInstrument(&request, request_id);
-    }
+  void query_instruments(const std::vector<std::string>& /*symbols*/) override {
+    // 真实 CThostFtdcMdApi 没有 ReqQryInstrument/OnRspQryInstrument：合约表
+    // 属于 TraderApi。桩头里的那套查询是测试替身专用的，真适配器不能调用。
+    // 成交额改由 CThostFtdcDepthMarketDataField::Turnover 差分取得，不再依赖
+    // 行情会话查合约乘数。
   }
 
   void disconnect() noexcept override {
@@ -158,6 +162,7 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     data.update_millisec = field.UpdateMillisec;
     data.last_price = field.LastPrice;
     data.volume = static_cast<std::int64_t>(field.Volume);
+    data.turnover = field.Turnover;
     data.open_interest = static_cast<std::int64_t>(field.OpenInterest);
     data.bid_price1 = field.BidPrice1;
     data.ask_price1 = field.AskPrice1;
@@ -178,14 +183,6 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
                         bool) override {
       const bool ok = info == nullptr || info->ErrorID == 0;
       owner_->on_login_result(ok, ok ? std::string_view{} : field_string(info->ErrorMsg));
-    }
-
-    void OnRspQryInstrument(CThostFtdcInstrumentField* instrument, CThostFtdcRspInfoField* info,
-                            int, bool) override {
-      if (info && info->ErrorID != 0) {
-        owner_->on_request_error(info->ErrorID, field_string(info->ErrorMsg));
-      }
-      if (instrument) owner_->on_instrument(*instrument);
     }
 
     void OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* data) override {
