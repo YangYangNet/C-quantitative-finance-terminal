@@ -53,6 +53,9 @@ struct SymbolState {
   std::string trading_day;
   std::int64_t volume = 0;
   std::int64_t open_interest = 0;
+  // 合约乘数缓存：只在建状态/换交易日或合约表回填时取一次，
+  // 避免每笔 tick 都去抢 instrument_mutex_。
+  int volume_multiple = 1;
 };
 
 struct InstrumentInfo {
@@ -406,6 +409,11 @@ struct CtpFeed::Impl final : CtpMdEvents {
       InstrumentInfo& info = instrument_info_[raw.data.symbol];
       info.name_utf8 = *name;
       info.volume_multiple = raw.data.volume_multiple > 0 ? raw.data.volume_multiple : 1;
+      // 合约表在 worker 线程回填，symbol_states_ 也是 worker 独占；
+      // 同步缓存乘数，后续 tick 不再需要查表/加锁。
+      if (auto it = symbol_states_.find(raw.data.symbol); it != symbol_states_.end()) {
+        it->second.volume_multiple = info.volume_multiple;
+      }
     }
   }
 
@@ -445,6 +453,7 @@ struct CtpFeed::Impl final : CtpMdEvents {
       state.trading_day = data.trading_day;
       state.volume = data.volume;
       state.open_interest = data.open_interest;
+      state.volume_multiple = lookup_volume_multiple(data.symbol);
     } else {
       volume_delta = data.volume - state.volume;
       oi_delta = data.open_interest - state.open_interest;
@@ -469,9 +478,10 @@ struct CtpFeed::Impl final : CtpMdEvents {
     tick.last_price_raw = *last;
     tick.volume_delta = volume_delta;
     // CTP Volume 是"手"；成交额 = 价格 × 手数 × 合约乘数。乘数来自
-    // CThostFtdcInstrumentField::VolumeMultiple，未查到时保守取 1。
+    // CThostFtdcInstrumentField::VolumeMultiple，未查到时保守取 1；
+    // 已在 SymbolState 缓存，只有建状态/换交易日/合约表回填时才加锁取一次。
     // price_raw 已是 1e-8 定点，饱和乘避免大数溢出。
-    tick.volume_multiple = lookup_volume_multiple(data.symbol);
+    tick.volume_multiple = state.volume_multiple;
     const auto notional_lots = qft::core::saturated_mul(volume_delta, tick.volume_multiple);
     tick.turnover_delta = qft::core::saturated_mul(*last, notional_lots);
     tick.open_interest = data.open_interest;

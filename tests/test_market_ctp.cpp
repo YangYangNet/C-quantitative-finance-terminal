@@ -415,4 +415,35 @@ TEST(CtpFeedTest, OpenInterestLevelAndContractMultiplierAreKept) {
   feed.stop();
 }
 
+// 合约表可能晚于首批行情到达：首笔按 1 保守取值，回填后缓存必须更新，
+// 且更新只发生在回填时，不在每笔 tick 上争 instrument_mutex_。
+TEST(CtpFeedTest, CachedVolumeMultipleUpdatesWhenInstrumentArrivesLate) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  raw->emit_quote(quote("09:00:00", 100, 100));
+  raw->emit_quote(quote("09:00:01", 150, 100));
+  std::vector<CtpTick> before;
+  ASSERT_TRUE(wait_for_ticks(feed, 2, &before));
+  EXPECT_EQ(before[1].volume_multiple, 1);
+  EXPECT_EQ(before[1].turnover_delta, 350'000'000'000LL * 50);
+
+  CtpInstrument instrument;
+  instrument.symbol = "rb2601";
+  instrument.exchange = "SHFE";
+  instrument.volume_multiple = 10;
+  raw->emit_instrument(instrument);
+  ASSERT_TRUE(wait_until([&] { return feed.instrument_name("rb2601").has_value(); }));
+
+  raw->emit_quote(quote("09:00:02", 210, 100));
+  std::vector<CtpTick> after;
+  ASSERT_TRUE(wait_for_ticks(feed, 1, &after));
+  EXPECT_EQ(after[0].volume_multiple, 10);
+  EXPECT_EQ(after[0].turnover_delta, 350'000'000'000LL * 60 * 10);
+  feed.stop();
+}
+
 }  // namespace
