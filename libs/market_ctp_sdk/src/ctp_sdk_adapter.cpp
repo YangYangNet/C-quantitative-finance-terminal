@@ -15,7 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -56,7 +58,11 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     disconnect();
     config_ = config;
     // 真实 SDK 的工厂函数名是 CreateFtdcMdApi（不是桩头里的 CreateFtdMdApi）。
-    auto* api = CThostFtdcMdApi::CreateFtdcMdApi("");
+    // flow 文件放到系统临时目录，避免 SDK 在工作目录留下 DialogRsp.con 等文件。
+    const auto flow_dir = std::filesystem::temp_directory_path() / "qft-ctp-flow";
+    std::error_code ec;
+    std::filesystem::create_directories(flow_dir, ec);
+    auto* api = CThostFtdcMdApi::CreateFtdcMdApi(flow_dir.string().c_str());
     if (!api) {
       return qft::core::Result<void>::fail(qft::core::make_error(
           qft::core::Status::internal_error, "CreateFtdMdApi 失败"));
