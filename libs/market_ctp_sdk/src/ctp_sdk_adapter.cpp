@@ -1,0 +1,198 @@
+#include <qft/market_ctp_sdk/ctp_sdk_adapter.hpp>
+
+#include <ThostFtdcMdApi.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstring>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace qft::market_ctp_sdk {
+namespace {
+
+using qft::market_ctp::CtpDepthMarketData;
+using qft::market_ctp::CtpInstrument;
+using qft::market_ctp::CtpLoginConfig;
+using qft::market_ctp::CtpMdApiAdapter;
+using qft::market_ctp::CtpMdEvents;
+
+template <std::size_t N>
+std::string field_string(const char (&value)[N]) {
+  std::size_t length = 0;
+  while (length < N && value[length] != '\0') ++length;
+  return std::string(value, length);
+}
+
+void copy_field(char* destination, std::size_t size, const std::string& value) {
+  if (size == 0) return;
+  const auto count = std::min(value.size(), size - 1);
+  std::memcpy(destination, value.data(), count);
+  destination[count] = '\0';
+}
+
+class CtpSdkAdapter final : public CtpMdApiAdapter {
+ public:
+  void set_events(CtpMdEvents* events) noexcept override { events_.store(events); }
+
+  qft::core::Result<void> connect(const CtpLoginConfig& config) override {
+    if (config.front_address.empty()) {
+      return qft::core::Result<void>::fail(qft::core::make_error(
+          qft::core::Status::config_parse_error, "CTP --front 不能为空"));
+    }
+    disconnect();
+    config_ = config;
+    auto* api = CThostFtdcMdApi::CreateFtdMdApi("");
+    if (!api) {
+      return qft::core::Result<void>::fail(qft::core::make_error(
+          qft::core::Status::internal_error, "CreateFtdMdApi 失败"));
+    }
+    auto* spi = new CtpMdSpi(this);
+    api_.store(api);
+    spi_ = spi;
+    api->RegisterSpi(spi);
+    api->RegisterFront(const_cast<char*>(config.front_address.c_str()));
+    api->Init();  // 非阻塞；OnFrontConnected 会由 CTP 线程回调
+    return qft::core::Result<void>::ok();
+  }
+
+  // 由 CtpFeed 工作线程调用，绝不在 SPI 回调里调用 API。
+  void login() override {
+    auto* api = api_.load();
+    if (!api) return;
+    CThostFtdcReqUserLoginField request{};
+    copy_field(request.BrokerID, sizeof(request.BrokerID), config_.broker_id);
+    copy_field(request.UserID, sizeof(request.UserID), config_.user_id);
+    copy_field(request.Password, sizeof(request.Password), config_.password);
+    copy_field(request.AppID, sizeof(request.AppID), config_.app_id);
+    copy_field(request.AuthCode, sizeof(request.AuthCode), config_.auth_code);
+    const int result = api->ReqUserLogin(&request, next_request_id()++);
+    if (result != 0 && events_.load()) {
+      events_.load()->on_ctp_login_failed("ReqUserLogin 发送失败，错误码 " +
+                                          std::to_string(result));
+    }
+  }
+
+  void subscribe(const std::vector<std::string>& symbols) override {
+    auto* api = api_.load();
+    if (!api || symbols.empty()) return;
+    std::vector<std::string> storage(symbols);
+    std::vector<char*> pointers;
+    pointers.reserve(storage.size());
+    for (auto& symbol : storage) pointers.push_back(symbol.data());
+    api->SubscribeMarketData(pointers.data(), static_cast<int>(pointers.size()));
+  }
+
+  void query_instruments() override {
+    auto* api = api_.load();
+    if (!api) return;
+    CThostFtdcQryInstrumentField request{};
+    api->ReqQryInstrument(&request, next_request_id()++);
+  }
+
+  void disconnect() noexcept override {
+    auto* api = api_.exchange(nullptr);
+    if (api) {
+      api->Release();
+      api = nullptr;
+    }
+    delete spi_;
+    spi_ = nullptr;
+  }
+
+  void on_front_connected() noexcept {
+    if (auto* events = events_.load()) events->on_ctp_front_connected();
+  }
+
+  void on_front_disconnected(std::int32_t reason) noexcept {
+    if (auto* events = events_.load()) events->on_ctp_front_disconnected(reason);
+  }
+
+  void on_login_result(bool success, std::string_view message) noexcept {
+    if (auto* events = events_.load()) {
+      if (success) {
+        events->on_ctp_login_succeeded();
+      } else {
+        events->on_ctp_login_failed(message);
+      }
+    }
+  }
+
+  void on_instrument(const CThostFtdcInstrumentField& field) noexcept {
+    CtpInstrument instrument;
+    instrument.symbol = field_string(field.InstrumentID);
+    instrument.exchange = field_string(field.ExchangeID);
+    instrument.name_gbk = field_string(field.InstrumentName);  // CTP 原样 GBK
+    if (auto* events = events_.load()) events->on_ctp_rtn_instrument(instrument);
+  }
+
+  void on_market_data(const CThostFtdcDepthMarketDataField& field) noexcept {
+    CtpDepthMarketData data;
+    data.symbol = field_string(field.InstrumentID);
+    data.action_day = field_string(field.ActionDay);
+    data.trading_day = field_string(field.TradingDay);
+    data.update_time = field_string(field.UpdateTime);
+    data.update_millisec = field.UpdateMillisec;
+    data.last_price = field.LastPrice;
+    data.volume = field.Volume;
+    data.open_interest = field.OpenInterest;
+    data.bid_price1 = field.BidPrice1;
+    data.ask_price1 = field.AskPrice1;
+    data.bid_volume1 = field.BidVolume1;
+    data.ask_volume1 = field.AskVolume1;
+    if (auto* events = events_.load()) events->on_ctp_rtn_depth_market_data(data);
+  }
+
+ private:
+  class CtpMdSpi final : public CThostFtdcMdSpi {
+   public:
+    explicit CtpMdSpi(CtpSdkAdapter* owner) : owner_(owner) {}
+
+    void OnFrontConnected() override { owner_->on_front_connected(); }
+    void OnFrontDisconnected(int reason) override { owner_->on_front_disconnected(reason); }
+
+    void OnRspUserLogin(CThostFtdcRspUserLoginField*, CThostFtdcRspInfoField* info, int,
+                        bool) override {
+      const bool ok = info == nullptr || info->ErrorID == 0;
+      owner_->on_login_result(ok, ok ? std::string_view{} : field_string(info->ErrorMsg));
+    }
+
+    void OnRspQryInstrument(CThostFtdcInstrumentField* instrument, CThostFtdcRspInfoField*,
+                            int, bool) override {
+      if (instrument) owner_->on_instrument(*instrument);
+    }
+
+    void OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* data) override {
+      if (data) owner_->on_market_data(*data);
+    }
+
+    void OnRspError(CThostFtdcRspInfoField* info, int, bool) override {
+      if (info && info->ErrorID != 0) {
+        owner_->on_login_result(false, field_string(info->ErrorMsg));
+      }
+    }
+
+   private:
+    CtpSdkAdapter* owner_ = nullptr;
+  };
+
+  [[nodiscard]] int next_request_id() noexcept {
+    return request_id_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  std::atomic<CtpMdEvents*> events_{nullptr};
+  std::atomic<CThostFtdcMdApi*> api_{nullptr};
+  CtpMdSpi* spi_ = nullptr;  // worker 独占，回调只走 owner_
+  CtpLoginConfig config_;
+  std::atomic<int> request_id_{1};
+};
+
+}  // namespace
+
+std::unique_ptr<CtpMdApiAdapter> make_ctp_sdk_adapter() {
+  return std::make_unique<CtpSdkAdapter>();
+}
+
+}  // namespace qft::market_ctp_sdk
