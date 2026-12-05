@@ -98,6 +98,8 @@ if(TARGET qft_market_ws)
     target_include_directories(qft_live_bridge_tests PRIVATE "${CMAKE_SOURCE_DIR}/apps/desktop")
     target_link_libraries(qft_live_bridge_tests PRIVATE qft_market Qt6::Core GTest::gtest
                           GTest::gtest_main)
+    include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
+    qft_deploy_qt_runtime(qft_live_bridge_tests Core)
     gtest_discover_tests(qft_live_bridge_tests)
 endif()
 
