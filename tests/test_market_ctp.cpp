@@ -1,0 +1,244 @@
+#include <qft/market_ctp/ctp_feed.hpp>
+#include <qft/market_ctp/ctp_md_api.hpp>
+#include <qft/market_ctp/ctp_types.hpp>
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace {
+
+using qft::market::FeedState;
+using qft::market::MarketDataSink;
+using qft::market::MarketSnapshot;
+using qft::market::MarketTick;
+using qft::market_ctp::CtpDepthMarketData;
+using qft::market_ctp::CtpFeed;
+using qft::market_ctp::CtpInstrument;
+using qft::market_ctp::CtpLoginConfig;
+using qft::market_ctp::CtpMdApiAdapter;
+using qft::market_ctp::CtpMdEvents;
+using qft::market_ctp::CtpTick;
+
+class FakeAdapter final : public CtpMdApiAdapter {
+ public:
+  void set_events(CtpMdEvents* events) noexcept override { events_.store(events); }
+
+  qft::core::Result<void> connect(const CtpLoginConfig&) override {
+    connect_calls_.fetch_add(1);
+    if (auto* events = events_.load()) {
+      events->on_ctp_front_connected();
+      events->on_ctp_login_succeeded();
+    }
+    return qft::core::Result<void>::ok();
+  }
+
+  void subscribe(const std::vector<std::string>& symbols) override {
+    std::lock_guard<std::mutex> lock(mutex_);
+    subscribed_ = symbols;
+    subscribe_calls_.fetch_add(1);
+  }
+
+  void query_instruments() override { query_calls_.fetch_add(1); }
+  void disconnect() noexcept override { disconnect_calls_.fetch_add(1); }
+
+  void emit_instrument(const CtpInstrument& instrument) {
+    if (auto* events = events_.load()) events->on_ctp_rtn_instrument(instrument);
+  }
+
+  void emit_quote(const CtpDepthMarketData& data) {
+    if (auto* events = events_.load()) events->on_ctp_rtn_depth_market_data(data);
+  }
+
+  void drop() {
+    if (auto* events = events_.load()) events->on_ctp_front_disconnected(8);
+  }
+
+  [[nodiscard]] int connect_calls() const { return connect_calls_.load(); }
+  [[nodiscard]] int query_calls() const { return query_calls_.load(); }
+  [[nodiscard]] int subscribe_calls() const { return subscribe_calls_.load(); }
+  [[nodiscard]] std::vector<std::string> subscribed() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return subscribed_;
+  }
+
+ private:
+  std::atomic<CtpMdEvents*> events_{nullptr};
+  std::atomic<int> connect_calls_{0};
+  std::atomic<int> query_calls_{0};
+  std::atomic<int> subscribe_calls_{0};
+  std::atomic<int> disconnect_calls_{0};
+  mutable std::mutex mutex_;
+  std::vector<std::string> subscribed_;
+};
+
+class CountingSink final : public MarketDataSink {
+ public:
+  void on_state(FeedState state) noexcept override {
+    last_state_.store(state);
+    state_calls_.fetch_add(1);
+  }
+  void on_tick(const MarketTick&) noexcept override { ticks_.fetch_add(1); }
+  void on_snapshot(const MarketSnapshot&) noexcept override { snapshots_.fetch_add(1); }
+
+  [[nodiscard]] FeedState last_state() const { return last_state_.load(); }
+  [[nodiscard]] std::uint64_t ticks() const { return ticks_.load(); }
+  [[nodiscard]] std::uint64_t snapshots() const { return snapshots_.load(); }
+
+ private:
+  std::atomic<FeedState> last_state_{FeedState::Disconnected};
+  std::atomic<std::uint64_t> state_calls_{0};
+  std::atomic<std::uint64_t> ticks_{0};
+  std::atomic<std::uint64_t> snapshots_{0};
+};
+
+template <class Predicate>
+bool wait_until(Predicate predicate, std::chrono::milliseconds timeout = 2000ms) {
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (predicate()) return true;
+    std::this_thread::sleep_for(2ms);
+  }
+  return predicate();
+}
+
+bool wait_for_ticks(CtpFeed& feed, std::size_t count, std::vector<CtpTick>* out) {
+  if (!wait_until([&] { return feed.ctp_tick_queue().size() >= count; })) return false;
+  out->clear();
+  for (std::size_t i = 0; i < count; ++i) {
+    CtpTick tick;
+    const auto status = feed.ctp_tick_queue().wait_pop_for(0ms, &tick);
+    if (status != qft::market::BoundedQueue<CtpTick>::PopStatus::Value) return false;
+    out->push_back(tick);
+  }
+  return true;
+}
+
+CtpDepthMarketData quote(std::string time, std::int64_t volume, std::int64_t open_interest) {
+  CtpDepthMarketData data;
+  data.symbol = "rb2601";
+  data.trading_day = "20261207";
+  data.update_time = std::move(time);
+  data.last_price = 3500.0;
+  data.volume = volume;
+  data.open_interest = open_interest;
+  data.bid_price1 = 3499.0;
+  data.ask_price1 = 3501.0;
+  data.bid_volume1 = 12;
+  data.ask_volume1 = 18;
+  return data;
+}
+
+TEST(CtpFeedTest, CumulativeVolumeAndOpenInterestAreDifferenced) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"}, 30, 20ms);
+  CountingSink sink;
+  feed.set_sink(&sink);
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] {
+    return feed.state() == FeedState::Subscribed && raw->subscribe_calls() == 1 &&
+           raw->query_calls() >= 1;
+  }));
+  EXPECT_EQ(raw->subscribed(), std::vector<std::string>({"rb2601"}));
+
+  raw->emit_quote(quote("21:00:00", 100, 10));
+  raw->emit_quote(quote("21:00:01", 150, 12));
+  raw->emit_quote(quote("21:00:02", 180, 15));
+
+  std::vector<CtpTick> ticks;
+  ASSERT_TRUE(wait_for_ticks(feed, 3, &ticks));
+  EXPECT_EQ(ticks[0].volume_delta, 0);
+  EXPECT_EQ(ticks[1].volume_delta, 50);
+  EXPECT_EQ(ticks[2].volume_delta, 30);
+  EXPECT_EQ(ticks[0].open_interest_delta, 0);
+  EXPECT_EQ(ticks[1].open_interest_delta, 2);
+  EXPECT_EQ(ticks[2].open_interest_delta, 3);
+  EXPECT_EQ(ticks[0].base.bid_price_raw, 349'900'000'000LL);
+  EXPECT_EQ(ticks[0].base.ask_price_raw, 350'100'000'000LL);
+  EXPECT_EQ(ticks[1].base.ts - ticks[0].base.ts, 1'000'000'000LL);
+  EXPECT_EQ(feed.volume_resets(), 0u);
+  EXPECT_EQ(feed.stats().decode_errors, 0u);
+  EXPECT_LE(feed.stats().snapshots, feed.stats().msgs_total);
+  EXPECT_EQ(feed.stats().msgs_total, 3u);
+  feed.stop();
+}
+
+TEST(CtpFeedTest, NightSessionKeepsTradingDayAndConvertsGbkName) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  feed.set_sink(nullptr);
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  CtpInstrument instrument;
+  instrument.symbol = "rb2601";
+  instrument.exchange = "SHFE";
+  instrument.name_gbk = std::string("\xC2\xDD\xCE\xC6\xB8\xD6") + "2601";
+  raw->emit_instrument(instrument);
+  ASSERT_TRUE(wait_until([&] { return feed.instrument_name("rb2601").has_value(); }));
+  EXPECT_EQ(feed.instrument_name("rb2601").value(), "螺纹钢2601");
+
+  // 21:00 夜盘：TradingDay 是下一工作日，直接沿用 CTP 字段，不自行推算自然日。
+  auto data = quote("21:00:00", 100, 10);
+  data.trading_day = "20261208";
+  raw->emit_quote(data);
+  std::vector<CtpTick> ticks;
+  ASSERT_TRUE(wait_for_ticks(feed, 1, &ticks));
+  EXPECT_EQ(ticks[0].trading_day, "20261208");
+  EXPECT_EQ(ticks[0].base.ts,
+            qft::market_ctp::ctp_session_time_ns("20261208", "21:00:00", 0).value());
+  EXPECT_EQ(ticks[0].instrument_name_utf8, "螺纹钢2601");
+  feed.stop();
+}
+
+TEST(CtpFeedTest, DisconnectBackfillsInstrumentsAndResetsVolumeBaseline) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"}, 30, 20ms);
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  CtpInstrument instrument;
+  instrument.symbol = "rb2601";
+  instrument.name_gbk = std::string("\xC2\xDD\xCE\xC6\xB8\xD6") + "2601";
+  raw->emit_instrument(instrument);
+  ASSERT_TRUE(wait_until([&] { return feed.instrument_name("rb2601").has_value(); }));
+
+  raw->emit_quote(quote("21:00:00", 100, 10));
+  std::vector<CtpTick> ticks;
+  ASSERT_TRUE(wait_for_ticks(feed, 1, &ticks));
+
+  raw->drop();
+  // state 由回调原子量立刻可见，但合约表清理由 worker 完成；等两者都收敛再断言。
+  ASSERT_TRUE(wait_until([&] {
+    return feed.state() == FeedState::Disconnected &&
+           !feed.instrument_name("rb2601").has_value();
+  }));
+  ASSERT_TRUE(wait_until([&] {
+    return raw->connect_calls() >= 2 && feed.state() == FeedState::Subscribed;
+  }));
+  EXPECT_GE(feed.stats().reconnect_count, 1u);
+
+  raw->emit_instrument(instrument);
+  ASSERT_TRUE(wait_until([&] { return feed.instrument_name("rb2601").has_value(); }));
+  raw->emit_quote(quote("21:01:00", 300, 40));
+  raw->emit_quote(quote("21:01:01", 320, 43));
+  ASSERT_TRUE(wait_for_ticks(feed, 2, &ticks));
+  EXPECT_EQ(ticks[0].volume_delta, 0);   // 重连后首帧只重建基线
+  EXPECT_EQ(ticks[1].volume_delta, 20);  // 不把旧累计量当成负成交
+  EXPECT_EQ(feed.volume_resets(), 0u);
+  feed.stop();
+}
+
+}  // namespace

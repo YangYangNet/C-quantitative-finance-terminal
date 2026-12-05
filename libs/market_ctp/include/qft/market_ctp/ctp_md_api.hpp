@@ -1,0 +1,40 @@
+#pragma once
+
+#include <qft/core/result.hpp>
+#include <qft/market_ctp/ctp_types.hpp>
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+// 厂商 API 适配面：CtpFeed 只依赖这个接口，不直接 include thostmduserapi.h。
+// 真实适配器由持有 CTP SDK 的一层实现；未注入时用 make_unavailable_... 占位，
+// start() 会明确失败而不是静默假装已连接。
+namespace qft::market_ctp {
+
+class CtpMdEvents {
+ public:
+  virtual ~CtpMdEvents() = default;
+  virtual void on_ctp_front_connected() noexcept = 0;
+  virtual void on_ctp_front_disconnected(std::int32_t reason) noexcept = 0;
+  virtual void on_ctp_login_succeeded() noexcept = 0;
+  virtual void on_ctp_login_failed(std::string_view reason) noexcept = 0;
+  virtual void on_ctp_rtn_instrument(const CtpInstrument& instrument) noexcept = 0;
+  virtual void on_ctp_rtn_depth_market_data(const CtpDepthMarketData& data) noexcept = 0;
+};
+
+class CtpMdApiAdapter {
+ public:
+  virtual ~CtpMdApiAdapter() = default;
+  virtual void set_events(CtpMdEvents* events) noexcept = 0;
+  [[nodiscard]] virtual qft::core::Result<void> connect(const CtpLoginConfig& config) = 0;
+  virtual void subscribe(const std::vector<std::string>& symbols) = 0;
+  virtual void query_instruments() = 0;
+  virtual void disconnect() noexcept = 0;
+};
+
+[[nodiscard]] std::unique_ptr<CtpMdApiAdapter> make_unavailable_ctp_md_api_adapter();
+
+}  // namespace qft::market_ctp
