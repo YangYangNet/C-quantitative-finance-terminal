@@ -558,7 +558,25 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 **决策**：新增 `libs/trade_ctp`（`qft_trade_ctp`），只依赖 `qft_domain + qft_core`，**只做三件事**：① `to_input_order` 把订单意图翻译成 CTP 报单字段（合约代码必须由 `InstrumentRegistry` 提供，禁止用内部 `InstrumentId` 冒充）；② `OrderBinding` 维护 `OrderRef ↔ OrderId/ClientOrderId/OrderSysID` 映射，支持从柜台回报重绑定，并用 `seen_trade_ids` 把增量成交累加成累计量；③ `ReportTranslator` 把回报翻译成 `Ack/AckFill/Reject/Canceled/Fill` 事件并按 `(OrderRef,状态,累计量,提交状态)` 与 `TradeID` 双层去重。**适配器不调用 `apply_event`、不实现状态机**，事件交给 OMS 投影。核心不 include 厂商头，用中性字段结构承载，离线可单测。
 
-**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。真实 `ThostFtdcTraderApi` 会话（登录/结算单确认/发单/回调注册）属于 IO 层，尚未落地，不得把本模块称为"已接通实盘 CTP"；在此之前不宣称 M5 交易侧完成。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责。
+**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。可选 IO 层 `libs/trade_ctp_sdk` 已实现 `ThostFtdcTraderApi` 包装（登录、结算单确认、发单、`OnRtnOrder`/`OnRtnTrade`/`OnRspOrderInsert`/`OnErrRtnOrderInsert` → `ReportTranslator`），但本机 SDK 只有行情库、缺 `thosttraderapi_se.lib`，目标默认 OFF 且未链接；**真实 SimNow 联调尚未进行**，不得称作"已接通实盘 CTP"。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责。
+
+**已知限制（P2，v1.0 前处理）**：`OrderBinding` 目前用 `OrderRef` 单键，CTP 只在会话内保证它唯一，断线重连换 session 后重号会命中旧绑定；`find_by_sys_id` 为线性扫描（成交回报 O(n)）。接真实会话层后改用 `(TradingDay, FrontID, SessionID, OrderRef)` 复合键并建 `OrderSysID` 索引，在此之前不得把重绑定表当作跨会话权威。
+
+---
+
+## ADR-031：协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：`to_input_order` 初版把 `OrderPriceType`、`CombOffsetFlag`、`TimeCondition/VolumeCondition` 和 `ContingentCondition` 写成魔法字符，实际值全部错位：限价单按市价报出、平今被当强平、`Day` 按 GFS 有效、FOK 语义丢失、止损单退化为普通限价。业务单测只验"字段非空"，无法发现协议常量抄反。风控同样漏掉合约乘数：rb=10、i=100，按 `价×手数` 会把风险敞口低估 10~100 倍。恢复比对只查"快照有、事件无"，事件多出的订单会静默重建且不参与比对。
+
+**决策**：
+1. 在 `ctp_fields.hpp` 建唯一常量表 `ctp_const`，逐条标注 `ThostFtdcUserApiDataType.h` 来源；翻译层只引用名字。`TradeCtpProtocolGolden` 逐条对拍。**以官方头文件为准**：`LimitPrice='2'`、`AnyPrice='1'`、`CloseToday='3'`、`CloseYesterday='4'`（`ForceClose='2'`），`IOC='1'`、`GFD='3'`（`'2'` 是 GFS）、`GTC='5'`，FOK = `IOC('1') + CV('3')`，`LastPriceGreaterThanStopPrice='5'`、`LastPriceLesserThanStopPrice='7'`（`'6'` 是 GreaterEqual），`Speculation='1'`、`Hedge='3'`。
+2. `Offset::Auto` 是"平今优先还是平昨优先"的业务决策，无协议值：`offset_flag_of` 返回 `nullopt`，`to_input_order` 返回 `Result` 错误，由 OMS 按持仓拆分后再翻译。Stop/StopLimit 必须带有效止损价与触发条件，否则报错。
+3. 风控名义金额统一为 **价 × 手数 × 合约乘数**。乘数由 `RiskRequest::qty_multiplier` 从合约表带入（默认 1 只对无乘数品种正确），两级乘法各自判溢出，拒单原因写出带乘数后的金额。
+4. `recover_orders` 双向比对：既查"快照有、事件无"，也查"事件有、快照无"；任一不符累计 `inconsistent_recovery` 并拒绝启动。
+
+**后果**：协议语义由 golden 测试守住，常量再写反会被逐条断言抓住；风控阈值不再随品种乘数失真。新增依赖：`RiskRequest` 调用方必须提供正确乘数，否则默认 1 仍可能低估——上线前须用合约表覆盖校验。真实 CTP 联调仍需 SimNow 权限恢复后按开/平今/平昨逐项验。
 
 ---
 
@@ -596,6 +614,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 028 | 订单审计落在 SQLite 事务表，恢复不一致即拒绝启动 | Accepted |
 | 029 | 事前风控是纯函数，拒单原因由调用方入审计 | Accepted |
 | 030 | 交易 CTP 适配器只做翻译、重绑定与回报去重 | Accepted |
+| 031 | 协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查 | Accepted |
 
 ---
 
