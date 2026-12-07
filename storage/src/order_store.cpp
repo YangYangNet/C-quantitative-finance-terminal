@@ -581,6 +581,14 @@ Result<RecoveryResult> recover_orders(const OrderStore& store, const SeedFactory
       report(ref, "updated_ts_ns", std::to_string(row.updated_ts_ns), std::to_string(updated_ns));
     }
   }
+  // 反向也要查：事件表多出的订单会凭空回放出一张账本，若快照缺行且无人报错，
+  // 等于审计表少写一行也照常启动，后续对账失去参照。
+  for (const auto& [ref, restored] : result.orders) {
+    (void)restored;
+    if (snapshot_by_ref.find(ref) == snapshot_by_ref.end()) {
+      report(ref, "orders 快照无但事件有", "存在快照行", "无快照行");
+    }
+  }
   return Result<RecoveryResult>::ok(std::move(result));
 }
 

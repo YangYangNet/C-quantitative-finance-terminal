@@ -32,6 +32,7 @@ enum class RiskRule : std::uint8_t {
   InsufficientAvailable,
   NoValidPrice,
   SelfTradeRisk,
+  InvalidQtyMultiplier,
 };
 
 [[nodiscard]] std::string_view risk_rule_name(RiskRule rule) noexcept;
@@ -75,6 +76,9 @@ struct RiskRequest {
   Offset offset{Offset::Auto};
   OrderType type{OrderType::Limit};
   Qty qty{0};
+  // 合约乘数：rb=10、i=100 等，必须由调用方从合约表带入（默认 1 只对现货/无乘数品种正确）。
+  // 名义金额 = 有效价 × 手数 × 乘数；漏乘会把螺纹/铁矿的风控阈值放大 10~100 倍。
+  std::int64_t qty_multiplier{1};
   Price price{};      // 限价（市价单可留 0）
   Price stop_price{}; // 止损价（Stop/StopLimit 用）
 };
@@ -90,8 +94,9 @@ struct Reject {
 using RiskDecision = std::variant<Allow, Reject>;
 
 // 纯前置检查：按固定顺序短路，第一条命中即返回，保证同样输入原因稳定。
-// 名义金额 = price × qty；市价单用 account.last_price 估算（行情无效则拒绝，
-// 因为无法做价格保护）。金额比较一律走 core 的定点运算，不引入 double。
+// 名义金额 = price × qty × qty_multiplier（合约乘数由调用方从合约表带入）；
+// 市价单用 account.last_price 估算（行情无效则拒绝，因为无法做价格保护）。
+// 金额比较一律走 core 的定点运算，不引入 double。
 [[nodiscard]] RiskDecision check(const RiskRequest& request,
                                  const AccountSnapshot& account,
                                  const RiskLimits& limits = {});

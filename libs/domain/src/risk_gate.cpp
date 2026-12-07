@@ -44,6 +44,7 @@ std::string_view risk_rule_name(RiskRule rule) noexcept {
     case RiskRule::InsufficientAvailable: return "insufficient_available";
     case RiskRule::NoValidPrice: return "no_valid_price";
     case RiskRule::SelfTradeRisk: return "self_trade_risk";
+    case RiskRule::InvalidQtyMultiplier: return "invalid_qty_multiplier";
   }
   return "unknown";
 }
@@ -95,11 +96,21 @@ RiskDecision check(const RiskRequest& request, const AccountSnapshot& account,
     }
   }
 
-  // 名义金额溢出时按超限处理：饱和值本身就是错的，不能拿它做风控判定。
+  if (request.qty_multiplier <= 0) {
+    return reject(RiskRule::InvalidQtyMultiplier,
+                  "合约乘数 " + std::to_string(request.qty_multiplier) + " 无效，拒绝下单");
+  }
+  // 名义金额 = 价 × 手数 × 合约乘数。两级乘法都要单独判溢出：
+  // 饱和值本身就是错的，不能拿它做风控判定（rb=10，i=100，漏乘会严重低估风险）。
   if (mul_overflows(effective.v.raw(), request.qty.v)) {
     return reject(RiskRule::NotionalTooLarge, "名义金额乘法溢出，拒绝下单");
   }
-  const Money notional = effective * request.qty;
+  const std::int64_t price_times_qty = effective.v.raw() * request.qty.v;
+  if (mul_overflows(price_times_qty, request.qty_multiplier)) {
+    return reject(RiskRule::NotionalTooLarge, "名义金额乘合约乘数溢出，拒绝下单");
+  }
+  const Money notional =
+      qft::core::money_from_raw(price_times_qty * request.qty_multiplier);
   if (exceeds_by_bps(notional.v, account.equity.v, limits.max_notional_equity_bps)) {
     return reject(RiskRule::NotionalTooLarge,
                   "单笔名义金额 " + qft::core::to_string(notional, 2) + " 超过权益 " +

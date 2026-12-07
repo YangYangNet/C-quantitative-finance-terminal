@@ -530,6 +530,39 @@ TEST(SimTradeAcceptance, BPrime_EmptyOmsRecoversFromSqliteAndRejectsCorruptedSna
   EXPECT_TRUE(reported_filled) << "恢复报告里没有指出不一致字段: " << join_problems(bad->problems);
 }
 
+TEST(SimTradeRecovery, DetectsEventsWithoutSnapshotRow) {
+  // 反向不一致：事件表有订单、orders 快照缺行。上一版只查“快照有、事件无”，
+  // 这种账本会凭空重建并且不参与逐字段比对，审计表少写一行也无人发现。
+  TempDb db;
+  auto opened = OrderStore::open(db.path);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message;
+  OrderStore store = std::move(*opened);
+
+  const OrderId ref = 8801;
+  const Timestamp ts = std::chrono::time_point_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now());
+  Order seed = make_order(ref, ClientOrderId{"orphan-1"}, InstrumentId{1}, Side::Buy,
+                          Offset::Open, qft::domain::OrderType::Limit, Qty{2},
+                          Price{Decimal::from_raw(3500 * Decimal::kScale)}, ts);
+  const OrderEvent ev{1, ref, ts, qft::domain::SubmitEvent{}};
+  auto written = store.write_batch({ev}, {});
+  ASSERT_TRUE(written.has_value()) << written.error().message;
+
+  const auto seed_factory = [&](OrderId, std::string_view, std::string_view) {
+    return qft::core::Result<Order>::ok(seed);
+  };
+  auto recovered = recover_orders(store, seed_factory);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message;
+  EXPECT_GT(recovered->inconsistent_recovery, 0U);
+  EXPECT_FALSE(recovered->ok());
+  const bool reported =
+      std::any_of(recovered->problems.begin(), recovered->problems.end(),
+                  [](const std::string& problem) {
+                    return problem.find("快照无但事件有") != std::string::npos;
+                  });
+  EXPECT_TRUE(reported) << "没有报告事件有而快照缺失的订单: " << join_problems(recovered->problems);
+}
+
 // 风控是纯函数，不写 IO；调用方 OMS 收到 Reject 后投递 RejectEvent，
 // 才能把"为什么没发"写进 order_events 并在重启后复原。
 TEST(RiskGateAudit, RejectReasonSurvivesAuditReplay) {

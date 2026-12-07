@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <string>
 #include <string_view>
 
 namespace rg = qft::domain::risk_gate;
@@ -198,10 +199,37 @@ TEST(RiskGate, EveryRuleHasStableName) {
       rg::RiskRule::MaxQtyExceeded,       rg::RiskRule::OrderRateExceeded,
       rg::RiskRule::DuplicateClientOrderId, rg::RiskRule::OutsideTradingSession,
       rg::RiskRule::InsufficientAvailable, rg::RiskRule::NoValidPrice,
-      rg::RiskRule::SelfTradeRisk,
+      rg::RiskRule::SelfTradeRisk,        rg::RiskRule::InvalidQtyMultiplier,
   };
   for (rg::RiskRule rule : rules) {
     EXPECT_FALSE(rg::risk_rule_name(rule).empty());
   }
   EXPECT_EQ(rg::risk_rule_name(rg::RiskRule::None), std::string_view{"none"});
+}
+
+TEST(RiskGate, NotionalIncludesContractMultiplier) {
+  // rb 合约乘数 10：价 3500 × 10 手 × 10 = 350000。权益 200000 时
+  // 20% 阈值是 40000：漏乘（35000）会放行，带乘数（350000）必须拒。
+  auto account = healthy_account();
+  account.equity = money_from_raw(200000 * kScale);
+  account.available = money_from_raw(200000 * kScale);
+  account.last_price = price_from_raw(3500 * kScale);
+
+  auto request = normal_request();
+  request.price = price_from_raw(3500 * kScale);
+  request.qty = Qty{10};
+  EXPECT_TRUE(rg::is_allowed(rg::check(request, account)))
+      << "乘数为 1 时 35000 < 40000，应放行";
+
+  request.qty_multiplier = 10;
+  const auto decision = rg::check(request, account);
+  expect_rule(decision, rg::RiskRule::NotionalTooLarge);
+  EXPECT_NE(rg::rejected(decision)->reason.find("350000"), std::string::npos)
+      << "拒单原因必须写出带乘数后的名义金额，便于事后审计";
+}
+
+TEST(RiskGate, InvalidContractMultiplierIsRejected) {
+  auto request = normal_request();
+  request.qty_multiplier = 0;
+  expect_rule(rg::check(request, healthy_account()), rg::RiskRule::InvalidQtyMultiplier);
 }
