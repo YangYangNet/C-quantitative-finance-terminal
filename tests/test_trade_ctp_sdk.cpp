@@ -347,6 +347,26 @@ TEST(TradeCtpSdkSession, DisconnectClearsReadyAndRelogin) {
   qft::ctp_stub::reset();
 }
 
+TEST(TradeCtpSdkSession, LoginCredentialFailureDoesNotRetry) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_login_fail(true);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); },
+                                [&](const sdk::SessionStatus& s) { rec.status(s); }};
+
+  EXPECT_FALSE(adapter.start(1500));
+  // 桩回调与工作线程是异步的：等 Failed 状态真正到达再断言，避免固定超时抖动。
+  ASSERT_TRUE(rec.wait([&] {
+    return std::any_of(rec.statuses.begin(), rec.statuses.end(), [](const sdk::SessionStatus& s) {
+      return s.state == sdk::SessionState::Failed;
+    });
+  }, 3000));
+  EXPECT_EQ(adapter.reconnect_attempts(), 0U)
+      << "密码/权限错误是永久失败，自动重走认证链会耗光柜台锁定次数";
+  qft::ctp_stub::reset();
+}
+
 TEST(TradeCtpStubStrict, RejectsLoginBeforeAuthenticate) {
   qft::ctp_stub::reset();
   CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi("");

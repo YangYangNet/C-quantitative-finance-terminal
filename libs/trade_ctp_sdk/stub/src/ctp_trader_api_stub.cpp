@@ -15,6 +15,7 @@ namespace {
 std::atomic<bool> g_auto_fill{false};
 std::atomic<int> g_disconnect_after_ready_ms{0};
 std::atomic<int> g_insert_scenario{0};  // InsertScenario
+std::atomic<bool> g_login_fail{false};
 
 // 桩按官方 6.7.11 的回调顺序与字段语义校验请求：常量抄反（例如撤单
 // ActionFlag 写成 '3'）或跳过认证直接登录，都会收到非零错误应答。
@@ -396,8 +397,15 @@ class StubTraderApi final : public CThostFtdcTraderApi {
           rsp.FrontID = 1;
           rsp.SessionID = 42;
           CThostFtdcRspInfoField info{};
-          logged_in_.store(true, std::memory_order_release);
-          deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspUserLogin(&rsp, &info, id, true); });
+          if (g_login_fail.load(std::memory_order_relaxed)) {
+            info = error_info(kProtocolOrderError, "CTP:不合法的登录");
+            deliver([&](CThostFtdcTraderSpi* spi) {
+              spi->OnRspUserLogin(nullptr, &info, id, true);
+            });
+          } else {
+            logged_in_.store(true, std::memory_order_release);
+            deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspUserLogin(&rsp, &info, id, true); });
+          }
           login_answered_ = true;
           continue;
         }
@@ -611,10 +619,15 @@ void set_insert_scenario(InsertScenario scenario) noexcept {
   g_insert_scenario.store(static_cast<int>(scenario), std::memory_order_relaxed);
 }
 
+void set_login_fail(bool fail) noexcept {
+  g_login_fail.store(fail, std::memory_order_relaxed);
+}
+
 void reset() noexcept {
   g_auto_fill.store(false, std::memory_order_relaxed);
   g_disconnect_after_ready_ms.store(0, std::memory_order_relaxed);
   g_insert_scenario.store(static_cast<int>(InsertScenario::Normal), std::memory_order_relaxed);
+  g_login_fail.store(false, std::memory_order_relaxed);
 }
 
 }  // namespace qft::ctp_stub

@@ -11,6 +11,9 @@ enum class InsertScenario : int { Normal = 0, Reject = 1, PartialFill = 2 };
 void set_auto_fill(bool enabled) noexcept;
 void set_disconnect_after_ready_ms(int delay_ms) noexcept;
 void set_insert_scenario(InsertScenario scenario) noexcept;
+// 注入柜台拒绝登录（模拟密码错/账号不活跃）。用于验证 SDK 不会自动重试，
+// 否则一次运行会耗光柜台的"连续输错 N 次锁定"余额。
+void set_login_fail(bool fail) noexcept;
 void reset() noexcept;
 
 }  // namespace qft::ctp_stub

@@ -189,6 +189,9 @@ struct TraderSdkAdapter::Impl final {
       lock.unlock();
 
       if (!front_connected_.load(std::memory_order_acquire)) continue;
+      // 凭证/权限类失败是永久错误：柜台按次累计锁定计数，自动重走认证链
+      // 只会在一次进程运行里把剩余次数耗光。必须由调用方换凭据后重启。
+      if (auth_fatal_.load(std::memory_order_acquire)) continue;
       const std::int64_t now = steady_ms();
       if (now < retry_at_ms_.load(std::memory_order_acquire)) continue;
       if (ready_.load(std::memory_order_acquire)) continue;
@@ -370,8 +373,11 @@ struct TraderSdkAdapter::Impl final {
                 int request_id) noexcept {
     if (request_id != login_req_id_.load(std::memory_order_acquire)) return;
     if (!success || login == nullptr) {
-      reset_session_chain();
-      schedule_backoff();
+      // 不 reset_session_chain()/schedule_backoff()：密码错误、账号不活跃等
+      // 柜台拒绝是永久失败，重发登录只会消耗"连续输错 N 次锁定"的余额。
+      // 置永久失败并停发请求，让调用方拿到 Failed 后换凭据重启进程。
+      auth_fatal_.store(true, std::memory_order_release);
+      set_ready(false);
       publish(SessionState::Failed, "用户登录失败：" + std::string{message}, 0);
       return;
     }
@@ -776,6 +782,7 @@ struct TraderSdkAdapter::Impl final {
   std::atomic<bool> need_auth_{false};
   std::atomic<bool> need_login_{false};
   std::atomic<bool> need_settle_{false};
+  std::atomic<bool> auth_fatal_{false};  // 凭证/权限类永久失败，进程内不再重试
   std::atomic<int> auth_req_id_{-1};
   std::atomic<int> login_req_id_{-1};
   std::atomic<int> settle_req_id_{-1};
