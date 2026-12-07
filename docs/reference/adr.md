@@ -615,9 +615,9 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 **背景**：ADR-033 用 `unpriced_filled = max(0, filled - cumulative)` 从累计量反推未定价段。重启后 `ReqQryTrade` 把历史成交按 cum=1/2/3 再推一遍，而快照已有 `filled=3, avg=3550, unpriced=0`：T1(cum=1) 的反推把定价进度撑回 1，T2(cum=2) 只补 1 手，均价依次漂到 3575/3566。只在"部分成交 + 重启"这种真实场景出现，且 PnL 跟着错。
 
-**决策**：`Order` 改用 `priced_qty`（已计入均价的手数，单调不减）。成交事件只给 `(priced_qty, cumulative]` 这一段补价，`new_priced = min(filled, priced_qty + delta)`；`cumulative <= priced_qty` 的旧回报整段忽略，不推进 `filled`、不重算均价。零价 `AckFill` 仍只推进 `filled`。`orders` 快照列改为 `priced_qty`：旧库一次性迁移为 `filled - unpriced_filled`（更老的库无该列则按 `filled`），恢复双向比对新列。新增 `DomainOrder.RestartReplayKeepsAveragePrice`：快照 → 回放旧成交 → 均价与定价量不变，再下一笔真新成交按增量补价。
+**决策**：`Order` 改用 `priced_qty`（已计入均价的手数，单调不减）。成交事件只给 `(priced_qty, cumulative]` 这一段补价，`new_priced = min(filled, cumulative)`（补价前已先把 `filled` 推到 `cumulative`）；`cumulative <= priced_qty` 的旧回报整段忽略，不推进 `filled`、不重算均价。零价 `AckFill` 仍只推进 `filled`。`orders` 快照列改为 `priced_qty`：旧库一次性迁移为 `filled - unpriced_filled`（更老的库无该列则按 `filled`），恢复双向比对新列。旧列 `unpriced_filled` 已废弃，仅为迁移读取保留，后续版本可 DROP。新增 `DomainOrder.RestartReplayKeepsAveragePrice`：快照 → 回放旧成交 → 均价与定价量不变，再下一笔真新成交按增量补价。
 
-**后果**：重启回放/查成交对账不会因重复的历史成交漂移均价；定价进度不再是可从累计量反推的派生值。仍未做 SimNow 实盘四步联调，合 main 前必须先过 `feat/m5-ctp` 再 `feat/m5-trade`。
+**后果**：重启回放/查成交对账不会因重复的历史成交漂移均价；定价进度不再是可从累计量反推的派生值。被旧 bug 撑大过 `unpriced_filled` 的库迁移后会得到偏小的 `priced_qty`，首次恢复的快照/事件双向比对会报 `inconsistent_recovery` 并拒绝启动——这是有意的失败模式，不是误报，不得靠放宽比对绕过；正确处置是按 `order_events` 重建快照。仍未做 SimNow 实盘四步联调，合 main 前必须先过 `feat/m5-ctp` 再 `feat/m5-trade`。
 
 ---
 

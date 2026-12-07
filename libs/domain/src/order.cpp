@@ -241,8 +241,7 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
         if (cumulative > order.filled.v) order.filled = Qty{cumulative};
         // 只给 (priced, cumulative] 这一段补价；min 防止任何路径把定价进度
         // 推过已确认的成交量。均价分母是新的定价手数，不是 filled。
-        const std::int64_t new_priced =
-            std::min(order.filled.v, priced + (cumulative - priced));
+        const std::int64_t new_priced = std::min(order.filled.v, cumulative);
         const std::int64_t delta = new_priced - priced;
         if (delta > 0) {
           // Price 是 1e-8 定点、Qty 是整数手数：price_raw × 手数仍是 1e-8 定点金额，
