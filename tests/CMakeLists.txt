@@ -36,6 +36,75 @@ gtest_discover_tests(qft_simtrade_tests)
 # 交易 CTP 适配器核心：纯翻译/重绑定/去重，不链接厂商 SDK。
 add_executable(qft_trade_ctp_tests test_trade_ctp.cpp)
 target_link_libraries(qft_trade_ctp_tests PRIVATE qft_trade_ctp GTest::gtest GTest::gtest_main)
+
+# 可选交叉校验：给出官方 6.7.11 头文件目录时，golden 单测直接对照 #define。
+# 不提供时只跑仓库内的逐条 golden（仍然会校验 ActionFlag/SubmitStatus 全表）。
+set(QFT_CTP_HEADER_DIR "$ENV{QFT_CTP_HEADER_DIR}" CACHE PATH
+    "官方 CTP 6.7.11 include 目录，用于协议常量交叉校验（也可设同名环境变量）")
+set(_ctp_header "${QFT_CTP_HEADER_DIR}/ThostFtdcUserApiDataType.h")
+if(QFT_CTP_HEADER_DIR AND EXISTS "${_ctp_header}")
+  set(_ctp_golden_macros
+      THOST_FTDC_D_Buy THOST_FTDC_D_Sell
+      THOST_FTDC_OF_Open THOST_FTDC_OF_Close THOST_FTDC_OF_ForceClose
+      THOST_FTDC_OF_CloseToday THOST_FTDC_OF_CloseYesterday
+      THOST_FTDC_OPT_AnyPrice THOST_FTDC_OPT_LimitPrice THOST_FTDC_OPT_BestPrice
+      THOST_FTDC_OPT_LastPrice THOST_FTDC_OPT_LastPricePlusOneTicks
+      THOST_FTDC_OPT_LastPricePlusTwoTicks THOST_FTDC_OPT_LastPricePlusThreeTicks
+      THOST_FTDC_OPT_AskPrice1 THOST_FTDC_OPT_AskPrice1PlusOneTicks
+      THOST_FTDC_OPT_AskPrice1PlusTwoTicks THOST_FTDC_OPT_AskPrice1PlusThreeTicks
+      THOST_FTDC_OPT_BidPrice1 THOST_FTDC_OPT_BidPrice1PlusOneTicks
+      THOST_FTDC_OPT_BidPrice1PlusTwoTicks THOST_FTDC_OPT_BidPrice1PlusThreeTicks
+      THOST_FTDC_OPT_FiveLevelPrice
+      THOST_FTDC_TC_IOC THOST_FTDC_TC_GFS THOST_FTDC_TC_GFD
+      THOST_FTDC_TC_GTD THOST_FTDC_TC_GTC THOST_FTDC_TC_GFA
+      THOST_FTDC_VC_AV THOST_FTDC_VC_MV THOST_FTDC_VC_CV
+      THOST_FTDC_CC_Immediately THOST_FTDC_CC_Touch THOST_FTDC_CC_TouchProfit
+      THOST_FTDC_CC_ParkedOrder THOST_FTDC_CC_LastPriceGreaterThanStopPrice
+      THOST_FTDC_CC_LastPriceGreaterEqualStopPrice
+      THOST_FTDC_CC_LastPriceLesserThanStopPrice
+      THOST_FTDC_CC_LastPriceLesserEqualStopPrice
+      THOST_FTDC_CC_AskPriceGreaterThanStopPrice
+      THOST_FTDC_CC_AskPriceGreaterEqualStopPrice
+      THOST_FTDC_CC_AskPriceLesserThanStopPrice
+      THOST_FTDC_CC_AskPriceLesserEqualStopPrice
+      THOST_FTDC_CC_BidPriceGreaterThanStopPrice
+      THOST_FTDC_CC_BidPriceGreaterEqualStopPrice
+      THOST_FTDC_CC_BidPriceLesserThanStopPrice
+      THOST_FTDC_CC_BidPriceLesserEqualStopPrice
+      THOST_FTDC_HF_Speculation THOST_FTDC_HF_Arbitrage THOST_FTDC_HF_Hedge
+      THOST_FTDC_HF_MarketMaker THOST_FTDC_HF_SpecHedge THOST_FTDC_HF_HedgeSpec
+      THOST_FTDC_FCC_NotForceClose THOST_FTDC_FCC_LackDeposit
+      THOST_FTDC_FCC_ClientOverPositionLimit THOST_FTDC_FCC_MemberOverPositionLimit
+      THOST_FTDC_FCC_NotMultiple THOST_FTDC_FCC_Violation THOST_FTDC_FCC_Other
+      THOST_FTDC_FCC_PersonDeliv THOST_FTDC_FCC_Notverifycapital
+      THOST_FTDC_FCC_LocalLackDeposit THOST_FTDC_FCC_LocalViolationNocheck
+      THOST_FTDC_FCC_LocalViolation
+      THOST_FTDC_AF_Delete THOST_FTDC_AF_Modify
+      THOST_FTDC_OSS_InsertSubmitted THOST_FTDC_OSS_CancelSubmitted
+      THOST_FTDC_OSS_ModifySubmitted THOST_FTDC_OSS_Accepted
+      THOST_FTDC_OSS_InsertRejected THOST_FTDC_OSS_CancelRejected
+      THOST_FTDC_OSS_ModifyRejected
+      THOST_FTDC_OST_AllTraded THOST_FTDC_OST_PartTradedQueueing
+      THOST_FTDC_OST_PartTradedNotQueueing THOST_FTDC_OST_NoTradeQueueing
+      THOST_FTDC_OST_NoTradeNotQueueing THOST_FTDC_OST_Canceled
+      THOST_FTDC_OST_Unknown THOST_FTDC_OST_NotTouched THOST_FTDC_OST_Touched)
+  set(_ctp_golden_header "${CMAKE_CURRENT_BINARY_DIR}/ctp_official_golden.hpp")
+  add_custom_command(
+    OUTPUT "${_ctp_golden_header}"
+    COMMAND "${CMAKE_COMMAND}"
+      "-DQFT_CTP_HEADER=${_ctp_header}"
+      "-DOUTPUT=${_ctp_golden_header}"
+      "-DMACROS=${_ctp_golden_macros}"
+      -P "${CMAKE_SOURCE_DIR}/cmake/ctp_header_golden.cmake"
+    DEPENDS "${_ctp_header}" "${CMAKE_SOURCE_DIR}/cmake/ctp_header_golden.cmake"
+    VERBATIM)
+  add_custom_target(qft_ctp_header_golden DEPENDS "${_ctp_golden_header}")
+  add_dependencies(qft_trade_ctp_tests qft_ctp_header_golden)
+  target_include_directories(qft_trade_ctp_tests PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+  target_compile_definitions(qft_trade_ctp_tests PRIVATE QFT_CTP_HAS_OFFICIAL_HEADER=1)
+else()
+  message(STATUS "未提供 QFT_CTP_HEADER_DIR：仅使用仓库内逐条 golden，不做厂商头交叉校验")
+endif()
 gtest_discover_tests(qft_trade_ctp_tests)
 
 # 可选 SDK（或 CI 桩）会话层：认证链、重连、撤单、查单都有测试。

@@ -15,8 +15,11 @@ namespace {
 using qft::domain::OrderEventData;
 
 bool is_rejected(const CtpOrderField& field) noexcept {
+  // 官方 OrderSubmitStatus：'4' 报单拒、'5' 撤单拒、'6' 改单拒。
+  // 上一版把 '2'(ModifySubmitted) 写成 InsertRejected，真拒单 '4' 识别不到。
   return field.order_submit_status == submit_status::kInsertRejected ||
-         field.order_submit_status == submit_status::kCancelRejected;
+         field.order_submit_status == submit_status::kCancelRejected ||
+         field.order_submit_status == submit_status::kModifyRejected;
 }
 
 bool is_canceled(const CtpOrderField& field) noexcept {

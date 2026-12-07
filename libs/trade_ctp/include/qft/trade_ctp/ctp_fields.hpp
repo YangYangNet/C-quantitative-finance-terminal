@@ -24,6 +24,11 @@ namespace qft::trade_ctp {
 //   （'6' 不是 LessThan）。
 namespace ctp_const {
 
+// 下表是官方 6.7.11 ThostFtdcUserApiDataType.h 的完整字符枚举镜像，
+// 逐条对拍由 tests/test_trade_ctp.cpp 的 TradeCtpProtocolGolden 完成；
+// 提供 QFT_CTP_HEADER_DIR 时还会编译期对照厂商头文件里的 #define。
+// 翻译层只使用其中一部分，其余保留是为了让"抄反常量"无处藏身。
+
 // THOST_FTDC_D_Buy / THOST_FTDC_D_Sell
 inline constexpr std::string_view kBuy = "0";
 inline constexpr std::string_view kSell = "1";
@@ -38,6 +43,20 @@ inline constexpr std::string_view kCloseYesterday = "4";
 // THOST_FTDC_OPT_*：'1' 是 AnyPrice(市价)，'2' 才是 LimitPrice(限价)。
 inline constexpr std::string_view kAnyPrice = "1";
 inline constexpr std::string_view kLimitPrice = "2";
+inline constexpr std::string_view kBestPrice = "3";
+inline constexpr std::string_view kLastPrice = "4";
+inline constexpr std::string_view kLastPricePlusOneTicks = "5";
+inline constexpr std::string_view kLastPricePlusTwoTicks = "6";
+inline constexpr std::string_view kLastPricePlusThreeTicks = "7";
+inline constexpr std::string_view kAskPrice1 = "8";
+inline constexpr std::string_view kAskPrice1PlusOneTicks = "9";
+inline constexpr std::string_view kAskPrice1PlusTwoTicks = "A";
+inline constexpr std::string_view kAskPrice1PlusThreeTicks = "B";
+inline constexpr std::string_view kBidPrice1 = "C";
+inline constexpr std::string_view kBidPrice1PlusOneTicks = "D";
+inline constexpr std::string_view kBidPrice1PlusTwoTicks = "E";
+inline constexpr std::string_view kBidPrice1PlusThreeTicks = "F";
+inline constexpr std::string_view kFiveLevelPrice = "G";
 
 // THOST_FTDC_TC_*：CTP 没有独立 FOK，FOK = IOC + 成交量条件 CV。
 inline constexpr std::string_view kIOC = "1";
@@ -54,44 +73,94 @@ inline constexpr std::string_view kCV = "3";
 
 // THOST_FTDC_CC_*：止损单触发条件（见本文件 stop_contingent_condition 的说明）。
 inline constexpr std::string_view kImmediately = "1";
+inline constexpr std::string_view kTouch = "2";
+inline constexpr std::string_view kTouchProfit = "3";
+inline constexpr std::string_view kParkedOrder = "4";
 inline constexpr std::string_view kLastPriceGreaterThanStopPrice = "5";
 inline constexpr std::string_view kLastPriceGreaterEqualStopPrice = "6";
 inline constexpr std::string_view kLastPriceLesserThanStopPrice = "7";
 inline constexpr std::string_view kLastPriceLesserEqualStopPrice = "8";
+inline constexpr std::string_view kAskPriceGreaterThanStopPrice = "9";
+inline constexpr std::string_view kAskPriceGreaterEqualStopPrice = "A";
+inline constexpr std::string_view kAskPriceLesserThanStopPrice = "B";
+inline constexpr std::string_view kAskPriceLesserEqualStopPrice = "C";
+inline constexpr std::string_view kBidPriceGreaterThanStopPrice = "D";
+inline constexpr std::string_view kBidPriceGreaterEqualStopPrice = "E";
+inline constexpr std::string_view kBidPriceLesserThanStopPrice = "F";
+inline constexpr std::string_view kBidPriceLesserEqualStopPrice = "H";
 
 // THOST_FTDC_HF_*：投机='1'、套利='2'、套保='3'。
 inline constexpr std::string_view kSpeculation = "1";
 inline constexpr std::string_view kArbitrage = "2";
 inline constexpr std::string_view kHedge = "3";
+inline constexpr std::string_view kMarketMaker = "5";
+inline constexpr std::string_view kSpecHedge = "6";
+inline constexpr std::string_view kHedgeSpec = "7";
 
-// THOST_FTDC_FCC_NotForceClose
+// THOST_FTDC_FCC_*
 inline constexpr std::string_view kNotForceClose = "0";
+inline constexpr std::string_view kLackDeposit = "1";
+inline constexpr std::string_view kClientOverPositionLimit = "2";
+inline constexpr std::string_view kMemberOverPositionLimit = "3";
+inline constexpr std::string_view kNotMultiple = "4";
+inline constexpr std::string_view kViolation = "5";
+inline constexpr std::string_view kOther = "6";
+inline constexpr std::string_view kPersonDeliv = "7";
+inline constexpr std::string_view kNotverifycapital = "8";
+inline constexpr std::string_view kLocalLackDeposit = "9";
+inline constexpr std::string_view kLocalViolationNocheck = "a";
+inline constexpr std::string_view kLocalViolation = "b";
 
-// THOST_FTDC_AF_Delete（报单操作只支持删除，即撤单）
-inline constexpr std::string_view kActionDelete = "3";
+// THOST_FTDC_AF_*：删除(撤单)='0'，'3' 是改单且必须带改价字段。
+// 上一版把 kActionDelete 写成 '3'，实盘撤单会被柜台当改单丢弃。
+inline constexpr std::string_view kActionDelete = "0";
+inline constexpr std::string_view kActionModify = "3";
+
+// THOST_FTDC_OSS_*：报单提交状态。'4' 才是 InsertRejected，
+// 把 '2'(ModifySubmitted) 当拒单会让真拒单识别不到、OMS 等满超时。
+inline constexpr std::string_view kInsertSubmitted = "0";
+inline constexpr std::string_view kCancelSubmitted = "1";
+inline constexpr std::string_view kModifySubmitted = "2";
+inline constexpr std::string_view kAccepted = "3";
+inline constexpr std::string_view kInsertRejected = "4";
+inline constexpr std::string_view kCancelRejected = "5";
+inline constexpr std::string_view kModifyRejected = "6";
+
+// THOST_FTDC_OST_*：报单状态。
+inline constexpr std::string_view kAllTraded = "0";
+inline constexpr std::string_view kPartTradedQueueing = "1";
+inline constexpr std::string_view kPartTradedNotQueueing = "2";
+inline constexpr std::string_view kNoTradeQueueing = "3";
+inline constexpr std::string_view kNoTradeNotQueueing = "4";
+inline constexpr std::string_view kCanceled = "5";
+inline constexpr std::string_view kUnknown = "a";
+inline constexpr std::string_view kNotTouched = "b";
+inline constexpr std::string_view kTouched = "c";
 
 }  // namespace ctp_const
 
-// CTP 报单状态常量（ThostFtdcOrderStatusType）中与 OMS 相关的子集。
-// 用字符串常量而不是厂商枚举，避免把厂商头带进核心。
+// 语义分组别名：业务代码用 order_status::/submit_status:: 表达意图，
+// 数值只在 ctp_const 里定义一份，golden 同时校验两组。
 namespace order_status {
-inline constexpr std::string_view kAllTraded = "0";      // 全部成交
-inline constexpr std::string_view kPartTradedQueueing = "1";  // 部分成交还在队列
-inline constexpr std::string_view kPartTradedNotQueueing = "2";
-inline constexpr std::string_view kNoTradeQueueing = "3";     // 未成交还在队列
-inline constexpr std::string_view kNoTradeNotQueueing = "4";
-inline constexpr std::string_view kCanceled = "5";            // 已撤单
-inline constexpr std::string_view kUnknown = "a";             // 未知
+using ctp_const::kAllTraded;
+using ctp_const::kCanceled;
+using ctp_const::kNoTradeNotQueueing;
+using ctp_const::kNoTradeQueueing;
+using ctp_const::kNotTouched;
+using ctp_const::kPartTradedNotQueueing;
+using ctp_const::kPartTradedQueueing;
+using ctp_const::kTouched;
+using ctp_const::kUnknown;
 }  // namespace order_status
 
-// CTP 报单提交状态（OrderSubmitStatus）：被拒/错单的权威信号。
 namespace submit_status {
-inline constexpr std::string_view kInsertSubmitted = "0";
-inline constexpr std::string_view kInsertAccepted = "1";
-inline constexpr std::string_view kInsertRejected = "2";   // 拒单
-inline constexpr std::string_view kCancelSubmitted = "3";
-inline constexpr std::string_view kCancelAccepted = "4";
-inline constexpr std::string_view kCancelRejected = "5";
+using ctp_const::kAccepted;
+using ctp_const::kCancelRejected;
+using ctp_const::kCancelSubmitted;
+using ctp_const::kInsertRejected;
+using ctp_const::kInsertSubmitted;
+using ctp_const::kModifyRejected;
+using ctp_const::kModifySubmitted;
 }  // namespace submit_status
 
 // 成交回报的关键字段：OnRtnTrade 提供的是**增量**成交（Volume 为本次成交量），
