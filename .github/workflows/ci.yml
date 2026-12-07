@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # feat/** 也跑一遍：debug-ctp 桩任务需要在合 main 之前就能验证，
+    # 否则协议/桩改动只有 PR 或合并后才进 CI，发现问题太晚。
+    branches: [main, 'feat/**']
   pull_request:
     branches: [main]
 
