@@ -107,8 +107,9 @@ else()
 endif()
 gtest_discover_tests(qft_trade_ctp_tests)
 
-# 可选 SDK（或 CI 桩）会话层：认证链、重连、撤单、查单都有测试。
-if(TARGET qft_trade_ctp_sdk)
+# 会话层测试直接操作 qft::ctp_stub 的行为开关，只在桩构建里有意义；
+# 真实 SDK 构建只产出 qft-trade，联调走 SimNow 四步，不在这里跑桩断言。
+if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
     add_executable(qft_trade_ctp_sdk_tests test_trade_ctp_sdk.cpp)
     if(QFT_CTP_SDK_STUB)
         target_include_directories(qft_trade_ctp_sdk_tests PRIVATE

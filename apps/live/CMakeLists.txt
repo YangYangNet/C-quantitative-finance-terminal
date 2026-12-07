@@ -26,5 +26,13 @@ set_target_properties(qft_trade PROPERTIES OUTPUT_NAME qft-trade)
 target_link_libraries(qft_trade PRIVATE qft_simtrade qft_storage qft_trade_ctp qft_domain qft_core)
 if(TARGET qft_trade_ctp_sdk)
     target_link_libraries(qft_trade PRIVATE qft_trade_ctp_sdk)
+    # 真实厂商 SDK 的导入库只带链接期符号，运行时 DLL 必须放在 exe 旁边；
+    # 桩构建没有这份 DLL，跳过。
+    if(WIN32 AND NOT QFT_CTP_SDK_STUB AND QFT_CTP_SDK_ROOT)
+        add_custom_command(TARGET qft_trade POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QFT_CTP_SDK_ROOT}/bin/thosttraderapi_se.dll"
+                "$<TARGET_FILE_DIR:qft_trade>")
+    endif()
 endif()
 qft_deploy_linked_runtime(qft_trade sqlite3 duckdb)
