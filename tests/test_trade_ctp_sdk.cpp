@@ -259,6 +259,28 @@ TEST(TradeCtpSdkSession, CancelAndQueryReconciliation) {
   })) << "启动查单必须回吐 QueryEvent 供 OMS 对账";
 }
 
+TEST(TradeCtpSdkSession, AccountSnapshotComesFromCounterNotHandInput) {
+  qft::ctp_stub::reset();
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  EXPECT_FALSE(adapter.account_snapshot().valid()) << "未查询前不能报快照有效";
+  EXPECT_GE(adapter.query_account(), 0);
+  EXPECT_GE(adapter.query_positions(), 0);
+  ASSERT_TRUE(adapter.wait_queries_done(3000));
+
+  const sdk::AccountSnapshotData snap = adapter.account_snapshot();
+  ASSERT_TRUE(snap.valid()) << "柜台应答后快照必须有效";
+  EXPECT_EQ(snap.equity_raw, 1000000 * kScale) << "Balance 来自柜台，不是手填参数";
+  EXPECT_EQ(snap.available_raw, 800000 * kScale);
+  EXPECT_EQ(snap.margin_used_raw, 100000 * kScale);
+  const auto pos = snap.positions.find("rb2610");
+  ASSERT_NE(pos, snap.positions.end()) << "持仓必须带交易所合约代码";
+  EXPECT_EQ(pos->second, 2) << "多头 2 手应解析为正数";
+}
+
 TEST(TradeCtpSdkSession, DisconnectClearsReadyAndRelogin) {
   qft::ctp_stub::reset();
   qft::ctp_stub::set_disconnect_after_ready_ms(60);

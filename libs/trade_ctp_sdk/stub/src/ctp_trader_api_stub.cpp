@@ -200,6 +200,32 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     return 0;
   }
 
+  int ReqQryTradingAccount(CThostFtdcQryTradingAccountField*, int id) override {
+    if (!settled_.load(std::memory_order_acquire)) {
+      auto info = error_info(kProtocolOrderError, "会话未就绪不能查资金");
+      deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspError(&info, id, true); });
+      return 0;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    qry_account_id_ = id;
+    qry_account_requested_ = true;
+    cv_.notify_all();
+    return 0;
+  }
+
+  int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField*, int id) override {
+    if (!settled_.load(std::memory_order_acquire)) {
+      auto info = error_info(kProtocolOrderError, "会话未就绪不能查持仓");
+      deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspError(&info, id, true); });
+      return 0;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    qry_position_id_ = id;
+    qry_position_requested_ = true;
+    cv_.notify_all();
+    return 0;
+  }
+
  private:
   template <typename Fn>
   void deliver(Fn fn) {
@@ -482,6 +508,38 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryTrade(nullptr, &info, id, true); });
       }
 
+      if (qry_account_requested_.exchange(false)) {
+        const int id = qry_account_id_;
+        CThostFtdcRspInfoField info{};
+        CThostFtdcTradingAccountField account{};
+        // 桩给一份固定但非零的账户快照：权益 1,000,000 / 可用 800,000 / 保证金 100,000。
+        // 风控读真快照路径必须能在桩上跑通，不能再靠手填参数蒙混。
+        account.Balance = 1000000.0;
+        account.Available = 800000.0;
+        account.CurrMargin = 100000.0;
+        copy_text(account.TradingDay, sizeof(account.TradingDay), "20261207");
+        deliver([&](CThostFtdcTraderSpi* spi) {
+          spi->OnRspQryTradingAccount(&account, &info, id, false);
+        });
+        deliver([&](CThostFtdcTraderSpi* spi) {
+          spi->OnRspQryTradingAccount(nullptr, &info, id, true);
+        });
+      }
+
+      if (qry_position_requested_.exchange(false)) {
+        const int id = qry_position_id_;
+        CThostFtdcRspInfoField info{};
+        CThostFtdcInvestorPositionField pos{};
+        // 桩回一笔 rb2610 多头 2 手，验证 SDK 净持仓解析（不是从手填参数读）。
+        copy_text(pos.InstrumentID, sizeof(pos.InstrumentID), "rb2610");
+        pos.PosiDirection = '2';
+        pos.Position = 2;
+        deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryInvestorPosition(&pos, &info, id, false); });
+        deliver([&](CThostFtdcTraderSpi* spi) {
+          spi->OnRspQryInvestorPosition(nullptr, &info, id, true);
+        });
+      }
+
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
   }
@@ -502,6 +560,8 @@ class StubTraderApi final : public CThostFtdcTraderApi {
   std::atomic<bool> action_requested_{false};
   std::atomic<bool> qry_order_requested_{false};
   std::atomic<bool> qry_trade_requested_{false};
+  std::atomic<bool> qry_account_requested_{false};
+  std::atomic<bool> qry_position_requested_{false};
   int auth_id_{0};
   int login_id_{0};
   int settle_id_{0};
@@ -509,6 +569,8 @@ class StubTraderApi final : public CThostFtdcTraderApi {
   int action_id_{0};
   int qry_order_id_{0};
   int qry_trade_id_{0};
+  int qry_account_id_{0};
+  int qry_position_id_{0};
   CThostFtdcInputOrderField insert_{};
   CThostFtdcInputOrderActionField action_{};
   CThostFtdcOrderField last_order_{};

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <utility>
@@ -29,6 +30,25 @@ struct TraderConfig {
   // 这里退避的是"重连成功后的重新认证链"，不在回调里二次 Init。
   int reconnect_base_ms{500};
   int reconnect_max_ms{10000};
+  // >0 时工作线程按此间隔重发资金/持仓查询；0 表示只查一次（由调用方显式触发）。
+  // 风控必须读柜台真快照，周期刷新让长时间挂机时权益不会停留在登录那一刻。
+  int account_refresh_ms{0};
+};
+
+// 柜台账户快照的原始搬运结果：金额一律 1e-8 定点 raw，合约代码保持交易所原样，
+// 不在 SDK 层做 InstrumentId 映射（那是业务层职责，SDK 只认交易所字符串）。
+// 任一查询收到非零 ErrorID 或从未应答，valid 为 false，调用方必须拒单而不是用 0 兜底。
+struct AccountSnapshotData {
+  std::int64_t equity_raw{0};       // CThostFtdcTradingAccountField::Balance
+  std::int64_t available_raw{0};    // ::Available
+  std::int64_t margin_used_raw{0};  // ::CurrMargin
+  std::map<std::string, std::int64_t> positions{};  // InstrumentID -> 净持仓（多正空负）
+  bool account_valid{false};
+  bool positions_valid{false};
+  int account_error{0};
+  int positions_error{0};
+
+  [[nodiscard]] bool valid() const noexcept { return account_valid && positions_valid; }
 };
 
 // ready 只在 OnRspSettlementInfoConfirm 成功之后置位。
@@ -82,9 +102,13 @@ class TraderSdkAdapter final {
   [[nodiscard]] int cancel(const CancelRequest& request);
   [[nodiscard]] int query_orders();
   [[nodiscard]] int query_trades();
+  [[nodiscard]] int query_account();
+  [[nodiscard]] int query_positions();
 
   // 查询类请求最后一个应答到达才返回 true；未发出查询时返回 false。
   [[nodiscard]] bool wait_queries_done(int timeout_ms = 5000);
+  // 柜台账户快照，加锁取最新副本。周期刷新由工作线程写入，读侧无需额外同步。
+  [[nodiscard]] AccountSnapshotData account_snapshot() const;
 
   [[nodiscard]] bool wait_until_ready(int timeout_ms = 5000);
   [[nodiscard]] bool logged_in() const noexcept;  // 等价于 state()==Ready

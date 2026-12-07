@@ -129,8 +129,7 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cli_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
                 --app-id stub_app --auth-code stub_code --instrument rb2610
-                --price 3490 --qty 1 --multiplier 10 --equity 1000000
-                --available 900000 --last-price 3490 --wait-ms 5000)
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 5000)
         set_tests_properties(TradeCtp.CliStubClosedLoop PROPERTIES
             FIXTURES_REQUIRED ctp_cli_db
             ENVIRONMENT "QFT_CTP_STUB_FILL=1")
@@ -145,19 +144,28 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
                 --app-id stub_app --auth-code stub_code --instrument rb2610
-                --price 3490 --qty 1 --multiplier 10 --equity 1000000
-                --available 900000 --last-price 3490 --wait-ms 5000
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 5000
                 --cancel-after-ms 200)
         set_tests_properties(TradeCtp.CliStubCancel PROPERTIES FIXTURES_REQUIRED ctp_cancel_db)
         add_test(NAME TradeCtp.CliStubCancelRestart
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
                 --app-id stub_app --auth-code stub_code --instrument rb2610
-                --price 3490 --qty 1 --multiplier 10 --equity 1000000
-                --available 900000 --last-price 3490 --wait-ms 5000)
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 5000)
         set_tests_properties(TradeCtp.CliStubCancelRestart PROPERTIES
             FIXTURES_REQUIRED ctp_cancel_db
             DEPENDS TradeCtp.CliStubCancel)
+
+        # 风控回归：手填权益/可用资金不得进入 ctp 模式，必须 nonzero 退出。
+        add_test(NAME TradeCtp.CliRejectsHandInputAccount
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cli_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 100
+                --equity 999999999 --available 999999999)
+        set_tests_properties(TradeCtp.CliRejectsHandInputAccount PROPERTIES
+            WILL_FAIL TRUE)
     endif()
 endif()
 

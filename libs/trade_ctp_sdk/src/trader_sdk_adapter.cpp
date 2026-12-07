@@ -15,10 +15,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string>
@@ -40,6 +42,20 @@ using qft::domain::OrderEventData;
 
 constexpr int kSessionRequestTimeoutMs = 5000;
 constexpr std::size_t kMaxRejectKeys = 4096;
+// 与 core::Decimal::kScale 一致：CTP 金额是 double，转成 1e-8 定点 raw 再做风控。
+constexpr double kMoneyScale = 100000000.0;
+
+// CTP double 金额 -> 1e-8 定点 raw。非有限值/越界一律判为无效（0 且由调用侧拒单），
+// 不能靠 static_cast 的 UB 把脏快照变成"看起来合法"的 0 权益。
+std::int64_t money_to_raw(double value) noexcept {
+  if (!std::isfinite(value)) return 0;
+  const double scaled = value * kMoneyScale;
+  constexpr double kMax = static_cast<double>(std::numeric_limits<std::int64_t>::max());
+  constexpr double kMin = static_cast<double>(std::numeric_limits<std::int64_t>::min());
+  if (scaled >= kMax) return std::numeric_limits<std::int64_t>::max();
+  if (scaled <= kMin) return std::numeric_limits<std::int64_t>::min();
+  return static_cast<std::int64_t>(scaled);
+}
 
 void copy_field(char* dst, std::size_t capacity, std::string_view src) noexcept {
   if (capacity == 0) return;
@@ -194,6 +210,19 @@ struct TraderSdkAdapter::Impl final {
         send_login();
       } else if (need_settle_.exchange(false)) {
         send_settlement_confirm();
+      } else if (ready_.load(std::memory_order_acquire) && config.account_refresh_ms > 0 &&
+                 account_refresh_due_.exchange(false, std::memory_order_acq_rel)) {
+        // 周期刷新：只在工作线程发查询，绝不在 SPI 回调里重入 API。
+        send_account_query();
+        send_positions_query();
+        next_account_refresh_ms_.store(steady_ms() + config.account_refresh_ms,
+                                       std::memory_order_release);
+      }
+      // ready 后到点置刷新标志；in-flight 时不重入（用独立的 in-flight 计数保护）。
+      if (ready_.load(std::memory_order_acquire) && config.account_refresh_ms > 0 &&
+          account_queries_inflight_.load(std::memory_order_acquire) == 0) {
+        const std::int64_t next = next_account_refresh_ms_.load(std::memory_order_acquire);
+        if (next == 0 || now >= next) account_refresh_due_.store(true, std::memory_order_release);
       }
     }
   }
@@ -446,6 +475,104 @@ struct TraderSdkAdapter::Impl final {
     if (is_last) finish_query();
   }
 
+  void on_query_account(CThostFtdcTradingAccountField* field, CThostFtdcRspInfoField* info,
+                        int request_id, bool is_last) noexcept {
+    if (request_id != account_query_id_.load(std::memory_order_acquire)) return;
+    const bool failed = rsp_failed(info);
+    if (failed) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      publish_log("查资金失败：" + gbk_to_utf8(info->ErrorMsg));
+    }
+    if (!failed && field != nullptr) {
+      // 用 ExchangeMargin 之外的 CurrMargin：它是本账户当前实际占用的保证金。
+      std::lock_guard<std::mutex> lock(account_mu_);
+      account_snap_.equity_raw = money_to_raw(field->Balance);
+      account_snap_.available_raw = money_to_raw(field->Available);
+      account_snap_.margin_used_raw = money_to_raw(field->CurrMargin);
+      account_snap_.account_valid = true;
+      account_snap_.account_error = 0;
+    } else if (failed) {
+      std::lock_guard<std::mutex> lock(account_mu_);
+      account_snap_.account_valid = false;
+      account_snap_.account_error = info == nullptr ? -1 : info->ErrorID;
+    }
+    if (is_last) finish_account_query();
+  }
+
+  void on_query_position(CThostFtdcInvestorPositionField* field, CThostFtdcRspInfoField* info,
+                         int request_id, bool is_last) noexcept {
+    if (request_id != positions_query_id_.load(std::memory_order_acquire)) return;
+    const bool failed = rsp_failed(info);
+    if (failed) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      publish_log("查持仓失败：" + gbk_to_utf8(info->ErrorMsg));
+    }
+    if (!failed && field != nullptr) {
+      const std::string instrument = field_string(field->InstrumentID);
+      // PosiDirection: '1'=净, '2'=多, '3'=空；只统计多头持仓手数（净=正、空=负）。
+      const char direction = field->PosiDirection;
+      std::int64_t signed_qty = field->Position;
+      if (direction == '3') signed_qty = -signed_qty;
+      if (!instrument.empty()) {
+        std::lock_guard<std::mutex> lock(account_mu_);
+        account_snap_.positions[instrument] += signed_qty;
+      }
+    }
+    if (is_last) {
+      {
+        std::lock_guard<std::mutex> lock(account_mu_);
+        account_snap_.positions_valid = !failed;
+        account_snap_.positions_error = failed ? (info == nullptr ? -1 : info->ErrorID) : 0;
+      }
+      finish_account_query();
+    }
+  }
+
+  void send_account_query() noexcept {
+    CThostFtdcQryTradingAccountField field{};
+    copy_field(field.BrokerID, sizeof(field.BrokerID), config.broker_id);
+    copy_field(field.InvestorID, sizeof(field.InvestorID), config.investor_id);
+    const int id = next_request_id();
+    account_query_id_.store(id, std::memory_order_release);
+    begin_account_query();
+    if (api_->ReqQryTradingAccount(&field, id) != 0) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lock(account_mu_);
+        account_snap_.account_valid = false;
+      }
+      finish_account_query();
+    }
+  }
+
+  void send_positions_query() noexcept {
+    CThostFtdcQryInvestorPositionField field{};
+    copy_field(field.BrokerID, sizeof(field.BrokerID), config.broker_id);
+    copy_field(field.InvestorID, sizeof(field.InvestorID), config.investor_id);
+    const int id = next_request_id();
+    positions_query_id_.store(id, std::memory_order_release);
+    begin_account_query();
+    if (api_->ReqQryInvestorPosition(&field, id) != 0) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> lock(account_mu_);
+        account_snap_.positions_valid = false;
+      }
+      finish_account_query();
+    }
+  }
+
+  void begin_account_query() noexcept {
+    account_queries_inflight_.fetch_add(1, std::memory_order_release);
+    begin_query();
+  }
+
+  void finish_account_query() noexcept {
+    const int remaining = account_queries_inflight_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+    if (remaining <= 0) account_queries_inflight_.store(0, std::memory_order_release);
+    finish_query();
+  }
+
   void on_order_action_reject(std::string_view order_ref, std::string_view message) noexcept {
     cancel_rejects_.fetch_add(1, std::memory_order_relaxed);
     publish_log("撤单被拒 order_ref=" + std::string{order_ref} + " " + std::string{message});
@@ -592,6 +719,16 @@ struct TraderSdkAdapter::Impl final {
       owner_.on_query_trade(field, info, id, is_last);
     }
 
+    void OnRspQryTradingAccount(CThostFtdcTradingAccountField* field, CThostFtdcRspInfoField* info,
+                                int id, bool is_last) override {
+      owner_.on_query_account(field, info, id, is_last);
+    }
+
+    void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField* field,
+                                  CThostFtdcRspInfoField* info, int id, bool is_last) override {
+      owner_.on_query_position(field, info, id, is_last);
+    }
+
     void OnRspOrderAction(CThostFtdcInputOrderActionField* action, CThostFtdcRspInfoField* info,
                           int, bool) override {
       if (!rsp_failed(info)) return;
@@ -644,15 +781,22 @@ struct TraderSdkAdapter::Impl final {
   std::atomic<int> pending_queries_{0};
   std::atomic<int> orders_query_id_{-1};
   std::atomic<int> trades_query_id_{-1};
+  std::atomic<int> account_query_id_{-1};
+  std::atomic<int> positions_query_id_{-1};
+  std::atomic<int> account_queries_inflight_{0};
+  std::atomic<bool> account_refresh_due_{false};
+  std::atomic<std::int64_t> next_account_refresh_ms_{0};
 
   std::mutex mu_;
   std::mutex report_mu_;
+  std::mutex account_mu_;
   std::condition_variable cv_;
   std::thread worker_;
   std::string trading_day_;
   std::atomic<std::uint64_t> max_order_ref_{0};
   std::set<std::string> seen_insert_rejects_;
   std::deque<std::string> reject_keys_;
+  AccountSnapshotData account_snap_;
 };
 
 TraderSdkAdapter::TraderSdkAdapter(TraderConfig config, qft::trade_ctp::OrderBinding& binding,
@@ -765,6 +909,50 @@ int TraderSdkAdapter::query_trades() {
     return -1;
   }
   return id;
+}
+
+int TraderSdkAdapter::query_account() {
+  if (impl_ == nullptr || impl_->api_ == nullptr ||
+      !impl_->ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  CThostFtdcQryTradingAccountField field{};
+  copy_field(field.BrokerID, sizeof(field.BrokerID), impl_->config.broker_id);
+  copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
+  const int id = impl_->next_request_id();
+  impl_->account_query_id_.store(id, std::memory_order_release);
+  impl_->begin_account_query();
+  if (impl_->api_->ReqQryTradingAccount(&field, id) != 0) {
+    impl_->finish_account_query();
+    impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  return id;
+}
+
+int TraderSdkAdapter::query_positions() {
+  if (impl_ == nullptr || impl_->api_ == nullptr ||
+      !impl_->ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  CThostFtdcQryInvestorPositionField field{};
+  copy_field(field.BrokerID, sizeof(field.BrokerID), impl_->config.broker_id);
+  copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
+  const int id = impl_->next_request_id();
+  impl_->positions_query_id_.store(id, std::memory_order_release);
+  impl_->begin_account_query();
+  if (impl_->api_->ReqQryInvestorPosition(&field, id) != 0) {
+    impl_->finish_account_query();
+    impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  return id;
+}
+
+AccountSnapshotData TraderSdkAdapter::account_snapshot() const {
+  if (impl_ == nullptr) return {};
+  std::lock_guard<std::mutex> lock(impl_->account_mu_);
+  return impl_->account_snap_;
 }
 
 bool TraderSdkAdapter::wait_queries_done(int timeout_ms) {

@@ -19,6 +19,10 @@ class CThostFtdcTraderSpi {
   virtual void OnRtnTrade(CThostFtdcTradeField*) {}
   virtual void OnRspQryOrder(CThostFtdcOrderField*, CThostFtdcRspInfoField*, int, bool) {}
   virtual void OnRspQryTrade(CThostFtdcTradeField*, CThostFtdcRspInfoField*, int, bool) {}
+  virtual void OnRspQryTradingAccount(CThostFtdcTradingAccountField*, CThostFtdcRspInfoField*, int,
+                                      bool) {}
+  virtual void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField*, CThostFtdcRspInfoField*,
+                                        int, bool) {}
   virtual void OnRspOrderAction(CThostFtdcInputOrderActionField*, CThostFtdcRspInfoField*, int,
                                 bool) {}
   virtual void OnErrRtnOrderAction(CThostFtdcOrderActionField*, CThostFtdcRspInfoField*) {}
@@ -42,4 +46,6 @@ class CThostFtdcTraderApi {
   virtual int ReqOrderAction(CThostFtdcInputOrderActionField* req, int id) = 0;
   virtual int ReqQryOrder(CThostFtdcQryOrderField* req, int id) = 0;
   virtual int ReqQryTrade(CThostFtdcQryTradeField* req, int id) = 0;
+  virtual int ReqQryTradingAccount(CThostFtdcQryTradingAccountField* req, int id) = 0;
+  virtual int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* req, int id) = 0;
 };

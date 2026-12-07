@@ -1,6 +1,10 @@
 # 交易执行与风控
 
 > 状态：设计基线 v0.1 · 实盘代码的第一原则：**假设每一条网络消息都会丢、会重、会迟到**。
+>
+> CTP 交易侧的账户快照口径与 SimNow 四步联调操作见
+> [`docs/engineering/simnow-runbook.md`](../engineering/simnow-runbook.md)：
+> 权益/可用/保证金/持仓来自柜台查询，手填参数只允许用于 sim 模式。
 
 ## 1. 执行链路
 

@@ -1,0 +1,142 @@
+# SimNow CTP 交易联调 Runbook
+
+> 目标：换账号/换环境后 **10 分钟** 能复现一条从登录到四步验收的完整链路，
+> 不再重复踩「前置地址过期 / 手机号当账号 / 未改密码 / 手填风控快照」这四个坑。
+> 本文只记录实测过的口径；桩通过 ≠ SimNow 通过，四步全过前禁止合 main、打 tag。
+
+## 1. 账号与凭据：两套，别混
+
+| 用途 | 值 | 在哪看 |
+|---|---|---|
+| SimNow **网站**登录 | 注册手机号，例如 `198xxxx4362` | 注册时填的手机号 |
+| CTP **交易 API** 登录（InvestorID） | **6 位纯数字**，例如 `283483` | 网站 → 个人中心 → 「投资者代码」；注册短信只给这个 |
+| BrokerID | `9999` | 官网固定 |
+| AppID / AuthCode | `simnow_client_test` / `0000000000000000`（16 个 0） | 官网固定 |
+| 交易密码 | 网站「重置密码」后设置的那个 | 见 §3 |
+
+**最常见的误判**：把注册手机号当 `--investor` 传给 API，柜台返回
+`CTP:用户不活跃`。这时不是账号冻结、不是网络问题——只是账号标识错了。
+换成 6 位 InvestorID 后，若密码不对会变成 `CTP:不合法的登录`。
+
+| 柜台错误 | 含义 | 处理 |
+|---|---|---|
+| `CTP:用户不活跃` | InvestorID 不对/未激活 | 确认用的是 6 位投资者代码，不是手机号 |
+| `CTP:不合法的登录` | 交易密码不对 | 走 §3 重置密码 |
+| `CTP:结算结果未确认` | 结算单未确认 | 确认 `ReqSettlementInfoConfirm` 已成功；会话状态应到 `Ready` |
+| `ActionFlag 必须是删除('0')` | 撤单常量写反 | `'3'` 是改单；见 `ctp_fields.hpp::ctp_const` |
+
+**锁定规则**：柜台提示「连续输错 10 次将被锁定，当前剩余 N 次」。
+失败重试前先看剩余次数，**不要连续试密码**；剩余次数少时先找人确认密码。
+网站「重置密码」不可用与这个计数无关，是网站自己的状态限制。
+
+## 2. 前置地址：旧 IP 已停用
+
+SimNow 2025-06-19 公告：`180.168.146.187` / `218.202.237.33` 系列全部停用。
+现在本机实测可用的是 **7x24 环境**：
+
+```
+Trade Front: tcp://182.254.243.31:40001
+Market Front: tcp://182.254.243.31:40011
+BrokerID: 9999
+```
+
+7x24 服务时间：交易日 16:00～次日 09:00，非交易日 16:00～次日 12:00。
+第一套 `182.254.243.31:30001/30002/30003` 本机实测不通；不要拿它们做连通性判定。
+新注册账号需满第三个交易日才能用第二套/7x24 环境。
+
+连通性自检（连不上先查这个，别怀疑代码）：
+
+```powershell
+$c = New-Object System.Net.Sockets.TcpClient
+$iar = $c.BeginConnect('182.254.243.31', 40001, $null, $null)
+$ok = $iar.AsyncWaitHandle.WaitOne(3000, $false)
+"40001 $(if ($ok -and $c.Connected) {'OPEN'} else {'closed'})"
+```
+
+## 3. 首次使用必须改一次密码
+
+SimNow 规定：注册后**必须在网站上修改一次密码**，账号才能用于 CTP API 登录。
+没改过时，即使密码字符串和网站登录密码相同，API 也会报 `CTP:不合法的登录`。
+
+重置入口**不在个人中心菜单里**（那里只有个人中心/入金/重置资金），而是独立页：
+
+```
+https://www.simnow.com.cn/static/resetPWDPage.action
+```
+
+手机号 + 短信验证码 → 设置新密码。若页面提示「系统当前状态不可以重置密码」，
+这是网站侧状态限制，与 API 失败计数无关；等交易日时段再试，或用快期 V3
+（`https://www.simnow.com.cn/download/KQ_V3_Option.zip`）登录后在客户端里改密。
+快期热线 400-820-7951。
+
+## 4. 构建：SDK 与两个 preset
+
+真实 SDK 放 `D:/Tools/ctp-sdk-6.7.11`：
+`lib/thosttraderapi_se.lib`、`bin/thosttraderapi_se.dll`、`include/*.h`。
+下载源 `http://www.openctp.cn/download/CTPAPI/CTP/ctp_6.7.11.zip`；
+包内 `ThostFtdcUserApiDataType.h` 必须与本机金标 SHA-256 一致（6.7.11 官方头）。
+
+| preset | SDK | 用途 | 实测 |
+|---|---|---|---|
+| `debug` | OFF | 领域/存储/回测，交付验收 | 184/184 |
+| `debug-ctp` | 仓库内严格桩 | CI 与离线闭环，官方头 golden 对拍 | 200/200 |
+| `debug-ctp-real` | 本机真 SDK | SimNow 联调；DLL 已 post-build 部署 | 185/185 |
+
+`debug-ctp-real` 路径走环境变量，不写死进仓库：
+
+```powershell
+$env:QFT_CTP_SDK_ROOT='D:/Tools/ctp-sdk-6.7.11'
+$env:QFT_CTP_HEADER_DIR='D:/Tools/ctp-sdk-6.7.11/include'
+& scripts/dev-build.ps1 -Preset debug-ctp-real
+```
+
+真 SDK 构建不包含桩专用测试（`tests/test_trade_ctp_sdk.cpp` 只在 `QFT_CTP_SDK_STUB=ON` 时编译）。
+
+## 5. 风控快照：不许手填
+
+ctp 模式的 `equity / available / margin_used / positions` **一律来自柜台查询**
+（`ReqQryTradingAccount` + `ReqQryInvestorPosition`），登录就绪后查一次，
+`--account-refresh-ms` 可设周期刷新；任一查询失败或从未应答 → 拒单并落 `RejectEvent`。
+`--equity/--available` 仅 sim 模式可用，ctp 模式传了直接退出码 2。
+
+`--last-price` 仍需显式提供：CTP 交易 API 没有「最新价」回报字段（那是行情侧职责），
+不提供则拒单，不用委托价冒充。
+
+持仓映射：SDK 返回交易所合约代码，CLI 只把与 `--instrument` 相同的那个映射进内部
+InstrumentId，避免把别的品种当成当前标的持仓。
+
+## 6. 四步验收：一条命令
+
+```powershell
+& scripts/simnow_smoke.ps1 `
+    -Exe build/debug-ctp-real/apps/live/qft-trade.exe `
+    -Investor 283483 -Password '<交易密码>' `
+    -Front tcp://182.254.243.31:40001
+```
+
+脚本步骤与判定：
+
+1. **开仓落库**：限价单等到终态，SQLite 有事件；
+2. **重启对账**：同 DB 再跑一次，`query_orders/query_trades` 零差异（覆盖 `priced_qty` 回放）；
+3. **撤单**：`--cancel-after-ms`，柜台接受（`ActionFlag='0'`），不能出现「撤单被拒」；
+4. **OrderRef 递增**：连续两次新 DB 开仓，第二次的 OrderRef 必须更大。
+
+任一步失败立刻停，打印柜台错误原文；日志 `logs/simnow-YYYYMMDD.log`。
+先用桩验证脚本本身（不联网、不需账号）：
+
+```powershell
+& scripts/simnow_smoke.ps1 -Stub -Exe build/debug-ctp/apps/live/qft-trade.exe
+```
+
+桩的 `MaxOrderRef` 固定，第 4 步递增断言在桩模式自动跳过——**这条只能由真实 SimNow 证明**。
+
+## 7. 门禁
+
+合并 main / 打 `v0.5-ctp` 与 `v0.5-trade` 两个 tag 的放行条件（三条全满足）：
+
+1. CI 绿（含 `debug-ctp` 桩步骤与官方头 golden 对拍）；
+2. 四步联调全过；
+3. 风控接真实账户快照（已实现并经桩验证）。
+
+三条之前，哪怕链路通了也只能叫「链路通了」，不能叫「可以交易」。
+合并顺序：先 `feat/m5-ctp`，再 `feat/m5-trade`，两个 tag 分开打（回滚粒度不同）。

@@ -310,6 +310,9 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   config.password = option(argc, argv, "--password");
   config.app_id = option(argc, argv, "--app-id");
   config.auth_code = option(argc, argv, "--auth-code");
+  if (const std::string value = option(argc, argv, "--account-refresh-ms"); !value.empty()) {
+    config.account_refresh_ms = std::stoi(value);
+  }
   const std::string instrument = option(argc, argv, "--instrument");
   const std::string client_tag = option(argc, argv, "--client-tag", "trade-ctp-1");
   // 不提供过期合约/价格的假默认值：实盘必须显式指定交易标的与报价。
@@ -327,14 +330,26 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   std::int64_t last_price = 0;
   std::int64_t wait_ms = 30000;
   std::int64_t cancel_after_ms = 0;
+  // --equity/--available 是 sim 模式的假账户参数；ctp 模式必须从柜台查询真快照，
+  // 手填参数不得进入实盘风控（否则保证金/持仓/价格三条检查形同虚设）。
+  if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {
+    std::cerr << "ctp 模式不接受 --equity/--available：权益与可用资金必须来自柜台查询\n";
+    return 2;
+  }
   if (!required_int(argc, argv, "--price", price_raw, "不能用默认价格冒充当前行情") ||
       !required_int(argc, argv, "--qty", qty, "必须指定手数") ||
       !required_int(argc, argv, "--multiplier", multiplier, "合约乘数来自合约表") ||
-      !required_int(argc, argv, "--equity", equity, "风控需要账户权益") ||
-      !required_int(argc, argv, "--available", available, "风控需要可用资金") ||
       !required_int(argc, argv, "--last-price", last_price, "风控需要最新价做价格保护")) {
     return 2;
   }
+  // 最新价不属于交易 API 的回报字段（它是行情侧职责），ctp 模式仍由调用方显式
+  // 提供，但必须注明来源；不提供则拒单，不用委托价冒充最新价。
+  if (last_price <= 0) {
+    std::cerr << "ctp 模式 --last-price 必须为正数（来自行情快照）：" << last_price << "\n";
+    return 2;
+  }
+  (void)equity;
+  (void)available;
   if (const std::string value = option(argc, argv, "--wait-ms"); !value.empty()) wait_ms = std::stoll(value);
   if (const std::string value = option(argc, argv, "--cancel-after-ms"); !value.empty()) {
     cancel_after_ms = std::stoll(value);
@@ -419,11 +434,33 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     risk.qty = seed.qty;
     risk.qty_multiplier = multiplier;
     risk.price = seed.price;
+    // 权益/可用/保证金/持仓必须来自柜台。缺任一快照一律拒单并落 RejectEvent，
+    // 绝不用 0 或命令行假值兜底——那会让风控三条检查形同虚设。
+    if (adapter.query_account() < 0 || adapter.query_positions() < 0 ||
+        !adapter.wait_queries_done(5000)) {
+      std::cerr << "柜台资金/持仓查询未完成，拒绝带病下单\n";
+      oms.project(ref, qft::domain::RejectEvent{"柜台资金/持仓查询未完成"});
+      return 2;
+    }
+    const sdk::AccountSnapshotData snap = adapter.account_snapshot();
+    if (!snap.valid()) {
+      std::cerr << "柜台账户快照无效 account_error=" << snap.account_error
+                << " positions_error=" << snap.positions_error << "，拒绝下单\n";
+      oms.project(ref, qft::domain::RejectEvent{"柜台账户快照无效"});
+      return 2;
+    }
     qft::domain::risk_gate::AccountSnapshot account;
-    account.equity = qft::domain::Money{qft::domain::Decimal::from_raw(equity * kScale)};
-    account.available = qft::domain::Money{qft::domain::Decimal::from_raw(available * kScale)};
+    account.equity = qft::domain::Money{qft::domain::Decimal::from_raw(snap.equity_raw)};
+    account.available = qft::domain::Money{qft::domain::Decimal::from_raw(snap.available_raw)};
+    account.margin_used =
+        qft::domain::Money{qft::domain::Decimal::from_raw(snap.margin_used_raw)};
     account.last_price =
         qft::domain::Price{qft::domain::Decimal::from_raw(last_price * kScale)};
+    // 持仓以交易所合约代码为键；本 CLI 只交易 --instrument 一个标的，
+    // 其余合约的持仓不映射到内部 InstrumentId，避免把别的品种当成 rb 的持仓。
+    for (const auto& [ins, position_qty] : snap.positions) {
+      if (ins == instrument) account.positions[seed.instrument] = qft::domain::Qty{position_qty};
+    }
     account.live_trading_enabled = true;
     for (const auto& [id, order] : oms.orders) {
       // 尚未落库的本次订单不能把自己当成"重复 ClientOrderId"。
@@ -504,7 +541,8 @@ int main(int argc, char** argv) {
   if (has_flag(argc, argv, "--help")) {
     std::cout << "用法: qft-trade [--feed sim|ctp] [--db <path>] [--front ... --broker ... "
                  "--investor ... --app-id ... --auth-code ... --instrument ... --price ... "
-                 "--qty ... --multiplier ... --equity ... --available ... --last-price ...]\n";
+                 "--qty ... --multiplier ... --last-price ...] [--account-refresh-ms <n>]\n"
+                 "  ctp 模式的权益/可用/保证金/持仓从柜台查询；--equity/--available 仅 sim 模式可用\n";
     return 0;
   }
   const std::string feed = option(argc, argv, "--feed", "sim");
