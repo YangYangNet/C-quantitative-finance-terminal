@@ -161,6 +161,30 @@ TEST(DomainOrder, CumulativeQuantityBeyondQtyIsRejected) {
   EXPECT_EQ(o.filled.v, 0);  // 拒绝后订单不变
 }
 
+TEST(DomainOrder, TransitionReturnsNulloptForIllegal) {
+  // transition 只回答"合法否"，nullopt = 非法；不再返回带错误码的 Result，
+  // 避免调用方（尤其 trade_ctp 适配器）把候选状态误当最终状态。
+  EXPECT_EQ(transition(OrderStatus::Created, SubmitEvent{}), OrderStatus::PendingSubmit);
+  EXPECT_FALSE(transition(OrderStatus::Created, FillEvent{Qty{1}, Price{}, "t", 1}).has_value());
+  EXPECT_FALSE(transition(OrderStatus::Rejected, FillEvent{Qty{1}, Price{}, "t", 1}).has_value());
+}
+
+TEST(DomainOrder, RejectedOrderRejectsLateFill) {
+  // 拒单从未在柜台成交：迟到成交必须被拒，否则 filled>0 是脏数据。
+  // Filled/Canceled/Expired 的迟到回报仍可更新统计（白名单未误伤）。
+  Order o = base_order();
+  ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(3, o.id, RejectEvent{"无权限"})).has_value());
+  ASSERT_EQ(o.status, OrderStatus::Rejected);
+
+  auto late = apply_event(o, event(4, o.id, FillEvent{Qty{5}, Price{Decimal::from_raw(100'000'000LL)},
+                                                     "late", 1}));
+  EXPECT_FALSE(late.has_value());
+  EXPECT_EQ(o.filled.v, 0);
+  EXPECT_EQ(o.status, OrderStatus::Rejected);
+}
+
 TEST(DomainOrder, FillDedupKeyPrefersBrokerTradeId) {
   Fill f;
   f.order_id = 1;

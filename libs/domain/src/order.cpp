@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -96,69 +97,59 @@ OrderStatus filled_status(const Order& order, Qty cumulative) noexcept {
 
 }  // namespace
 
-qft::core::Result<OrderStatus> transition(OrderStatus current,
-                                          const OrderEventData& data) noexcept {
-  const auto illegal = [current, &data] { return qft::core::Result<OrderStatus>(bad_transition(current, event_type_name(data))); };
-
+std::optional<OrderStatus> transition(OrderStatus current,
+                                      const OrderEventData& data) noexcept {
   // 终态不可迁移（迟到的 fill/cancel 只更新统计，不改状态——见 apply_event）。
-  if (is_terminal(current)) return illegal();
+  if (is_terminal(current)) return std::nullopt;
 
+  // 每个分支只在条件命中时返回候选状态；条件未命中则自然落到链尾的
+  // return nullopt。这样编译器能静态证明链尾可达，不会触发 C4702
+  // （之前链外还有一个 return illegal()，if-constexpr 链已穷尽所有类型，
+  // 它不可达，在 /WX 下被提升为 error）。
   return std::visit(
-      [&](const auto& event) -> qft::core::Result<OrderStatus> {
+      [&](const auto& event) -> std::optional<OrderStatus> {
         using T = std::decay_t<decltype(event)>;
         if constexpr (std::is_same_v<T, SubmitEvent>) {
           if (current == OrderStatus::Created) return OrderStatus::PendingSubmit;
-          return illegal();
         } else if constexpr (std::is_same_v<T, SentEvent>) {
           if (current == OrderStatus::PendingSubmit) return OrderStatus::Submitted;
-          return illegal();
         } else if constexpr (std::is_same_v<T, SendFailEvent>) {
           if (current == OrderStatus::PendingSubmit) return OrderStatus::Rejected;
-          return illegal();
         } else if constexpr (std::is_same_v<T, AckEvent>) {
           if (current == OrderStatus::Submitted) return OrderStatus::Accepted;
-          return illegal();
         } else if constexpr (std::is_same_v<T, AckFillEvent>) {
           // Submitted 直接收到带成交量的回报（成交先于报单确认到达的乱序场景）。
           if (current == OrderStatus::Submitted) return OrderStatus::PartiallyFilled;
-          return illegal();
         } else if constexpr (std::is_same_v<T, RejectEvent>) {
           if (current == OrderStatus::Submitted || current == OrderStatus::Unknown) {
             return OrderStatus::Rejected;
           }
-          return illegal();
         } else if constexpr (std::is_same_v<T, TimeoutEvent>) {
           if (current == OrderStatus::Submitted || current == OrderStatus::PendingCancel) {
             return OrderStatus::Unknown;
           }
-          return illegal();
         } else if constexpr (std::is_same_v<T, FillEvent>) {
           // Accepted / PartiallyFilled / PendingCancel 都允许成交通知。
           if (current == OrderStatus::Accepted || current == OrderStatus::PartiallyFilled ||
               current == OrderStatus::PendingCancel || current == OrderStatus::Submitted) {
             return OrderStatus::PartiallyFilled;  // 精确状态由 cumulative 在 apply 中定
           }
-          return illegal();
         } else if constexpr (std::is_same_v<T, CancelEvent>) {
           if (current == OrderStatus::Accepted || current == OrderStatus::PartiallyFilled) {
             return OrderStatus::PendingCancel;
           }
-          return illegal();
         } else if constexpr (std::is_same_v<T, CanceledEvent>) {
           if (current == OrderStatus::PendingCancel || current == OrderStatus::Unknown) {
             return OrderStatus::Canceled;
           }
-          return illegal();
         } else if constexpr (std::is_same_v<T, ExpireEvent>) {
           if (current == OrderStatus::Accepted || current == OrderStatus::PartiallyFilled) {
             return OrderStatus::Expired;
           }
-          return illegal();
         } else if constexpr (std::is_same_v<T, QueryEvent>) {
           if (current == OrderStatus::Unknown) return event.confirmed;
-          return illegal();
         }
-        return illegal();
+        return std::nullopt;
       },
       data);
 }
@@ -172,10 +163,16 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
   if (!next) {
     // 终态下只允许"迟到的成交/确认回报"更新统计（不改状态）；
     // Cancel/Submit/Sent 这类命令必须拒绝，否则等于对已结束订单重复下单。
-    const bool late_report = std::holds_alternative<FillEvent>(event.data) ||
-                             std::holds_alternative<AckFillEvent>(event.data) ||
-                             std::holds_alternative<QueryEvent>(event.data);
-    if (!terminal || !late_report) return qft::core::Result<void>(next.error());
+    // Rejected 除外：拒单从未在柜台成交，迟到成交会把 filled 累计上去，
+    // 造成"拒单却有成交量"的脏数据（Filled/Canceled/Expired 才有真实成交）。
+    const bool late_report =
+        order.status != OrderStatus::Rejected &&
+        (std::holds_alternative<FillEvent>(event.data) ||
+         std::holds_alternative<AckFillEvent>(event.data) ||
+         std::holds_alternative<QueryEvent>(event.data));
+    if (!terminal || !late_report) {
+      return qft::core::Result<void>(bad_transition(order.status, event_type_name(event.data)));
+    }
   }
 
   // 时间戳单调：created <= submitted <= acked <= last_update。

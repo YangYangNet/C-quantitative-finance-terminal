@@ -6,6 +6,7 @@
 #include <qft/core/result.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <variant>
@@ -60,9 +61,14 @@ struct OrderEvent {
 [[nodiscard]] std::string_view event_type_name(const OrderEventData& data) noexcept;
 
 // 纯迁移函数：不修改 order，只回答"该事件在当前状态下是否合法"。
-// 非法迁移返回 invalid_transition 错误（错误码 5003，文档只增不改）。
-[[nodiscard]] qft::core::Result<OrderStatus> transition(OrderStatus current,
-                                                        const OrderEventData& data) noexcept;
+// nullopt = 非法迁移；有值 = 合法的目标状态候选。
+//
+// 注意契约：成交类事件一律返回 PartiallyFilled 作为候选，**精确终态
+// （Filled / PartiallyFilled）只由 apply_event 依据累计成交量判定**。
+// 调用方（尤其 trade_ctp 适配器）不得把这里的返回值当作订单最终状态；
+// 需要"下一状态"的判定请用 apply_event 之后的 order.status。
+[[nodiscard]] std::optional<OrderStatus> transition(OrderStatus current,
+                                                    const OrderEventData& data) noexcept;
 
 // 应用事件：合法则就地更新 order（成交量/均价/时间戳/状态），记录 seq；
 // 重复 seq（<= 已应用的最大 seq 或已存在）直接返回 ok 且不改动。

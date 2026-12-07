@@ -1,9 +1,9 @@
 #pragma once
 
 #include <qft/core/decimal.hpp>
+#include <qft/core/money.hpp>
 #include <qft/core/time.hpp>
 
-#include <compare>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -15,28 +15,13 @@ namespace qft::domain {
 using Timestamp = qft::core::Timestamp;
 using Decimal = qft::core::Decimal;
 
-// 强类型金额/价格/数量：编译期禁止 Price + Qty 之类的混算。
-struct Price {
-  Decimal v{};
-  friend bool operator==(Price, Price) noexcept = default;
-  friend auto operator<=>(Price, Price) noexcept = default;
-};
-struct Money {
-  Decimal v{};
-  friend bool operator==(Money, Money) noexcept = default;
-  friend auto operator<=>(Money, Money) noexcept = default;
-};
-// 数量为整数手/股/张。文档 §2 定义为 int64_t，不用定点。
-struct Qty {
-  std::int64_t v{0};
-  friend bool operator==(Qty, Qty) noexcept = default;
-  friend auto operator<=>(Qty, Qty) noexcept = default;
-};
-
-// 名义金额：Price × Qty，用 core 的 1e-8 定点乘，饱和不回绕。
-[[nodiscard]] inline Money operator*(Price price, Qty qty) noexcept {
-  return Money{Decimal::from_raw(qft::core::mul_fixed8(price.v.raw(), qty.v))};
-}
+// 金额/价格/数量统一复用 core::money.hpp：那里已定义 strong typedef 与
+// Price × Qty 的饱和乘（溢出置 arithmetic_overflow_flag），domain 不再另造一套。
+// 两套实现曾带来两种舍入/溢出语义（domain 的 mul_fixed8 会多除一次 1e8），
+// 正是 ADR-026 要避免的重复——从 Price 就开始收敛，不留给 Fill。
+using Price = qft::core::Price;
+using Money = qft::core::Money;
+using Qty = qft::core::Qty;
 
 using InstrumentId = std::uint32_t;  // 0 = 无效
 inline constexpr InstrumentId kInvalidInstrument = 0;
