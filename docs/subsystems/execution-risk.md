@@ -40,7 +40,7 @@ public:
 
 `send_order` 必须**幂等**：同一个 `ClientOrderId` 重复提交，适配器返回"已存在"而不是重复下单。
 
-CTP 实现见 `libs/trade_ctp`（[ADR-030](../reference/adr.md)）：核心只做**报单字段翻译 + OrderRef 重绑定 + 回报去重**，把 `OnRtnOrder/OnRtnTrade` 翻成 `domain::OrderEventData` 后交给 OMS 的 `apply_event`，**不自带状态机**。关键语义：`OnRtnOrder.VolumeTraded` 是累计量（翻成 `AckFillEvent`），`OnRtnTrade.Volume` 是本次增量（在 `OrderBinding` 里按 `TradeID` 去重后累加再翻成 `FillEvent`）；`OrderSubmitStatus=InsertRejected` 才是拒单权威信号。合约代码必须由 `InstrumentRegistry` 提供，不能拿内部 `InstrumentId` 当交易所代码。真实 `TraderApi` 会话层尚未落地，本模块不可称为"已接通实盘 CTP"。
+CTP 实现见 `libs/trade_ctp`（[ADR-030/032](../reference/adr.md)）：核心只做**报单字段翻译 + OrderRef 重绑定 + 回报去重**，把 `OnRtnOrder/OnRtnTrade` 翻成 `domain::OrderEventData` 后交给 OMS 的 `apply_event`，**不自带状态机**。关键语义：`OnRtnOrder.VolumeTraded` 是累计量（翻成 `AckFillEvent`），`OnRtnTrade.Volume` 是本次增量（在 `OrderBinding` 里按 `TradeID` 去重后累加再翻成 `FillEvent`）；`OrderSubmitStatus=InsertRejected` 才是拒单权威信号。`OnRtnOrder` 的 `LimitPrice` 是委托价，翻译出的 `AckFillEvent.price` 必须为 0，domain 遇到 0 只推进累计量、不更新均价；均价只由 `OnRtnTrade` / `ReqQryTrade` 的成交价决定。合约代码必须由 `InstrumentRegistry` 提供，不能拿内部 `InstrumentId` 当交易所代码。真实 `TraderApi` 会话层已按 6.7.11 实现认证链，但**尚未做 SimNow 实盘联调**，本模块不可称为"已接通实盘 CTP"。
 
 ## 3. CTP 交易适配器
 
@@ -97,7 +97,9 @@ std::strncpy(f.OrderRef, next_order_ref(), ...);
 - 错误处理：`OnRspOrderInsert` / `OnErrRtnOrderInsert` 返回错误码；`OnRtnOrder` 的 `OrderStatus` 是权威状态；`OnRtnTrade` 是成交。
 - 编码：所有 `char*` 错误信息是 GBK，转 UTF-8 后落日志。
 
-**离线闭环**：`qft-trade --feed sim --db data/orders.db` 用固定种子剧本跑「下单 → 回报 → 审计落库」；再次执行同一命令，空 OMS 从 SQLite 按 `event_seq` 重放并与快照逐字段比对后打印终态。该模式不连接柜台，不能替代真实联调。`--feed ctp` 需 `QFT_BUILD_TRADE_CTP_SDK=ON` 且本机有交易 API；当前环境缺 `thosttraderapi_se.lib`，目标默认 OFF，SimNow 权限恢复后再做开/平今/平昨与断线重连实测（ADR-030/031）。
+**离线闭环**：`qft-trade --feed sim --db data/orders.db` 用固定种子剧本跑「下单 → 回报 → 审计落库」；再次执行同一命令，空 OMS 从 SQLite 按 `event_seq` 重放并与快照逐字段比对后打印终态。该模式不连接柜台，不能替代真实联调。
+
+**CTP 会话与审计闭环**：`--feed ctp` 在 `QFT_BUILD_TRADE_CTP_SDK=ON` 时走真实 SDK 或 CI 桩：先由 `OnFrontConnected` 触发 `ReqAuthenticate`，认证成功才 `ReqUserLogin`，登录成功才 `ReqSettlementInfoConfirm`，收到该应答成功才算 ready。断线即撤销 ready 并告警，CTP 前置由 SDK 自动重连，会话层按退避重走认证链，不在回调里二次 `Init`。入口必须先过 `RiskGate::check`（合约乘数由 `--multiplier` 从合约表带入），再 `Submit/Sent → ReqOrderInsert → Ack/AckFill/Fill → SQLite`，等终态或超时失败；支持 `--cancel-after-ms` 撤单与重启 `ReqQryOrder/ReqQryTrade` 对账。合约、价格、权益、可用、最新价、乘数都必须显式传入，不再用过期合约 rb2601/3500 的假默认值。`debug-ctp` preset 用仓库内桩编译并测试这条路径（含成交/撤单/重启/断线重登录），但**桩测试不等于 SimNow 联调**：当前本机缺 `thosttraderapi_se.lib`，实盘认证、开/平今/平昨、真实断线恢复仍待权限恢复后实测（ADR-030/031/032）。
 
 ### 3.3 撤单与查询
 

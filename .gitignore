@@ -73,6 +73,9 @@ vcpkg_installed/
 # debug information files
 *.dwo
 
+# 本地运行生成的审计库/流文件（不入版本库）
+data/
+
 # test output & cache
 Testing/
 .cache/

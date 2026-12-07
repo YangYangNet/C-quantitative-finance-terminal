@@ -558,7 +558,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 **决策**：新增 `libs/trade_ctp`（`qft_trade_ctp`），只依赖 `qft_domain + qft_core`，**只做三件事**：① `to_input_order` 把订单意图翻译成 CTP 报单字段（合约代码必须由 `InstrumentRegistry` 提供，禁止用内部 `InstrumentId` 冒充）；② `OrderBinding` 维护 `OrderRef ↔ OrderId/ClientOrderId/OrderSysID` 映射，支持从柜台回报重绑定，并用 `seen_trade_ids` 把增量成交累加成累计量；③ `ReportTranslator` 把回报翻译成 `Ack/AckFill/Reject/Canceled/Fill` 事件并按 `(OrderRef,状态,累计量,提交状态)` 与 `TradeID` 双层去重。**适配器不调用 `apply_event`、不实现状态机**，事件交给 OMS 投影。核心不 include 厂商头，用中性字段结构承载，离线可单测。
 
-**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。可选 IO 层 `libs/trade_ctp_sdk` 已实现 `ThostFtdcTraderApi` 包装（登录、结算单确认、发单、`OnRtnOrder`/`OnRtnTrade`/`OnRspOrderInsert`/`OnErrRtnOrderInsert` → `ReportTranslator`），但本机 SDK 只有行情库、缺 `thosttraderapi_se.lib`，目标默认 OFF 且未链接；**真实 SimNow 联调尚未进行**，不得称作"已接通实盘 CTP"。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责。
+**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。可选 IO 层 `libs/trade_ctp_sdk` 包装 `ThostFtdcTraderApi`（完整认证/登录/结算确认链、发单、撤单、查单、`OnRtnOrder`/`OnRtnTrade`/拒单回报 → `ReportTranslator`），会话细节见 ADR-032。本机缺 `thosttraderapi_se.lib`，默认 OFF；CI 用 `debug-ctp` 桩编译与测试。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责；**真实 SimNow 联调尚未进行**，不得称作"已接通实盘 CTP"。
 
 **已知限制（P2，v1.0 前处理）**：`OrderBinding` 目前用 `OrderRef` 单键，CTP 只在会话内保证它唯一，断线重连换 session 后重号会命中旧绑定；`find_by_sys_id` 为线性扫描（成交回报 O(n)）。接真实会话层后改用 `(TradingDay, FrontID, SessionID, OrderRef)` 复合键并建 `OrderSysID` 索引，在此之前不得把重绑定表当作跨会话权威。
 
@@ -577,6 +577,21 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 4. `recover_orders` 双向比对：既查"快照有、事件无"，也查"事件有、快照无"；任一不符累计 `inconsistent_recovery` 并拒绝启动。
 
 **后果**：协议语义由 golden 测试守住，常量再写反会被逐条断言抓住；风控阈值不再随品种乘数失真。新增依赖：`RiskRequest` 调用方必须提供正确乘数，否则默认 1 仍可能低估——上线前须用合约表覆盖校验。真实 CTP 联调仍需 SimNow 权限恢复后按开/平今/平昨逐项验。
+
+---
+
+## ADR-032：交易会话走完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp`
+
+**背景**：上一版把 `auth_code` 塞进 `ReqUserLogin.ProtocolInfo`，且 `start()` 在 `Init()` 后立刻登录；SimNow 强制终端认证时直接认证失败。`OnFrontConnected`/`OnFrontDisconnected` 没接，断线后 `logged_in_` 仍为 true、没有重登录和告警。`--feed ctp` 的 `ReportSink` 是空 lambda，`submit()` 后立刻 `return 0`，进程退出既没等终态也没落审计库。另有限价价被 `AckFillEvent` 当成交价累进均价、没有撤单/查单入口、OrderRef 硬编码、风控被绕过等问题。
+
+**决策**：
+1. 会话状态机：`OnFrontConnected → ReqAuthenticate → OnRspAuthenticate 成功 → ReqUserLogin → OnRspUserLogin 成功 → ReqSettlementInfoConfirm → OnRspSettlementInfoConfirm 成功` 才置 ready；旧请求号应答与超时请求一律丢弃/重走。所有 API 请求在工作线程发起，SPI 回调只置标志与翻译回报。
+2. `OnFrontDisconnected` 立即清 ready 并通过 `StatusSink` 告警；TCP 重连由 CTP SDK 自身完成，会话层只做指数退避的**重新认证链**，不在回调里二次 `Init`（避免多连接/资源交叉）。`trading_day_` 写入与读取加锁。
+3. `--feed ctp` 走同一套 OMS 投影：`recover_orders` → `RiskGate::check` → `Submit/Sent` → `ReportTranslator::to_input_order` → `ReqOrderInsert` → 回报逐条写 `order_events`/`orders` → 等终态或超时非零退出 → `ReqQryOrder/ReqQryTrade` 查单对账。撤单经 `ReqOrderAction`，`OnRspOrderAction`/`OnErrRtnOrderAction` 只告警不改订单状态，终态仍以 `OnRtnOrder` 为准。OrderRef 由登录回报 `MaxOrderRef` 播种 `OrderRefAllocator`，可用 `--order-ref` 覆盖。
+4. `AckFillEvent.price<=0` 表示"只确认量、无权威成交价"，domain 只推进 `filled` 不更新 `avg_fill_price`；`OnRtnOrder` 传 0，成交均价只来自 `OnRtnTrade`/查成交。拒单去重键有界（4096 条）。
+5. 新增 `debug-ctp` preset（`QFT_BUILD_TRADE_CTP_SDK=ON` + `QFT_CTP_SDK_STUB=ON`），仓库内桩头/桩库让会话层与 `--feed ctp` 进 CI；不提供过期合约/价格的默认假数据。
+
+**后果**：桩测试覆盖认证顺序、断线撤销 ready 后重登录、撤单、查单对账、成交均价，以及 CLI 成交/撤单/重启两条闭环；此前 265 行适配器代码从未进 CI 的缺口被堵上。撤单被拒、查询失败只通过 `StatusSink` 告警，不推进 domain 状态。仍是桩环境：真实 SimNow 认证、开/平今/平昨、真实断线恢复与夜盘对拍未验，不得据此宣称 M5 完成或打 `v0.5-ctp`。跨 session 的 OrderRef 单键与 `find_by_sys_id` 线性扫描仍是 P2，v1.0 前改复合键与索引。
 
 ---
 
@@ -615,6 +630,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 029 | 事前风控是纯函数，拒单原因由调用方入审计 | Accepted |
 | 030 | 交易 CTP 适配器只做翻译、重绑定与回报去重 | Accepted |
 | 031 | 协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查 | Accepted |
+| 032 | 交易会话完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp` | Accepted |
 
 ---
 

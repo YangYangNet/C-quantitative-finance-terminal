@@ -98,6 +98,10 @@ cmake --build --preset debug
 ctest --preset debug
 ```
 
+交易 SDK（可选）单独用 `debug-ctp` preset：`QFT_BUILD_TRADE_CTP_SDK=ON` +
+`QFT_CTP_SDK_STUB=ON`，用仓库内桩头/桩库把会话层与 `qft-trade --feed ctp` 编进 CI。
+桩不是厂商 SDK，桩测试通过不等于实盘联调通过。
+
 ### 2.3 依赖
 
 - `vcpkg.json` 用 manifest 模式，版本基线锁定（`builtin-baseline` 指向具体 commit）。
