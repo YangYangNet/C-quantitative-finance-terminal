@@ -173,6 +173,20 @@ Result<void> done(const Statement& stmt) {
   return fail(Status::internal_error, std::string{"SQLite 写入失败: "} + sqlite3_errmsg(sqlite3_db_handle(stmt.get())));
 }
 
+// 旧库没有未定价数量列：按 0 迁移。事件日志完整，重放时仍会从零价回报
+// 重建该字段；缺列静默当 0 只在老快照上没有零价成交时等价。
+Result<void> ensure_unpriced_column(sqlite3* db) {
+  auto stmt = Statement::prepare(
+      db, "SELECT COUNT(*) FROM pragma_table_info('orders') WHERE name='unpriced_filled';");
+  if (!stmt) return stmt.error();
+  if (sqlite3_step(stmt->get()) != SQLITE_ROW) {
+    return fail(Status::internal_error, std::string{"检查 orders 列失败: "} + sqlite3_errmsg(db));
+  }
+  const int count = sqlite3_column_int(stmt->get(), 0);
+  if (count > 0) return Result<void>::ok();
+  return exec(db, "ALTER TABLE orders ADD COLUMN unpriced_filled INTEGER NOT NULL DEFAULT 0;");
+}
+
 std::string column_text(sqlite3_stmt* stmt, int index) {
   const auto* text = reinterpret_cast<const char*>(sqlite3_column_text(stmt, index));
   return text == nullptr ? std::string{} : std::string{text};
@@ -340,6 +354,7 @@ CREATE TABLE IF NOT EXISTS orders (
   status        INTEGER NOT NULL,
   filled        INTEGER NOT NULL,
   avg_price     INTEGER NOT NULL,
+  unpriced_filled INTEGER NOT NULL DEFAULT 0,
   updated_ts_ns INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS order_events (
@@ -352,6 +367,8 @@ CREATE TABLE IF NOT EXISTS order_events (
 CREATE INDEX IF NOT EXISTS idx_order_events_ref ON order_events(order_ref, event_seq);
 )SQL");
   if (!schema) return Result<OrderStore>::fail(schema.error());
+  auto migrated = ensure_unpriced_column(raw);
+  if (!migrated) return Result<OrderStore>::fail(migrated.error());
   return Result<OrderStore>::ok(OrderStore{std::move(impl)});
 }
 
@@ -370,9 +387,11 @@ Result<void> OrderStore::write_batch(const std::vector<OrderEvent>& events,
   }
   auto order_stmt = Statement::prepare(db,
       "INSERT INTO orders(order_ref, client_tag, instrument, status, filled, avg_price, "
-      "updated_ts_ns) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(order_ref) DO UPDATE SET "
+      "unpriced_filled, updated_ts_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+      "ON CONFLICT(order_ref) DO UPDATE SET "
       "client_tag=excluded.client_tag, instrument=excluded.instrument, status=excluded.status, "
       "filled=excluded.filled, avg_price=excluded.avg_price, "
+      "unpriced_filled=excluded.unpriced_filled, "
       "updated_ts_ns=excluded.updated_ts_ns;");
   if (!order_stmt) {
     (void)exec(db, "ROLLBACK;");
@@ -410,14 +429,16 @@ Result<void> OrderStore::write_batch(const std::vector<OrderEvent>& events,
     auto r4 = bind_i64(*order_stmt, 4, static_cast<std::int64_t>(order.status));
     auto r5 = bind_i64(*order_stmt, 5, order.filled.v);
     auto r6 = bind_i64(*order_stmt, 6, order.avg_fill_price.raw());
-    auto r7 = bind_i64(*order_stmt, 7, order.last_update_ts.time_since_epoch().count());
-    if (!r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !r7) {
+    auto r7 = bind_i64(*order_stmt, 7, order.unpriced_filled.v);
+    auto r8 = bind_i64(*order_stmt, 8, order.last_update_ts.time_since_epoch().count());
+    if (!r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !r7 || !r8) {
       (void)exec(db, "ROLLBACK;");
       return !r1 ? r1.error()
                  : !r2 ? r2.error()
                        : !r3 ? r3.error()
                              : !r4 ? r4.error()
-                                   : !r5 ? r5.error() : !r6 ? r6.error() : r7.error();
+                                   : !r5 ? r5.error()
+                                         : !r6 ? r6.error() : !r7 ? r7.error() : r8.error();
     }
     auto write = done(*order_stmt);
     if (!write) {
@@ -464,8 +485,8 @@ Result<std::vector<StoredEventRow>> OrderStore::load_event_rows() const {
 
 Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows() const {
   auto stmt = Statement::prepare(impl_->db,
-      "SELECT order_ref, client_tag, instrument, status, filled, avg_price, updated_ts_ns "
-      "FROM orders ORDER BY order_ref;");
+      "SELECT order_ref, client_tag, instrument, status, filled, avg_price, unpriced_filled, "
+      "updated_ts_ns FROM orders ORDER BY order_ref;");
   if (!stmt) return Result<std::vector<StoredOrderRow>>::fail(stmt.error());
   std::vector<StoredOrderRow> rows;
   while (true) {
@@ -482,7 +503,8 @@ Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows() const {
     row.status = sqlite3_column_int(stmt->get(), 3);
     row.filled = sqlite3_column_int64(stmt->get(), 4);
     row.avg_price = sqlite3_column_int64(stmt->get(), 5);
-    row.updated_ts_ns = sqlite3_column_int64(stmt->get(), 6);
+    row.unpriced_filled = sqlite3_column_int64(stmt->get(), 6);
+    row.updated_ts_ns = sqlite3_column_int64(stmt->get(), 7);
     rows.push_back(std::move(row));
   }
   return Result<std::vector<StoredOrderRow>>::ok(std::move(rows));
@@ -575,6 +597,10 @@ Result<RecoveryResult> recover_orders(const OrderStore& store, const SeedFactory
     }
     if (restored.avg_fill_price.raw() != row.avg_price) {
       report(ref, "avg_price", std::to_string(row.avg_price), std::to_string(restored.avg_fill_price.raw()));
+    }
+    if (restored.unpriced_filled.v != row.unpriced_filled) {
+      report(ref, "unpriced_filled", std::to_string(row.unpriced_filled),
+             std::to_string(restored.unpriced_filled.v));
     }
     const std::int64_t updated_ns = restored.last_update_ts.time_since_epoch().count();
     if (updated_ns != row.updated_ts_ns) {

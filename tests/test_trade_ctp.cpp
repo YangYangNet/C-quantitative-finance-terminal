@@ -6,6 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#ifdef QFT_CTP_HAS_OFFICIAL_HEADER
+#include <ctp_official_golden.hpp>
+#endif
+
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -43,7 +47,7 @@ tc::CtpTradeField trade_field(std::string trade_id, std::int32_t volume, double 
 }
 
 tc::CtpOrderField order_field(std::string_view status, std::int32_t traded,
-                              std::string_view submit = tc::submit_status::kInsertAccepted) {
+                              std::string_view submit = tc::submit_status::kAccepted) {
   tc::CtpOrderField f;
   f.order_ref = "1000001";
   f.order_sys_id = "SYS-1";
@@ -75,14 +79,16 @@ TEST(TradeCtpBinding, BindAndRebindFromReport) {
       << "同一 OrderRef 不得覆盖";
 
   EXPECT_TRUE(binding.rebind_from_report("1000001", "SYS-1", 1, 42));
-  const tc::BindingEntry* entry = binding.find_by_ref("1000001");
-  ASSERT_NE(entry, nullptr);
+  const auto entry = binding.find_by_ref("1000001");
+  ASSERT_TRUE(entry.has_value());
   EXPECT_EQ(entry->local_id, 7U);
   EXPECT_EQ(entry->order_sys_id, "SYS-1");
   EXPECT_EQ(entry->front_id, 1);
   EXPECT_EQ(entry->session_id, 42);
-  EXPECT_EQ(binding.find_by_sys_id("SYS-1"), entry);
-  EXPECT_EQ(binding.find_by_ref("9999999"), nullptr);
+  const auto by_sys = binding.find_by_sys_id("SYS-1");
+  ASSERT_TRUE(by_sys.has_value());
+  EXPECT_EQ(by_sys->local_id, entry->local_id);
+  EXPECT_FALSE(binding.find_by_ref("9999999").has_value());
 }
 
 TEST(TradeCtpBinding, DuplicateTradeIdDoesNotAccumulate) {
@@ -171,6 +177,13 @@ TEST(TradeCtpTranslator, RejectCarriesReasonAndCanceledIsRecognized) {
   ASSERT_NE(reject, nullptr);
   EXPECT_EQ(reject->reason, "资金不足");
 
+  // '2' 是 ModifySubmitted，不是拒单；上一版常量错位会在这里现形。
+  auto modify_submitted =
+      translator.translate_order(order_field(tc::order_status::kNoTradeQueueing, 0,
+                                             tc::submit_status::kModifySubmitted));
+  ASSERT_TRUE(modify_submitted.has_value());
+  EXPECT_FALSE(std::holds_alternative<RejectEvent>(*modify_submitted));
+
   auto canceled = translator.translate_order(order_field(tc::order_status::kCanceled, 0));
   ASSERT_TRUE(canceled.has_value());
   EXPECT_TRUE(std::holds_alternative<CanceledEvent>(*canceled));
@@ -189,6 +202,20 @@ TEST(TradeCtpProtocolGolden, ConstantsMatchOfficialCtpHeader) {
   EXPECT_EQ(c::kCloseYesterday, "4");
   EXPECT_EQ(c::kAnyPrice, "1");
   EXPECT_EQ(c::kLimitPrice, "2");
+  EXPECT_EQ(c::kBestPrice, "3");
+  EXPECT_EQ(c::kLastPrice, "4");
+  EXPECT_EQ(c::kLastPricePlusOneTicks, "5");
+  EXPECT_EQ(c::kLastPricePlusTwoTicks, "6");
+  EXPECT_EQ(c::kLastPricePlusThreeTicks, "7");
+  EXPECT_EQ(c::kAskPrice1, "8");
+  EXPECT_EQ(c::kAskPrice1PlusOneTicks, "9");
+  EXPECT_EQ(c::kAskPrice1PlusTwoTicks, "A");
+  EXPECT_EQ(c::kAskPrice1PlusThreeTicks, "B");
+  EXPECT_EQ(c::kBidPrice1, "C");
+  EXPECT_EQ(c::kBidPrice1PlusOneTicks, "D");
+  EXPECT_EQ(c::kBidPrice1PlusTwoTicks, "E");
+  EXPECT_EQ(c::kBidPrice1PlusThreeTicks, "F");
+  EXPECT_EQ(c::kFiveLevelPrice, "G");
   EXPECT_EQ(c::kIOC, "1");
   EXPECT_EQ(c::kGFS, "2");
   EXPECT_EQ(c::kGFD, "3");
@@ -199,14 +226,63 @@ TEST(TradeCtpProtocolGolden, ConstantsMatchOfficialCtpHeader) {
   EXPECT_EQ(c::kMV, "2");
   EXPECT_EQ(c::kCV, "3");
   EXPECT_EQ(c::kImmediately, "1");
+  EXPECT_EQ(c::kTouch, "2");
+  EXPECT_EQ(c::kTouchProfit, "3");
+  EXPECT_EQ(c::kParkedOrder, "4");
   EXPECT_EQ(c::kLastPriceGreaterThanStopPrice, "5");
   EXPECT_EQ(c::kLastPriceGreaterEqualStopPrice, "6");
   EXPECT_EQ(c::kLastPriceLesserThanStopPrice, "7");
   EXPECT_EQ(c::kLastPriceLesserEqualStopPrice, "8");
+  EXPECT_EQ(c::kAskPriceGreaterThanStopPrice, "9");
+  EXPECT_EQ(c::kAskPriceGreaterEqualStopPrice, "A");
+  EXPECT_EQ(c::kAskPriceLesserThanStopPrice, "B");
+  EXPECT_EQ(c::kAskPriceLesserEqualStopPrice, "C");
+  EXPECT_EQ(c::kBidPriceGreaterThanStopPrice, "D");
+  EXPECT_EQ(c::kBidPriceGreaterEqualStopPrice, "E");
+  EXPECT_EQ(c::kBidPriceLesserThanStopPrice, "F");
+  EXPECT_EQ(c::kBidPriceLesserEqualStopPrice, "H");
   EXPECT_EQ(c::kSpeculation, "1");
   EXPECT_EQ(c::kArbitrage, "2");
   EXPECT_EQ(c::kHedge, "3");
+  EXPECT_EQ(c::kMarketMaker, "5");
+  EXPECT_EQ(c::kSpecHedge, "6");
+  EXPECT_EQ(c::kHedgeSpec, "7");
   EXPECT_EQ(c::kNotForceClose, "0");
+  EXPECT_EQ(c::kLackDeposit, "1");
+  EXPECT_EQ(c::kClientOverPositionLimit, "2");
+  EXPECT_EQ(c::kMemberOverPositionLimit, "3");
+  EXPECT_EQ(c::kNotMultiple, "4");
+  EXPECT_EQ(c::kViolation, "5");
+  EXPECT_EQ(c::kOther, "6");
+  EXPECT_EQ(c::kPersonDeliv, "7");
+  EXPECT_EQ(c::kNotverifycapital, "8");
+  EXPECT_EQ(c::kLocalLackDeposit, "9");
+  EXPECT_EQ(c::kLocalViolationNocheck, "a");
+  EXPECT_EQ(c::kLocalViolation, "b");
+
+  // 上一轮抄反的两组：撤单 ActionFlag 必须是删除('0')，'3' 是改单。
+  EXPECT_EQ(c::kActionDelete, "0");
+  EXPECT_EQ(c::kActionModify, "3");
+  // OrderSubmitStatus：'4' 才是 InsertRejected，'2' 是 ModifySubmitted。
+  EXPECT_EQ(c::kInsertSubmitted, "0");
+  EXPECT_EQ(c::kCancelSubmitted, "1");
+  EXPECT_EQ(c::kModifySubmitted, "2");
+  EXPECT_EQ(c::kAccepted, "3");
+  EXPECT_EQ(c::kInsertRejected, "4");
+  EXPECT_EQ(c::kCancelRejected, "5");
+  EXPECT_EQ(c::kModifyRejected, "6");
+  EXPECT_EQ(tc::submit_status::kInsertRejected, "4");
+
+  // OrderStatus 全表（含 appear-on-wire 的 b/c）。
+  EXPECT_EQ(c::kAllTraded, "0");
+  EXPECT_EQ(c::kPartTradedQueueing, "1");
+  EXPECT_EQ(c::kPartTradedNotQueueing, "2");
+  EXPECT_EQ(c::kNoTradeQueueing, "3");
+  EXPECT_EQ(c::kNoTradeNotQueueing, "4");
+  EXPECT_EQ(c::kCanceled, "5");
+  EXPECT_EQ(c::kUnknown, "a");
+  EXPECT_EQ(c::kNotTouched, "b");
+  EXPECT_EQ(c::kTouched, "c");
 
   EXPECT_EQ(tc::direction_of(Side::Buy), "0");
   EXPECT_EQ(tc::offset_flag_of(Offset::Open).value_or(""), "0");
@@ -218,6 +294,99 @@ TEST(TradeCtpProtocolGolden, ConstantsMatchOfficialCtpHeader) {
   EXPECT_EQ(tc::hedge_flag_of(qft::domain::HedgeFlag::Speculation), "1");
   EXPECT_EQ(tc::hedge_flag_of(qft::domain::HedgeFlag::Hedge), "3");
 }
+
+#ifdef QFT_CTP_HAS_OFFICIAL_HEADER
+// 真正的反自证循环：只有配置了 QFT_CTP_HEADER_DIR 才编进来，
+// 直接把仓库常量表与厂商 6.7.11 头的 #define 逐条对拍。
+TEST(TradeCtpProtocolGolden, EveryConstantMatchesVendorHeaderMacro) {
+  namespace c = tc::ctp_const;
+  namespace g = qft::ctp_golden;
+  EXPECT_EQ(c::kBuy, g::THOST_FTDC_D_Buy);
+  EXPECT_EQ(c::kSell, g::THOST_FTDC_D_Sell);
+  EXPECT_EQ(c::kOpen, g::THOST_FTDC_OF_Open);
+  EXPECT_EQ(c::kClose, g::THOST_FTDC_OF_Close);
+  EXPECT_EQ(c::kForceClose, g::THOST_FTDC_OF_ForceClose);
+  EXPECT_EQ(c::kCloseToday, g::THOST_FTDC_OF_CloseToday);
+  EXPECT_EQ(c::kCloseYesterday, g::THOST_FTDC_OF_CloseYesterday);
+  EXPECT_EQ(c::kAnyPrice, g::THOST_FTDC_OPT_AnyPrice);
+  EXPECT_EQ(c::kLimitPrice, g::THOST_FTDC_OPT_LimitPrice);
+  EXPECT_EQ(c::kBestPrice, g::THOST_FTDC_OPT_BestPrice);
+  EXPECT_EQ(c::kLastPrice, g::THOST_FTDC_OPT_LastPrice);
+  EXPECT_EQ(c::kLastPricePlusOneTicks, g::THOST_FTDC_OPT_LastPricePlusOneTicks);
+  EXPECT_EQ(c::kLastPricePlusTwoTicks, g::THOST_FTDC_OPT_LastPricePlusTwoTicks);
+  EXPECT_EQ(c::kLastPricePlusThreeTicks, g::THOST_FTDC_OPT_LastPricePlusThreeTicks);
+  EXPECT_EQ(c::kAskPrice1, g::THOST_FTDC_OPT_AskPrice1);
+  EXPECT_EQ(c::kAskPrice1PlusOneTicks, g::THOST_FTDC_OPT_AskPrice1PlusOneTicks);
+  EXPECT_EQ(c::kAskPrice1PlusTwoTicks, g::THOST_FTDC_OPT_AskPrice1PlusTwoTicks);
+  EXPECT_EQ(c::kAskPrice1PlusThreeTicks, g::THOST_FTDC_OPT_AskPrice1PlusThreeTicks);
+  EXPECT_EQ(c::kBidPrice1, g::THOST_FTDC_OPT_BidPrice1);
+  EXPECT_EQ(c::kBidPrice1PlusOneTicks, g::THOST_FTDC_OPT_BidPrice1PlusOneTicks);
+  EXPECT_EQ(c::kBidPrice1PlusTwoTicks, g::THOST_FTDC_OPT_BidPrice1PlusTwoTicks);
+  EXPECT_EQ(c::kBidPrice1PlusThreeTicks, g::THOST_FTDC_OPT_BidPrice1PlusThreeTicks);
+  EXPECT_EQ(c::kFiveLevelPrice, g::THOST_FTDC_OPT_FiveLevelPrice);
+  EXPECT_EQ(c::kIOC, g::THOST_FTDC_TC_IOC);
+  EXPECT_EQ(c::kGFS, g::THOST_FTDC_TC_GFS);
+  EXPECT_EQ(c::kGFD, g::THOST_FTDC_TC_GFD);
+  EXPECT_EQ(c::kGTD, g::THOST_FTDC_TC_GTD);
+  EXPECT_EQ(c::kGTC, g::THOST_FTDC_TC_GTC);
+  EXPECT_EQ(c::kGFA, g::THOST_FTDC_TC_GFA);
+  EXPECT_EQ(c::kAV, g::THOST_FTDC_VC_AV);
+  EXPECT_EQ(c::kMV, g::THOST_FTDC_VC_MV);
+  EXPECT_EQ(c::kCV, g::THOST_FTDC_VC_CV);
+  EXPECT_EQ(c::kImmediately, g::THOST_FTDC_CC_Immediately);
+  EXPECT_EQ(c::kTouch, g::THOST_FTDC_CC_Touch);
+  EXPECT_EQ(c::kTouchProfit, g::THOST_FTDC_CC_TouchProfit);
+  EXPECT_EQ(c::kParkedOrder, g::THOST_FTDC_CC_ParkedOrder);
+  EXPECT_EQ(c::kLastPriceGreaterThanStopPrice, g::THOST_FTDC_CC_LastPriceGreaterThanStopPrice);
+  EXPECT_EQ(c::kLastPriceGreaterEqualStopPrice, g::THOST_FTDC_CC_LastPriceGreaterEqualStopPrice);
+  EXPECT_EQ(c::kLastPriceLesserThanStopPrice, g::THOST_FTDC_CC_LastPriceLesserThanStopPrice);
+  EXPECT_EQ(c::kLastPriceLesserEqualStopPrice, g::THOST_FTDC_CC_LastPriceLesserEqualStopPrice);
+  EXPECT_EQ(c::kAskPriceGreaterThanStopPrice, g::THOST_FTDC_CC_AskPriceGreaterThanStopPrice);
+  EXPECT_EQ(c::kAskPriceGreaterEqualStopPrice, g::THOST_FTDC_CC_AskPriceGreaterEqualStopPrice);
+  EXPECT_EQ(c::kAskPriceLesserThanStopPrice, g::THOST_FTDC_CC_AskPriceLesserThanStopPrice);
+  EXPECT_EQ(c::kAskPriceLesserEqualStopPrice, g::THOST_FTDC_CC_AskPriceLesserEqualStopPrice);
+  EXPECT_EQ(c::kBidPriceGreaterThanStopPrice, g::THOST_FTDC_CC_BidPriceGreaterThanStopPrice);
+  EXPECT_EQ(c::kBidPriceGreaterEqualStopPrice, g::THOST_FTDC_CC_BidPriceGreaterEqualStopPrice);
+  EXPECT_EQ(c::kBidPriceLesserThanStopPrice, g::THOST_FTDC_CC_BidPriceLesserThanStopPrice);
+  EXPECT_EQ(c::kBidPriceLesserEqualStopPrice, g::THOST_FTDC_CC_BidPriceLesserEqualStopPrice);
+  EXPECT_EQ(c::kSpeculation, g::THOST_FTDC_HF_Speculation);
+  EXPECT_EQ(c::kArbitrage, g::THOST_FTDC_HF_Arbitrage);
+  EXPECT_EQ(c::kHedge, g::THOST_FTDC_HF_Hedge);
+  EXPECT_EQ(c::kMarketMaker, g::THOST_FTDC_HF_MarketMaker);
+  EXPECT_EQ(c::kSpecHedge, g::THOST_FTDC_HF_SpecHedge);
+  EXPECT_EQ(c::kHedgeSpec, g::THOST_FTDC_HF_HedgeSpec);
+  EXPECT_EQ(c::kNotForceClose, g::THOST_FTDC_FCC_NotForceClose);
+  EXPECT_EQ(c::kLackDeposit, g::THOST_FTDC_FCC_LackDeposit);
+  EXPECT_EQ(c::kClientOverPositionLimit, g::THOST_FTDC_FCC_ClientOverPositionLimit);
+  EXPECT_EQ(c::kMemberOverPositionLimit, g::THOST_FTDC_FCC_MemberOverPositionLimit);
+  EXPECT_EQ(c::kNotMultiple, g::THOST_FTDC_FCC_NotMultiple);
+  EXPECT_EQ(c::kViolation, g::THOST_FTDC_FCC_Violation);
+  EXPECT_EQ(c::kOther, g::THOST_FTDC_FCC_Other);
+  EXPECT_EQ(c::kPersonDeliv, g::THOST_FTDC_FCC_PersonDeliv);
+  EXPECT_EQ(c::kNotverifycapital, g::THOST_FTDC_FCC_Notverifycapital);
+  EXPECT_EQ(c::kLocalLackDeposit, g::THOST_FTDC_FCC_LocalLackDeposit);
+  EXPECT_EQ(c::kLocalViolationNocheck, g::THOST_FTDC_FCC_LocalViolationNocheck);
+  EXPECT_EQ(c::kLocalViolation, g::THOST_FTDC_FCC_LocalViolation);
+  EXPECT_EQ(c::kActionDelete, g::THOST_FTDC_AF_Delete);
+  EXPECT_EQ(c::kActionModify, g::THOST_FTDC_AF_Modify);
+  EXPECT_EQ(c::kInsertSubmitted, g::THOST_FTDC_OSS_InsertSubmitted);
+  EXPECT_EQ(c::kCancelSubmitted, g::THOST_FTDC_OSS_CancelSubmitted);
+  EXPECT_EQ(c::kModifySubmitted, g::THOST_FTDC_OSS_ModifySubmitted);
+  EXPECT_EQ(c::kAccepted, g::THOST_FTDC_OSS_Accepted);
+  EXPECT_EQ(c::kInsertRejected, g::THOST_FTDC_OSS_InsertRejected);
+  EXPECT_EQ(c::kCancelRejected, g::THOST_FTDC_OSS_CancelRejected);
+  EXPECT_EQ(c::kModifyRejected, g::THOST_FTDC_OSS_ModifyRejected);
+  EXPECT_EQ(c::kAllTraded, g::THOST_FTDC_OST_AllTraded);
+  EXPECT_EQ(c::kPartTradedQueueing, g::THOST_FTDC_OST_PartTradedQueueing);
+  EXPECT_EQ(c::kPartTradedNotQueueing, g::THOST_FTDC_OST_PartTradedNotQueueing);
+  EXPECT_EQ(c::kNoTradeQueueing, g::THOST_FTDC_OST_NoTradeQueueing);
+  EXPECT_EQ(c::kNoTradeNotQueueing, g::THOST_FTDC_OST_NoTradeNotQueueing);
+  EXPECT_EQ(c::kCanceled, g::THOST_FTDC_OST_Canceled);
+  EXPECT_EQ(c::kUnknown, g::THOST_FTDC_OST_Unknown);
+  EXPECT_EQ(c::kNotTouched, g::THOST_FTDC_OST_NotTouched);
+  EXPECT_EQ(c::kTouched, g::THOST_FTDC_OST_Touched);
+}
+#endif
 
 TEST(TradeCtpProtocolGolden, OrderFieldsUseOfficialConstants) {
   Order order = qft::domain::make_order(7, ClientOrderId{"ma-20261207-0001"}, 1, Side::Buy,

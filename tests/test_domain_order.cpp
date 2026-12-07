@@ -17,6 +17,8 @@ namespace {
 using namespace qft::domain;
 using qft::core::Status;
 
+constexpr std::int64_t kScale = Decimal::kScale;
+
 Order base_order(OrderId id = 1, Qty qty = Qty{10}) {
   return make_order(id, ClientOrderId{"ma-20261207-0001"}, 7, Side::Buy, Offset::Open,
                     OrderType::Limit, qty, Price{Decimal::from_raw(3'500'000'000LL)},
@@ -263,6 +265,41 @@ TEST(DomainOrder, ZeroPriceFillOnlyAdvancesQuantity) {
   EXPECT_EQ(o.filled.v, 4);
   EXPECT_EQ(o.avg_fill_price.raw(), 3'500'000'000LL) << "量推进了，均价不能被限价覆盖";
   EXPECT_EQ(o.status, OrderStatus::PartiallyFilled);
+}
+
+TEST(DomainOrder, ZeroPriceAckFillThenTradeWithSameCumulativePricesAverage) {
+  // CTP 常见乱序：OnRtnOrder 先把累计量推上来（无成交价），OnRtnTrade 随后
+  // 带同一个累计量和真实成交价。若拿 filled 当定价进度，这笔成交会被跳过，
+  // 均价恒为 0、PnL 全错。未定价数量必须单独记账。
+  Order o = base_order(10, Qty{10});
+  ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(3, o.id, AckEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(4, o.id, AckFillEvent{Qty{4}, Price{}, 0})).has_value());
+  EXPECT_EQ(o.filled.v, 4);
+  EXPECT_EQ(o.unpriced_filled.v, 4);
+  EXPECT_EQ(o.avg_fill_price.raw(), 0);
+
+  ASSERT_TRUE(apply_event(o,
+                          event(5, o.id, FillEvent{Qty{4},
+                                                   Price{Decimal::from_raw(3500 * kScale)},
+                                                   "t-1", 1}))
+                  .has_value());
+  EXPECT_EQ(o.filled.v, 4);
+  EXPECT_EQ(o.unpriced_filled.v, 0);
+  EXPECT_EQ(o.avg_fill_price.raw(), 3500 * kScale);
+  EXPECT_EQ(o.status, OrderStatus::PartiallyFilled);
+
+  // 再走一遍：零价推进到 6 手，后到的 6 手成交价 3600 只补 2 手，均价按 6 手加权重算。
+  ASSERT_TRUE(apply_event(o, event(6, o.id, AckFillEvent{Qty{6}, Price{}, 0})).has_value());
+  EXPECT_EQ(o.unpriced_filled.v, 2);
+  ASSERT_TRUE(apply_event(o,
+                          event(7, o.id, FillEvent{Qty{6},
+                                                   Price{Decimal::from_raw(3600 * kScale)},
+                                                   "t-2", 1}))
+                  .has_value());
+  EXPECT_EQ(o.unpriced_filled.v, 0);
+  EXPECT_EQ(o.avg_fill_price.raw(), 353'333'333'333LL);
 }
 
 TEST(DomainOrder, FillDedupKeyPrefersBrokerTradeId) {

@@ -260,11 +260,31 @@ struct TraderSdkAdapter::Impl final {
     }
   }
 
+  // ready/pending_queries 的修改与唤醒必须落在同一把锁内：否则
+  // wait_until_ready/wait_queries_done 在 mu_ 下读 predicate、notify 却在锁外发，
+  // 会出现"检查完还没睡、唤醒已经过去"的丢唤醒窗口（CI 偶发假超时）。
+  void set_ready(bool value) noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    ready_.store(value, std::memory_order_release);
+    cv_.notify_all();
+  }
+
+  void begin_query() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    pending_queries_.fetch_add(1, std::memory_order_release);
+  }
+
+  void finish_query() noexcept {
+    std::lock_guard<std::mutex> lock(mu_);
+    pending_queries_.fetch_sub(1, std::memory_order_release);
+    cv_.notify_all();
+  }
+
   void reset_session_chain() noexcept {
     need_auth_.store(true, std::memory_order_release);
     need_login_.store(false, std::memory_order_release);
     need_settle_.store(false, std::memory_order_release);
-    ready_.store(false, std::memory_order_release);
+    set_ready(false);
     stage_deadline_ms_.store(0, std::memory_order_release);
   }
 
@@ -288,7 +308,6 @@ struct TraderSdkAdapter::Impl final {
     retry_at_ms_.store(0, std::memory_order_release);
     reset_session_chain();
     publish(SessionState::Connecting, "交易前置已连接，开始认证", 0);
-    cv_.notify_all();
   }
 
   void on_front_disconnected(int reason) noexcept {
@@ -298,7 +317,6 @@ struct TraderSdkAdapter::Impl final {
     reset_session_chain();
     reconnect_attempts_.fetch_add(1, std::memory_order_relaxed);
     publish(SessionState::Disconnected, "交易前置断开，等待 SDK 重连", reason);
-    cv_.notify_all();
   }
 
   void on_authenticate(bool success, std::string_view message, int request_id) noexcept {
@@ -345,10 +363,9 @@ struct TraderSdkAdapter::Impl final {
       publish(SessionState::Failed, "结算单确认失败：" + std::string{message}, 0);
       return;
     }
-    ready_.store(true, std::memory_order_release);
+    set_ready(true);
     stage_deadline_ms_.store(0, std::memory_order_release);
     publish(SessionState::Ready, "会话就绪", 0);
-    cv_.notify_all();
   }
 
   void on_order(CThostFtdcOrderField* field) noexcept {
@@ -398,10 +415,7 @@ struct TraderSdkAdapter::Impl final {
       query.price = qft::domain::Price{};
       emit(out.order_ref, std::move(query));
     }
-    if (is_last) {
-      pending_queries_.fetch_sub(1, std::memory_order_release);
-      cv_.notify_all();
-    }
+    if (is_last) finish_query();
   }
 
   void on_query_trade(CThostFtdcTradeField* field, CThostFtdcRspInfoField* info, int request_id,
@@ -429,10 +443,7 @@ struct TraderSdkAdapter::Impl final {
       auto event = translator.translate_trade(fake);
       if (event) emit(fake.order_ref, std::move(*event));
     }
-    if (is_last) {
-      pending_queries_.fetch_sub(1, std::memory_order_release);
-      cv_.notify_all();
-    }
+    if (is_last) finish_query();
   }
 
   void on_order_action_reject(std::string_view order_ref, std::string_view message) noexcept {
@@ -465,8 +476,8 @@ struct TraderSdkAdapter::Impl final {
   void emit(const std::string& order_ref, OrderEventData data) {
     // 回报可能来自多个 SDK 线程；串行化 sink 调用，上层分配 event_seq 才不会撞号。
     std::lock_guard<std::mutex> lock(report_mu_);
-    const auto* entry = binding.find_by_ref(order_ref);
-    if (entry == nullptr || !sink) return;  // 未绑定的回报不进 OMS
+    const auto entry = binding.find_by_ref(order_ref);
+    if (!entry || !sink) return;  // 未绑定的回报不进 OMS
     sink(Report{entry->local_id, std::move(data)});
   }
 
@@ -482,8 +493,8 @@ struct TraderSdkAdapter::Impl final {
     }
     reject_keys_.push_back(key);
     if (message.empty()) message = "CTP 报单错误 " + std::to_string(error_id);
-    const auto* entry = binding.find_by_ref(ref);
-    if (entry == nullptr || !sink) return;
+    const auto entry = binding.find_by_ref(ref);
+    if (!entry || !sink) return;
     sink(Report{entry->local_id, OrderEventData{qft::domain::RejectEvent{std::move(message)}}});
   }
 
@@ -505,6 +516,7 @@ struct TraderSdkAdapter::Impl final {
       snapshot.reason = reason;
       snapshot.attempt = reconnect_attempts_.load(std::memory_order_relaxed);
       snapshot.sink = status_sink;
+      cv_.notify_all();  // 状态与唤醒同一把锁
     }
     deliver(std::move(snapshot));
   }
@@ -727,9 +739,9 @@ int TraderSdkAdapter::query_orders() {
   copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
   const int id = impl_->next_request_id();
   impl_->orders_query_id_.store(id, std::memory_order_release);
-  impl_->pending_queries_.fetch_add(1, std::memory_order_release);
+  impl_->begin_query();
   if (impl_->api_->ReqQryOrder(&field, id) != 0) {
-    impl_->pending_queries_.fetch_sub(1, std::memory_order_release);
+    impl_->finish_query();
     impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
     return -1;
   }
@@ -746,9 +758,9 @@ int TraderSdkAdapter::query_trades() {
   copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
   const int id = impl_->next_request_id();
   impl_->trades_query_id_.store(id, std::memory_order_release);
-  impl_->pending_queries_.fetch_add(1, std::memory_order_release);
+  impl_->begin_query();
   if (impl_->api_->ReqQryTrade(&field, id) != 0) {
-    impl_->pending_queries_.fetch_sub(1, std::memory_order_release);
+    impl_->finish_query();
     impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
     return -1;
   }

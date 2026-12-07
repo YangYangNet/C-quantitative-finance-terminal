@@ -231,22 +231,24 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
       return qft::core::Result<void>(qft::core::make_error(
           qft::core::Status::invalid_transition, "累计成交量越界，违反 0<=filled<=qty"));
     }
-    if (cumulative > order.filled.v) {
-      const std::int64_t increment = cumulative - order.filled.v;
-      // 价格 <= 0 表示"只知道累计量、不知道成交价"：OnRtnOrder 的 AckFill
-      // 和 QueryEvent 都会这样上报。此时只推进成交量，绝不能用限价冒充成交价
-      // 去累进均价（限价 3490 / 实际 3500 会把均价和 PnL 算错）。
-      if (fill_price.v.raw() > 0) {
+    // 定价进度不是 filled：零价回报（OnRtnOrder/QueryEvent）只增加累计量，
+    // 不提供价格。已定价手数 = filled - unpriced_filled。
+    const std::int64_t priced = order.filled.v - order.unpriced_filled.v;
+    if (fill_price.v.raw() > 0) {
+      // OnRtnTrade 给累计量与权威成交价：把 (priced, cumulative] 这一段补价，
+      // 均价覆盖 cumulative 手，而不是只在 cumulative > filled 时才算。
+      // 这样"先 AckFill(零价) 再 FillEvent(同累计量)"也不会把均价留在 0。
+      const std::int64_t newly_priced = cumulative - priced;
+      if (newly_priced > 0) {
         // Price 是 1e-8 定点、Qty 是整数手数：price_raw × 手数仍是 1e-8 定点金额，
         // 统一走 core 的饱和乘；mul_fixed8 会再除一次 1e8 把单位吃掉。
-        const std::int64_t notional = qft::core::saturated_mul(fill_price.v.raw(), increment);
-        const std::int64_t old_notional =
-            qft::core::saturated_mul(order.avg_fill_price.raw(), order.filled.v);
+        const std::int64_t notional = qft::core::saturated_mul(fill_price.v.raw(), newly_priced);
+        const std::int64_t old_notional = qft::core::saturated_mul(order.avg_fill_price.raw(), priced);
         // 两次饱和乘的积相加仍可能越过 int64：加法同样必须饱和并置粘性溢出标志，
         // 否则 signed overflow 是未定义行为（P2）。覆盖正负两侧。
         const std::int64_t total_notional = qft::core::saturated_add(old_notional, notional);
-        if (qft::core::mul_overflows(fill_price.v.raw(), increment) ||
-            qft::core::mul_overflows(order.avg_fill_price.raw(), order.filled.v) ||
+        if (qft::core::mul_overflows(fill_price.v.raw(), newly_priced) ||
+            qft::core::mul_overflows(order.avg_fill_price.raw(), priced) ||
             (notional > 0 &&
              old_notional > std::numeric_limits<std::int64_t>::max() - notional) ||
             (notional < 0 &&
@@ -254,7 +256,13 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
           qft::core::set_arithmetic_overflow();
         }
         order.avg_fill_price = Decimal::from_raw(total_notional / cumulative);
+        order.unpriced_filled = Qty{std::max<std::int64_t>(0, order.filled.v - cumulative)};
       }
+      if (cumulative > order.filled.v) order.filled = Qty{cumulative};
+    } else if (cumulative > order.filled.v) {
+      // 价格 <= 0：只推进累计量并计入未定价数量，绝不拿限价冒充成交价
+      // （限价 3490 / 实际 3500 会把均价和 PnL 算错）。
+      order.unpriced_filled = Qty{order.unpriced_filled.v + (cumulative - order.filled.v)};
       order.filled = Qty{cumulative};
     }
   }
@@ -277,9 +285,9 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
       event.data);
 
   if (!terminal) {
-    // 成交/确认成交后的精确状态由累计量决定（全成= Filled）。
-    order.status = has_fill ? filled_status(order, Qty{cumulative < 0 ? order.filled.v : cumulative})
-                             : next.value();
+    // 成交/确认成交后的精确状态由累计量决定（全成= Filled）。乱序旧成交的
+    // cumulative 可能小于已累计 filled，必须按 order.filled 判，不能倒退状态。
+    order.status = has_fill ? filled_status(order, order.filled) : next.value();
   }
   order.last_update_ts = effective_ts;
   order.applied_seqs.push_back(event.seq);

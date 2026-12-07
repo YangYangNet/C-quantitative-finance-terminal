@@ -441,6 +441,8 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
                                                       config.investor_id);
     if (!input) {
       std::cerr << "报单翻译失败: " << input.error().message << "\n";
+      // 本地失败也要落拒因，不能让审计表留下孤立的 Created。
+      oms.project(ref, qft::domain::RejectEvent{input.error().message});
       return 2;
     }
     // 命令侧事件由调用方写：风控过后 Submit/Sent，柜台回报才可能 Ack/AckFill。
@@ -449,6 +451,8 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     const int request_id = adapter.submit(*input);
     if (request_id < 0) {
       std::cerr << "ReqOrderInsert 未提交\n";
+      // 请求没发出去同样是拒单，必须落 RejectEvent，否则 DB 里停在 Submitted。
+      oms.project(ref, qft::domain::RejectEvent{"ReqOrderInsert 未提交"});
       return 2;
     }
     std::cout << "报单请求号=" << request_id << "\n";
@@ -458,8 +462,8 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
       cancel.order_ref = order_ref;
       cancel.exchange_id = option(argc, argv, "--exchange", "SHFE");
       cancel.instrument = instrument;
-      const auto* entry = binding.find_by_ref(order_ref);
-      if (entry != nullptr) {
+      const auto entry = binding.find_by_ref(order_ref);
+      if (entry) {
         cancel.order_sys_id = entry->order_sys_id;
         cancel.front_id = entry->front_id;
         cancel.session_id = entry->session_id;
