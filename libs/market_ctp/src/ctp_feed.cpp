@@ -192,6 +192,14 @@ struct CtpFeed::Impl final : CtpMdEvents {
     return request_errors_.load(std::memory_order_relaxed);
   }
 
+  [[nodiscard]] std::uint64_t subscribe_confirmed() const noexcept {
+    return subscribe_confirmed_.load(std::memory_order_relaxed);
+  }
+
+  [[nodiscard]] std::uint64_t subscribe_failures() const noexcept {
+    return subscribe_failures_.load(std::memory_order_relaxed);
+  }
+
   [[nodiscard]] bool idle() const noexcept { return idle_.load(std::memory_order_acquire); }
 
   // ---- CtpMdEvents：厂商回调只写原子量/有界队列，绝不碰 sink 或业务状态 ----
@@ -233,6 +241,18 @@ struct CtpFeed::Impl final : CtpMdEvents {
     (void)message;
     // 查询无权限/订阅流控不是登录失败：只计数，保持 Subscribed。
     request_errors_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  void on_ctp_subscribe_result(int error_id, std::string_view message,
+                               bool confirmed) noexcept override {
+    (void)error_id;
+    (void)message;
+    if (confirmed) {
+      subscribe_confirmed_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      subscribe_failures_.fetch_add(1, std::memory_order_relaxed);
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
   void on_ctp_rtn_instrument(const CtpInstrument& instrument) noexcept override {
@@ -576,6 +596,8 @@ struct CtpFeed::Impl final : CtpMdEvents {
   std::atomic<bool> idle_{false};
   std::atomic<std::uint64_t> volume_resets_{0};
   std::atomic<std::uint64_t> request_errors_{0};
+  std::atomic<std::uint64_t> subscribe_confirmed_{0};
+  std::atomic<std::uint64_t> subscribe_failures_{0};
   std::atomic<std::int64_t> started_ns_{0};
   std::atomic<std::int64_t> last_activity_ns_{0};
   std::atomic<std::uint64_t> session_epoch_{0};
@@ -651,6 +673,14 @@ std::optional<std::string> CtpFeed::instrument_name(std::string_view symbol) con
 std::uint64_t CtpFeed::volume_resets() const noexcept { return impl_->volume_resets(); }
 
 std::uint64_t CtpFeed::request_errors() const noexcept { return impl_->request_errors(); }
+
+std::uint64_t CtpFeed::subscribe_confirmed() const noexcept {
+  return impl_->subscribe_confirmed();
+}
+
+std::uint64_t CtpFeed::subscribe_failures() const noexcept {
+  return impl_->subscribe_failures();
+}
 
 bool CtpFeed::idle() const noexcept { return impl_->idle(); }
 

@@ -24,6 +24,12 @@ class CtpMdEvents {
   // 非登录请求（ReqQryInstrument/SubscribeMarketData 等）的错误只记数/日志，
   // 不能走 login_failed，否则查询权限问题会变成每分钟一次的重连风暴。
   virtual void on_ctp_request_error(int error_id, std::string_view message) noexcept = 0;
+  // 订阅诊断：SubscribeMarketData 的同步返回值，以及 OnRspSubMarketData
+  // 逐合约的异步应答，都走这里。confirmed=true 表示柜台确认该合约订阅成功；
+  // 失败时 error_id/message 来自柜台应答，或同步返回值非 0 时由适配器填充。
+  // 两者都只计数/日志，不能进入 Failed/重连路径。
+  virtual void on_ctp_subscribe_result(int error_id, std::string_view message,
+                                       bool confirmed) noexcept = 0;
   virtual void on_ctp_rtn_instrument(const CtpInstrument& instrument) noexcept = 0;
   virtual void on_ctp_rtn_depth_market_data(const CtpDepthMarketData& data) noexcept = 0;
 };

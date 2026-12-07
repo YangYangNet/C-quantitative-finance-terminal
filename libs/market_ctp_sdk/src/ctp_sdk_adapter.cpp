@@ -102,7 +102,16 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     std::vector<char*> pointers;
     pointers.reserve(storage.size());
     for (auto& symbol : storage) pointers.push_back(symbol.data());
-    api->SubscribeMarketData(pointers.data(), static_cast<int>(pointers.size()));
+    // 同步返回值是"请求是否被接受"的唯一即时证据：0=已提交，负值=未提交
+    // （未登录/流控/状态机未就绪）。旧实现直接丢弃，导致 msgs=0 时无法区分
+    // "没提交"与"提交了但柜台没数据"。
+    const int result = api->SubscribeMarketData(pointers.data(), static_cast<int>(pointers.size()));
+    if (result != 0) {
+      subscribe_send_errors_.fetch_add(1, std::memory_order_relaxed);
+      if (auto* events = events_.load()) {
+        events->on_ctp_subscribe_result(result, "SubscribeMarketData 同步返回非 0", false);
+      }
+    }
   }
 
   void query_instruments(const std::vector<std::string>& /*symbols*/) override {
@@ -151,6 +160,17 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     if (auto* events = events_.load()) events->on_ctp_request_error(error_id, message);
   }
 
+  void on_subscribe_result(int error_id, std::string_view message, bool confirmed) noexcept {
+    if (confirmed) {
+      subscribe_confirmed_.fetch_add(1, std::memory_order_relaxed);
+    } else {
+      subscribe_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (auto* events = events_.load()) {
+      events->on_ctp_subscribe_result(error_id, message, confirmed);
+    }
+  }
+
   void on_instrument(const CThostFtdcInstrumentField& field) noexcept {
     CtpInstrument instrument;
     instrument.symbol = field_string(field.InstrumentID);
@@ -192,6 +212,18 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
       owner_->on_login_result(ok, ok ? std::string_view{} : field_string(info->ErrorMsg));
     }
 
+    void OnRspSubMarketData(CThostFtdcSpecificInstrumentField* instrument,
+                            CThostFtdcRspInfoField* info, int, bool) override {
+      // 每个合约一次应答。ErrorID!=0 是柜台明确拒绝（权限/合约不存在）；
+      // ErrorID==0 但 instrument 为空不是有效确认，不能算成功。
+      const int error_id = (info && info->ErrorID != 0) ? info->ErrorID : 0;
+      const bool confirmed = error_id == 0 && instrument != nullptr;
+      const std::string_view message =
+          error_id != 0 ? field_string(info->ErrorMsg) : std::string_view{};
+      if (error_id != 0) owner_->on_request_error(error_id, message);
+      owner_->on_subscribe_result(error_id, message, confirmed);
+    }
+
     void OnRtnDepthMarketData(CThostFtdcDepthMarketDataField* data) override {
       if (data) owner_->on_market_data(*data);
     }
@@ -214,6 +246,9 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
   std::atomic<CThostFtdcMdApi*> api_{nullptr};
   CtpMdSpi* spi_ = nullptr;  // worker 独占，回调只走 owner_
   std::atomic<std::uint64_t> request_errors_{0};
+  std::atomic<std::uint64_t> subscribe_send_errors_{0};
+  std::atomic<std::uint64_t> subscribe_confirmed_{0};
+  std::atomic<std::uint64_t> subscribe_failures_{0};
   CtpLoginConfig config_;
   std::atomic<int> request_id_{1};
 };

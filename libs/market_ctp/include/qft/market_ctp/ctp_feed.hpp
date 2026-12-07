@@ -57,6 +57,12 @@ class CtpFeed final : public qft::market::MarketDataPort {
   // 非登录请求（查询/订阅）错误计数；这类错误不进入 Failed/重连路径。
   [[nodiscard]] std::uint64_t request_errors() const noexcept;
 
+  // 订阅诊断：OnRspSubMarketData 逐合约应答中柜台确认/拒绝的次数。
+  // 权限未生效时会看到 subscribe_failures 增长而 subscribe_confirmed 不动，
+  // 不必再从 msgs=0 反推原因。subscribe_failures 同时计入 request_errors。
+  [[nodiscard]] std::uint64_t subscribe_confirmed() const noexcept;
+  [[nodiscard]] std::uint64_t subscribe_failures() const noexcept;
+
   // 当前是否处于正常休市静默（非交易时段）：此状态下不触发 Stale 重连。
   [[nodiscard]] bool idle() const noexcept;
 

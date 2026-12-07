@@ -249,6 +249,8 @@ int run_ctp(const QStringList& args) {
               << " msgs=" << stats.msgs_total << " ticks=" << ticks_seen.load()
               << " bars_written=" << bars_written.load() << " drops=" << stats.dropped_ticks
               << " request_errors=" << feed.request_errors()
+              << " sub_ok=" << feed.subscribe_confirmed()
+              << " sub_fail=" << feed.subscribe_failures()
               << " volume_resets=" << feed.volume_resets() << '\n';
   });
   heartbeat.start(60'000);
@@ -268,6 +270,8 @@ int run_ctp(const QStringList& args) {
             << " snapshots=" << stats.snapshots << " ticks=" << ticks_seen.load()
             << " bars_written=" << bars_written.load()
             << " request_errors=" << feed.request_errors()
+            << " sub_ok=" << feed.subscribe_confirmed()
+            << " sub_fail=" << feed.subscribe_failures()
             << " volume_resets=" << feed.volume_resets()
             << " idle=" << feed.idle()
             << " bars_root=" << (std::filesystem::path(bars_root) / "ctp" / "live").string()

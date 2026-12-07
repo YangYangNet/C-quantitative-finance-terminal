@@ -48,9 +48,18 @@ class FakeAdapter final : public CtpMdApiAdapter {
   }
 
   void subscribe(const std::vector<std::string>& symbols) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    subscribed_ = symbols;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      subscribed_ = symbols;
+    }
     subscribe_calls_.fetch_add(1);
+    // 与真实 SDK 一致：同步返回非 0 时立即发一条失败诊断。
+    const int result = subscribe_send_result_.load();
+    if (result != 0) {
+      if (auto* events = events_.load()) {
+        events->on_ctp_subscribe_result(result, "SubscribeMarketData 同步返回非 0", false);
+      }
+    }
   }
 
   void query_instruments(const std::vector<std::string>& symbols) override {
@@ -76,6 +85,15 @@ class FakeAdapter final : public CtpMdApiAdapter {
     if (auto* events = events_.load()) events->on_ctp_request_error(error_id, message);
   }
 
+  void emit_subscribe_result(int error_id, std::string_view message, bool confirmed) {
+    if (auto* events = events_.load()) {
+      events->on_ctp_subscribe_result(error_id, message, confirmed);
+    }
+  }
+
+  // 模拟 SubscribeMarketData 同步返回非 0（未登录/流控）。
+  void set_subscribe_send_result(int result) { subscribe_send_result_.store(result); }
+
   [[nodiscard]] int connect_calls() const { return connect_calls_.load(); }
   [[nodiscard]] int login_calls() const { return login_calls_.load(); }
   [[nodiscard]] int query_calls() const { return query_calls_.load(); }
@@ -95,6 +113,7 @@ class FakeAdapter final : public CtpMdApiAdapter {
   std::atomic<int> login_calls_{0};
   std::atomic<int> query_calls_{0};
   std::atomic<int> subscribe_calls_{0};
+  std::atomic<int> subscribe_send_result_{0};
   std::atomic<int> disconnect_calls_{0};
   mutable std::mutex mutex_;
   std::vector<std::string> subscribed_;
@@ -466,6 +485,43 @@ TEST(CtpFeedTest, TurnoverDeltaUsesExchangeTurnoverWhenAvailable) {
   ASSERT_TRUE(wait_for_ticks(feed, 2, &ticks));
   EXPECT_EQ(ticks[1].turnover_delta, 17'570'000'000'000LL);
   EXPECT_EQ(feed.volume_resets(), 0u);
+  feed.stop();
+}
+
+// 订阅诊断：柜台确认与拒绝必须分别计数，拒绝走 request_errors 通道，
+// 且不触发重连风暴。这样才能区分"没权限/没这个合约"与"有权限但没行情"。
+TEST(CtpFeedTest, SubscribeResponseCountsConfirmAndFailure) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+
+  const auto reconnects = feed.stats().reconnect_count;
+  raw->emit_subscribe_result(0, "", true);   // 柜台确认
+  raw->emit_subscribe_result(0, "", true);
+  raw->emit_subscribe_result(26, "no permission", false);  // 柜台拒绝
+  ASSERT_TRUE(wait_until([&] { return feed.subscribe_confirmed() == 2u; }));
+  ASSERT_TRUE(wait_until([&] { return feed.subscribe_failures() == 1u; }));
+  EXPECT_EQ(feed.request_errors(), 1u);
+  std::this_thread::sleep_for(120ms);
+  EXPECT_EQ(feed.stats().reconnect_count, reconnects);
+  EXPECT_EQ(feed.state(), FeedState::Subscribed);
+  feed.stop();
+}
+
+// SubscribeMarketData 同步返回非 0 时（未登录/流控），即使柜台从未应答，
+// 也必须留下 subscribe_failures 证据，不能让 msgs=0 变成无因之谜。
+TEST(CtpFeedTest, SubscribeSendFailureIsCountedWithoutRsp) {
+  auto adapter = std::make_unique<FakeAdapter>();
+  auto* raw = adapter.get();
+  raw->set_subscribe_send_result(-1);  // 在 worker 首次 subscribe 之前设置
+  CtpFeed feed(std::move(adapter), CtpLoginConfig{}, {"rb2601"});
+  ASSERT_TRUE(feed.start().has_value());
+  ASSERT_TRUE(wait_until([&] { return feed.state() == FeedState::Subscribed; }));
+  ASSERT_TRUE(wait_until([&] { return feed.subscribe_failures() == 1u; }));
+  EXPECT_EQ(feed.subscribe_confirmed(), 0u);
+  EXPECT_EQ(feed.request_errors(), 1u);
   feed.stop();
 }
 
