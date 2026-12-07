@@ -603,11 +603,21 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 1. `ctp_fields.hpp` 的常量表补齐官方 6.7.11 的字符枚举全表（Direction/Offset/PriceType/TimeCondition/VolumeCondition/ContingentCondition/HedgeFlag/ForceCloseReason/ActionFlag/OrderSubmitStatus/OrderStatus）。`kActionDelete='0'`、`kActionModify='3'`；SubmitStatus 用 `0/1/2/3/4/5/6`，拒单为 `4/5/6`。`is_rejected()` 同时覆盖三种拒单。
 2. 新增可选交叉校验：设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）指向官方 `include` 时，CMake 从 `ThostFtdcUserApiDataType.h` 的 `#define` 生成金标头，`TradeCtpProtocolGolden.EveryConstantMatchesVendorHeaderMacro` 把常量表逐条与厂商宏对拍；缺宏即配置失败，不静默跳过。已做过反向验证：把 `kActionDelete` 改回 `'3'` 会让该用例失败。
 3. `debug-ctp` 桩变严格：校验请求顺序（未认证不得登录、未登录不得确认结算、未就绪不得报单/撤单/查询），撤单 `ActionFlag != '0'` 直接回错误；可注入 `InsertRejected='4'` 与部分成交→补齐两条回报路径。桩头里的 `THOST_FTDC_AF_Delete` 也按官方改为 `'0'`。
-4. `Order` 新增 `unpriced_filled`：零价 `AckFill`/`QueryEvent` 只推进 `filled` 与未定价数量；真实 `FillEvent` 以 `filled - unpriced_filled` 为定价起点补价，因此"先累计量后成交价"的乱序也能算对均价。`orders` 快照增加 `unpriced_filled` 列（旧库按 0 迁移），恢复时双向比对，避免重启后定价进度漂移。
+4. `Order` 为"先累计量后成交价"的乱序单独记定价进度：零价 `AckFill`/`QueryEvent` 只推进 `filled`，真实 `FillEvent` 从未定价段补价（初版用 `unpriced_filled`，后经 ADR-034 改为单调 `priced_qty`）。`orders` 快照持久化该列，恢复时双向比对。
 5. `OrderBinding` 全部操作内部加锁，查询返回 `BindingEntry` 快照副本而非内部指针；`ready`/`pending_queries` 状态修改与 `cv_.notify_all()` 放进同一把 `mu_` 作用域，消除丢唤醒。
 6. P2 顺手收口：`ReqOrderInsert` 提交失败与报单翻译失败都落 `RejectEvent`，DB 不再留下孤立的 Submitted。
 
 **后果**：上一轮"191/191 全绿但协议错漏网"的自证循环被打破；CI 里协议错、乱序请求、错 `ActionFlag`、零价均价都会失败。未设置 `QFT_CTP_HEADER_DIR` 时仍跑仓库内逐条 golden，但那不是厂商头交叉校验。真实 SimNow 联调仍未进行：开仓 → 看 `OnRtnOrder/OnRtnTrade` → 撤单 → 重启查单对账，四步全过前不合 main、不打 `v0.5-ctp`。
+
+---
+
+## ADR-034：定价进度改为显式单调量，回放旧成交不重算均价
+
+**背景**：ADR-033 用 `unpriced_filled = max(0, filled - cumulative)` 从累计量反推未定价段。重启后 `ReqQryTrade` 把历史成交按 cum=1/2/3 再推一遍，而快照已有 `filled=3, avg=3550, unpriced=0`：T1(cum=1) 的反推把定价进度撑回 1，T2(cum=2) 只补 1 手，均价依次漂到 3575/3566。只在"部分成交 + 重启"这种真实场景出现，且 PnL 跟着错。
+
+**决策**：`Order` 改用 `priced_qty`（已计入均价的手数，单调不减）。成交事件只给 `(priced_qty, cumulative]` 这一段补价，`new_priced = min(filled, priced_qty + delta)`；`cumulative <= priced_qty` 的旧回报整段忽略，不推进 `filled`、不重算均价。零价 `AckFill` 仍只推进 `filled`。`orders` 快照列改为 `priced_qty`：旧库一次性迁移为 `filled - unpriced_filled`（更老的库无该列则按 `filled`），恢复双向比对新列。新增 `DomainOrder.RestartReplayKeepsAveragePrice`：快照 → 回放旧成交 → 均价与定价量不变，再下一笔真新成交按增量补价。
+
+**后果**：重启回放/查成交对账不会因重复的历史成交漂移均价；定价进度不再是可从累计量反推的派生值。仍未做 SimNow 实盘四步联调，合 main 前必须先过 `feat/m5-ctp` 再 `feat/m5-trade`。
 
 ---
 
@@ -648,6 +658,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 031 | 协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查 | Accepted |
 | 032 | 交易会话完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp` | Accepted |
 | 033 | 协议常量对官方头交叉校验，严格桩抓协议错，未定价成交量与线程安全 | Accepted |
+| 034 | 定价进度改为显式单调量，回放旧成交不重算均价 | Accepted |
 
 ---
 
