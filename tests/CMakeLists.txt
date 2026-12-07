@@ -33,6 +33,11 @@ include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
 qft_deploy_linked_runtime(qft_simtrade_tests unofficial::sqlite3::sqlite3 duckdb)
 gtest_discover_tests(qft_simtrade_tests)
 
+# 交易 CTP 适配器核心：纯翻译/重绑定/去重，不链接厂商 SDK。
+add_executable(qft_trade_ctp_tests test_trade_ctp.cpp)
+target_link_libraries(qft_trade_ctp_tests PRIVATE qft_trade_ctp GTest::gtest GTest::gtest_main)
+gtest_discover_tests(qft_trade_ctp_tests)
+
 # CI 守卫：领域层只依赖 core，禁止 Qt / duckdb / CTP / storage 渗入。
 add_test(NAME Domain.DependencyBoundary
          COMMAND "${CMAKE_COMMAND}"
