@@ -206,6 +206,31 @@ TEST(DomainOrder, RejectedOrderCountsLateFillAndIgnores) {
   EXPECT_EQ(replayed.value().status, o.status);
 }
 
+TEST(DomainOrder, RejectedOrderIgnoresQueryWithoutDirtyFillCount) {
+  // 查询确认不是成交：Rejected 后收到 QueryEvent 只记 seq 并忽略，
+  // 不能把 inconsistent_late_fill 污染成"脏成交"。
+  Order o = base_order();
+  ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(3, o.id, RejectEvent{"无权限"})).has_value());
+
+  auto queried = apply_event(
+      o, event(4, o.id, QueryEvent{OrderStatus::Rejected, Qty{0}, Price{}, "查询确认"}));
+  ASSERT_TRUE(queried.has_value()) << queried.error().message;
+  EXPECT_EQ(o.inconsistent_late_fill, 0U);
+  EXPECT_TRUE(o.has_seq(4));
+  EXPECT_EQ(o.filled.v, 0);
+
+  // 同 seq 重投仍幂等；随后真正的迟到成交照旧计数。
+  ASSERT_TRUE(apply_event(
+                  o, event(4, o.id, QueryEvent{OrderStatus::Rejected, Qty{0}, Price{}, "重复"}))
+                  .has_value());
+  EXPECT_EQ(o.inconsistent_late_fill, 0U);
+  ASSERT_TRUE(apply_event(o, event(5, o.id, FillEvent{Qty{2}, Price{}, "late", 1})).has_value());
+  EXPECT_EQ(o.inconsistent_late_fill, 1U);
+  EXPECT_EQ(o.filled.v, 0);
+}
+
 TEST(DomainOrder, NotionalOverflowSaturatesWithoutUndefinedBehavior) {
   // P2：old_notional + notional 曾直接相加，int64 溢出是 UB。
   // 现在走 saturated_add 并置粘性标志，均价是有限的饱和值。

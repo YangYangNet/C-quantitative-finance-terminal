@@ -162,15 +162,18 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
   if (order.has_seq(event.seq)) return qft::core::Result<void>::ok();
 
   const bool terminal = order.is_terminal();
-  const bool fill_like = std::holds_alternative<FillEvent>(event.data) ||
-                         std::holds_alternative<AckFillEvent>(event.data) ||
-                         std::holds_alternative<QueryEvent>(event.data);
+  const bool late_fill = std::holds_alternative<FillEvent>(event.data) ||
+                         std::holds_alternative<AckFillEvent>(event.data);
+  // 终态下的迟到回报白名单：QueryEvent 只是查询确认，不是成交，
+  // 允许它更新统计/记录 seq，但不能算进"脏成交"计数。
+  const bool late_report = late_fill || std::holds_alternative<QueryEvent>(event.data);
 
   // 柜台先拒单、之后又补推成交是真实存在的脏数据。选 domain 层降级：
-  // 计 inconsistent_late_fill 并忽略（状态与成交量都不变），不返回 5003，
-  // 避免一条脏事件让整场对账回放失败。策略见 ADR-026。
-  if (terminal && order.status == OrderStatus::Rejected && fill_like) {
-    ++order.inconsistent_late_fill;
+  // 只有迟到成交计 inconsistent_late_fill 并忽略（状态与成交量都不变），
+  // 查询确认同样忽略但不计数——否则"查一次单"会被误报成脏成交。
+  // 不返回 5003，避免一条脏事件让整场对账回放失败。策略见 ADR-026。
+  if (terminal && order.status == OrderStatus::Rejected && late_report) {
+    if (late_fill) ++order.inconsistent_late_fill;
     order.applied_seqs.push_back(event.seq);
     return qft::core::Result<void>::ok();
   }
@@ -179,7 +182,6 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
   if (!next) {
     // 终态下只允许"迟到的成交/确认回报"更新统计（不改状态）；
     // Cancel/Submit/Sent 这类命令必须拒绝，否则等于对已结束订单重复下单。
-    const bool late_report = terminal && fill_like;
     if (!terminal || !late_report) {
       return qft::core::Result<void>(bad_transition(order.status, event_type_name(event.data)));
     }

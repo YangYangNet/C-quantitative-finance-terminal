@@ -75,8 +75,9 @@ struct OrderEvent {
 // 应用事件：合法则就地更新 order（成交量/均价/时间戳/状态），记录 seq；
 // 重复 seq（已存在）直接返回 ok 且不改动。
 // 违反不变量（如累计成交量倒退、非法命令）返回 5003，order 保持原样。
-// 例外：Rejected 后迟到的 Fill/AckFill/Query 视为脏数据，计
-// order.inconsistent_late_fill 并忽略，返回 ok；不在 trade_ctp 捕获错误码降级。
+// 例外：Rejected 后迟到的 Fill/AckFill（脏成交）计 order.inconsistent_late_fill；
+// QueryEvent 是查询确认，只记 seq 并忽略、不计数。两者都返回 ok，
+// 不在 trade_ctp 捕获错误码降级。
 [[nodiscard]] qft::core::Result<void> apply_event(Order& order, const OrderEvent& event);
 
 // 按 event_seq 顺序重放一批事件到指定订单，返回最终订单。
