@@ -508,7 +508,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 1. 新增 `libs/domain`（目标 `qft_domain`），实现 `docs/architecture/domain-model.md §6` 的 `Order / OrderStatus / OrderEvent / Fill` 与迁移表。依赖方向固定为单向：`core ← domain ← {engine, storage, trade_ctp}`；`market` 不依赖 domain。领域层不含 Qt / duckdb / CTP / storage 类型，只用 core 的 UTC ns 时间与 1e-8 定点。CI 由 `tests/check_domain_deps.cmake` 静态守卫，命中即失败。
 2. 状态机事件化：每个 `OrderEvent` 带全局单调 `event_seq`，重复 seq 幂等跳过，累计成交量只认增长，终态只接受迟到成交/查询回报更新统计而不改状态。这样在线乱序到达与按 `event_seq` 排序重放收敛到同一终态，支撑 M5 验收 B/C。`transition()` 只返回 `optional<OrderStatus>`（nullopt = 非法迁移）；错误码 5003 由 `apply_event` / `replay_events` 在真的违反不变量时返回（文档只增不改）。
 3. `engine::Fill/Trade`（回测成交，含 signal/fill bar 与滑点）与 `domain::Fill`（成交流水，含 broker_trade_id 去重）**v1 有意并存**：domain 只服务 M5 交易侧，回测侧继续用自己的类型，避免一次性改动 M3 已全绿的行为。收敛期限：M6 组合层引入时统一为 `domain::Fill`，届时回测成交的因果字段作为独立元数据附着，不再各自定义成交。
-4. **拒单后迟到成交（脏数据）的降级位置：选 domain 层，不在 `trade_ctp` 适配器捕获错误码**。`Rejected` 收到迟到的 `FillEvent` / `AckFillEvent` / `QueryEvent` 时，`Order::inconsistent_late_fill` 加一、记录 seq 后忽略，状态与成交量都不变，`apply_event` 返回 ok。理由：柜台先拒单后补推成交在实盘真实存在；若返回 5003 会中断整条 `replay_events`，一条脏事件就能让全天对账失败。计数落在 Order 上而不是单独的 ApplyStats，是为了让在线状态与按 seq 重放得到同一个计数，验收 C 可直接逐字段比对。适配器层仍捕获 5003，但只用于真正的非法迁移（如累计量倒退），不得靠错误码猜测脏事件。
+4. **拒单后迟到成交（脏数据）的降级位置：选 domain 层，不在 `trade_ctp` 适配器捕获错误码**。`Rejected` 收到迟到的 `FillEvent` / `AckFillEvent` 时，`Order::inconsistent_late_fill` 加一；收到 `QueryEvent` 时只记录 seq 并忽略、不计数——查询确认不是成交，算进"脏成交"会歪曲运营语义。三类事件状态与成交量都不变，`apply_event` 返回 ok。理由：柜台先拒单后补推成交在实盘真实存在；若返回 5003 会中断整条 `replay_events`，一条脏事件就能让全天对账失败。计数落在 Order 上而不是单独的 ApplyStats，是为了让在线状态与按 seq 重放得到同一个计数，验收 C 可直接逐字段比对。适配器层仍捕获 5003，但只用于真正的非法迁移（如累计量倒退），不得靠错误码猜测脏事件。
 
 **后果**：正面——交易侧前四个提交（domain / SimTrader / 审计 / RiskGate）不碰任何 CTP 头文件，CI 不依赖 SimNow 权限即可全绿；回测侧零改动。负面——短期内两处 Fill 类型并存，跨层传递需显式转换，M6 前不得把 `domain::Fill` 直接塞进回测结果。
 
@@ -522,7 +522,19 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 **决策**：新增 `libs/simtrade`（目标 `qft_simtrade`），只依赖 `qft_domain + qft_core`，不引用 `engine / storage / CTP / Qt`。内含 `scenario`（固定种子 mt19937、400 笔剧本）、`matching_engine`（市价立即成交、限价穿越按 tick 逐段成交，输出增量成交明细）、`sim_trader`（submit/cancel/query + 回报投递，OrderRef 与 event_seq 带游标以支持重建）。剧本 `submit_tick` 必须非降序，固定种子指纹由单测锁定，避免"全部订单挤在最后一 tick"的伪通过。
 
-**后果**：A/B/C 验收直接落成 ctest：A 逐笔终态与成交明细/守恒式对齐，B 重建后 OrderRef 递增且旧回报幂等，C 按 seq 重放与在线逐字段相等。失败断言打印首个不一致的订单号、字段、期望/实际与该订单完整事件序列，保证 400 笔规模下可定位。模拟撮合与回测撮合是两套独立模型，不可把本层成交塞回回测结果；M6 统一 Fill 类型时仍需分别保留各自因果字段。
+**后果**：A/B/C 验收直接落成 ctest：A 逐笔终态与成交明细/守恒式对齐，**B1**（不是完整 B）只覆盖 OrderRef 递增与旧回报幂等，空 OMS 从事件表恢复由 B' 单独验，C 按 seq 重放与在线逐字段相等。失败断言打印首个不一致的订单号、字段、期望/实际与该订单完整事件序列，保证 400 笔规模下可定位。模拟撮合与回测撮合是两套独立模型，不可把本层成交塞回回测结果；M6 统一 Fill 类型时仍需分别保留各自因果字段。
+
+---
+
+## ADR-028：订单审计落在 SQLite 事务表，恢复不一致即拒绝启动
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：M5 验收 B 还缺"新进程 + 空 OMS + 从事件表重建 + 与快照逐字段比对"。仓库里 DuckDB 只用于 Parquet 数据湖查询（ADR-005），SQLite 工作区是已接受的设计（ADR-006）但当时没有代码封装；把订单审计塞进 DuckDB 会把 OLTP 幂等写入混进只读分析层。
+
+**决策**：在 `qft_storage` 内新增 `order_store`，用 SQLite/WAL 建 `orders` 与 `order_events` 两张表，`event_seq` 主键 + `INSERT OR IGNORE` 保证重复投递天然幂等；每 tick 攒一批单事务提交。恢复函数按 `event_seq` 重放后与 `orders` 快照逐字段比对，累计 `inconsistent_recovery`，非零即拒绝启动。`qft_simtrade` 不引用 SQLite，存储是它的消费者。
+
+**后果**：多一个 vcpkg 依赖（sqlite3），但依赖方向保持 `core ← domain ← {simtrade, storage}`；重放所需的下单参数由调用方种子函数提供（测试来自剧本，实盘由在途订单回报重绑定）。拒绝启动优于静默带病运行：脏账本一旦继续交易，后续所有终态与守恒断言都失去意义。
 
 ---
 
@@ -557,6 +569,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 025 | 快照按内容变化推送与 qft-live 缺口落盘 | Accepted |
 | 026 | 领域层独立与两套 Fill 的收敛期限 | Accepted |
 | 027 | 模拟交易层独立于回测引擎 | Accepted |
+| 028 | 订单审计落在 SQLite 事务表，恢复不一致即拒绝启动 | Accepted |
 
 ---
 

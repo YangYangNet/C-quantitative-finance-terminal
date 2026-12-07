@@ -38,6 +38,8 @@ OrderEvent SimTrader::emit_and_apply(OrderId ref, const Tick& tick, OrderEventDa
   auto& order = orders_.at(ref);
   auto applied = qft::domain::apply_event(order, ev);
   if (!applied) {
+    // 已知限制：库内抛异常，仅因当前是测试夹具。trade_ctp / RiskGate
+    // 复用此模式前必须改成 Result 回传，见 docs/subsystems/simtrade.md §5。
     throw std::logic_error("SimTrader 内部状态机拒绝事件: ref=" + std::to_string(ref) +
                            " seq=" + std::to_string(ev.seq) + " status=" +
                            std::string(order_status_name(order.status)) + " event=" +

@@ -21,10 +21,13 @@ add_executable(qft_domain_tests test_domain_order.cpp)
 target_link_libraries(qft_domain_tests PRIVATE qft_domain GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_domain_tests)
 
-# M5 验收 A/B/C：400 笔固定种子剧本，只依赖 domain + core。
+# M5 验收 A/B/C + B'：400 笔固定种子剧本 + SQLite 审计恢复。
+# simtrade 本身仍不依赖 SQLite；这里是测试作为存储层的消费者。
 add_executable(qft_simtrade_tests test_simtrade.cpp)
-target_link_libraries(qft_simtrade_tests PRIVATE qft_simtrade qft_domain GTest::gtest
-                      GTest::gtest_main)
+target_link_libraries(qft_simtrade_tests PRIVATE qft_simtrade qft_domain qft_storage
+                      GTest::gtest GTest::gtest_main)
+include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
+qft_deploy_linked_runtime(qft_simtrade_tests unofficial::sqlite3::sqlite3 duckdb)
 gtest_discover_tests(qft_simtrade_tests)
 
 # CI 守卫：领域层只依赖 core，禁止 Qt / duckdb / CTP / storage 渗入。

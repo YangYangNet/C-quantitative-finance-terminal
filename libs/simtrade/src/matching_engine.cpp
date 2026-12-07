@@ -15,6 +15,7 @@ void MatchingEngine::reset() {
   next_trade_id_ = 1;
 }
 
+// 语义契约见 docs/subsystems/simtrade.md：只看 tick.last，没有盘口/队列。
 bool MatchingEngine::crosses(const Order& order, const Tick& tick) const noexcept {
   if (order.type == OrderType::Market) return true;
   if (order.side == Side::Buy) return tick.last.v.raw() <= order.price.v.raw();
@@ -34,7 +35,8 @@ std::optional<Trade> MatchingEngine::make_trade(const Order& order, Qty remainin
                                                 const Tick& tick) {
   if (remaining.v <= 0) return std::nullopt;
   Qty fill = remaining;
-  // 市价单立即全额成交；限价单每个 tick 只吃一段，制造真实的部分成交。
+  // 市价单立即全额成交；限价单每个 tick 只吃 max_fill_per_tick 段。
+  // 这个上限是测试夹具（保证部分成交分支），不是撮合规则，见 simtrade.md。
   if (order.type != OrderType::Market && cfg_.max_fill_per_tick.v > 0 &&
       fill.v > cfg_.max_fill_per_tick.v) {
     fill = cfg_.max_fill_per_tick;

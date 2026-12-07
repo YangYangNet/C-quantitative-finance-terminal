@@ -4,17 +4,22 @@
 
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
+#include <qft/core/result.hpp>
+#include <qft/storage/order_store.hpp>
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <ranges>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -22,6 +27,25 @@ namespace {
 
 using namespace qft::domain;
 using namespace qft::simtrade;
+using qft::storage::OrderStore;
+using qft::storage::recover_orders;
+
+struct TempDb {
+  std::filesystem::path path;
+
+  TempDb()
+      : path(std::filesystem::temp_directory_path() /
+             ("qft_order_store_" +
+              std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+              ".db")) {}
+
+  ~TempDb() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    std::filesystem::remove(std::string{path.string()} + "-wal", ec);
+    std::filesystem::remove(std::string{path.string()} + "-shm", ec);
+  }
+};
 
 // OMS 侧镜像：只通过 apply_event 投影 SimTrader 投递的回报。
 struct Oms {
@@ -167,6 +191,12 @@ bool check_order_equal(const Order& expected, const Order& actual, OrderId ref,
   return true;
 }
 
+std::string join_problems(const std::vector<std::string>& problems) {
+  std::ostringstream os;
+  for (const std::string& problem : problems) os << problem << "\n";
+  return os.str();
+}
+
 void run_range(SimTrader& trader, Oms& oms, const Scenario& scenario, std::size_t begin,
                std::size_t end, std::size_t& next_request) {
   for (std::size_t i = begin; i < end; ++i) {
@@ -286,7 +316,11 @@ TEST(SimTradeAcceptance, A_TerminalStateMatchesTradesAndConservation) {
       << " 净持仓变化=" << position_delta;
 }
 
-TEST(SimTradeAcceptance, B_RestartKeepsRefsIncreasingAndOldReportsAreIdempotent) {
+// 验收 B 的第一半（B1）：OrderRef 不回退 + 旧回报幂等。
+// 这里销毁的是 SimTrader，OMS 仍在内存里复用；它**没有**验证
+// "新进程 + 空 OMS + 从 order_events 按 seq 重放 + 与 orders 快照逐字段比对"。
+// 恢复路径是 B'，见本文件 BPrime_*，依赖 SQLite order_store 落地后才成立。
+TEST(SimTradeAcceptance, B1_RefMonotonicAndOldReportsIdempotent) {
   const Scenario scenario = make_scenario();
   Oms oms;
   std::size_t next = 0;
@@ -374,6 +408,125 @@ TEST(SimTradeAcceptance, C_ReplayEqualsOnlineAndIgnoresDuplicatesOrOutOfOrder) {
   for (const auto& [ref, snapshot] : before) {
     check_order_equal(snapshot, oms.orders.at(ref), ref, oms.received, "C-在线重复投递");
   }
+}
+
+TEST(OrderStore, EventPayloadRoundTripAndCorruption) {
+  const std::vector<OrderEventData> all{
+      SubmitEvent{}, SentEvent{}, SendFailEvent{"send-fail"}, AckEvent{},
+      AckFillEvent{Qty{3}, Price{Decimal::from_raw(7)}, 1}, RejectEvent{"rejected"},
+      TimeoutEvent{}, FillEvent{Qty{2}, Price{Decimal::from_raw(9)}, "t-2", 2}, CancelEvent{},
+      CanceledEvent{}, ExpireEvent{},
+      QueryEvent{OrderStatus::Filled, Qty{1}, Price{Decimal::from_raw(11)}, "queried"}};
+  for (const OrderEventData& data : all) {
+    auto bytes = qft::storage::encode_event_payload(data);
+    ASSERT_TRUE(bytes.has_value()) << bytes.error().message;
+    auto decoded = qft::storage::decode_event_payload(*bytes);
+    ASSERT_TRUE(decoded.has_value()) << decoded.error().message;
+    EXPECT_EQ(decoded->index(), data.index());
+    EXPECT_EQ(event_type_name(*decoded), event_type_name(data));
+  }
+  const std::vector<std::uint8_t> truncated{7, 1, 2};
+  EXPECT_FALSE(qft::storage::decode_event_payload(truncated).has_value());
+  const std::vector<std::uint8_t> unknown{99};
+  EXPECT_FALSE(qft::storage::decode_event_payload(unknown).has_value());
+}
+
+// 验收 B 的第二半（B'）：新进程语义——空 OMS、从 SQLite 事件表按 seq 重建、
+// 与 orders 快照逐字段比对；重复写幂等；快照被污染时拒绝启动。
+TEST(SimTradeAcceptance, BPrime_EmptyOmsRecoversFromSqliteAndRejectsCorruptedSnapshot) {
+  const Scenario scenario = make_scenario();
+  TempDb db;  // 先声明：析构顺序在 store 之后，避免先删库再关连接
+  auto opened = OrderStore::open(db.path);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message;
+  OrderStore store = std::move(*opened);
+
+  Oms oms;
+  std::vector<OrderEvent> fresh;
+  SimTrader trader({}, {}, [&](const OrderEvent& ev) {
+    oms.on_report(ev);
+    fresh.push_back(ev);
+  });
+  auto flush = [&]() {
+    if (fresh.empty()) return;
+    std::vector<Order> changed;
+    changed.reserve(fresh.size());
+    for (const OrderEvent& ev : fresh) changed.push_back(oms.orders.at(ev.order_id));
+    auto written = store.write_batch(fresh, changed);
+    ASSERT_TRUE(written.has_value()) << written.error().message;
+    fresh.clear();
+  };
+
+  std::size_t next = 0;
+  for (std::size_t i = 0; i < scenario.ticks.size(); ++i) {
+    for (; next < scenario.requests.size() && scenario.requests[next].submit_tick <= i; ++next) {
+      const OrderRequest& req = scenario.requests[next];
+      const OrderId predicted = trader.cursor().last_order_ref + 1;
+      oms.register_request(predicted, req);
+      (void)trader.submit(req,
+                          scenario.ticks[std::min(req.submit_tick, scenario.ticks.size() - 1)]);
+    }
+    trader.on_tick(scenario.ticks[i]);
+    flush();
+  }
+  trader.finalize(scenario.ticks.back());
+  flush();
+
+  const std::size_t event_count = oms.received.size();
+  auto counted = store.event_count();
+  ASSERT_TRUE(counted.has_value()) << counted.error().message;
+  EXPECT_EQ(*counted, event_count);
+  ASSERT_EQ(oms.orders.size(), 400U);
+  ASSERT_EQ(event_count, trader.events().size());
+
+  // 同一批事件与快照再写一次：event_seq 冲突被忽略，行数与在线终态都不变。
+  std::vector<Order> all_orders;
+  all_orders.reserve(oms.orders.size());
+  for (const auto& [ref, order] : oms.orders) {
+    (void)ref;
+    all_orders.push_back(order);
+  }
+  auto duplicate = store.write_batch(oms.received, all_orders);
+  ASSERT_TRUE(duplicate.has_value()) << duplicate.error().message;
+  auto after_duplicate = store.event_count();
+  ASSERT_TRUE(after_duplicate.has_value()) << after_duplicate.error().message;
+  EXPECT_EQ(*after_duplicate, event_count) << "重复投递改变了事件行数";
+
+  const auto seed = [&](OrderId ref, std::string_view, std::string_view) -> qft::core::Result<Order> {
+    const auto it = oms.requests.find(ref);
+    if (it == oms.requests.end()) {
+      return qft::core::Result<Order>::fail(qft::core::make_error(
+          qft::core::Status::internal_error, "剧本缺少 ref=" + std::to_string(ref)));
+    }
+    const Tick& at = scenario.ticks[std::min(it->second.submit_tick, scenario.ticks.size() - 1)];
+    return qft::core::Result<Order>::ok(make_sim_order(ref, it->second, at.ts));
+  };
+
+  auto recovered = recover_orders(store, seed);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message;
+  EXPECT_EQ(recovered->inconsistent_recovery, 0U) << join_problems(recovered->problems);
+  ASSERT_TRUE(recovered->ok()) << join_problems(recovered->problems);
+  ASSERT_EQ(recovered->orders.size(), oms.orders.size());
+  for (const auto& [ref, online] : oms.orders) {
+    const auto it = recovered->orders.find(ref);
+    ASSERT_NE(it, recovered->orders.end()) << "恢复缺少订单 ref=" << ref;
+    check_order_equal(online, it->second, ref, oms.received, "B'-空OMS从SQLite重放");
+  }
+
+  // 污染 orders 快照表的 filled 字段：恢复必须计数并拒绝启动，不静默带病运行。
+  const OrderId first_ref = oms.orders.begin()->first;
+  Order corrupted = oms.orders.at(first_ref);
+  ++corrupted.filled.v;
+  auto poison = store.write_batch({}, {corrupted});
+  ASSERT_TRUE(poison.has_value()) << poison.error().message;
+  auto bad = recover_orders(store, seed);
+  ASSERT_TRUE(bad.has_value()) << bad.error().message;
+  EXPECT_GT(bad->inconsistent_recovery, 0U);
+  EXPECT_FALSE(bad->ok());
+  const bool reported_filled =
+      std::any_of(bad->problems.begin(), bad->problems.end(), [](const std::string& problem) {
+        return problem.find("filled") != std::string::npos;
+      });
+  EXPECT_TRUE(reported_filled) << "恢复报告里没有指出不一致字段: " << join_problems(bad->problems);
 }
 
 }  // namespace

@@ -6,7 +6,7 @@
 |---|---|---|
 | [overview/](overview/) | 为什么做、做什么、什么时候做 | [愿景](overview/vision.md) · [需求规格](overview/requirements.md) · [路线图](overview/roadmap.md) |
 | [architecture/](architecture/) | 系统怎么分层、领域对象长什么样 | [总体架构](architecture/architecture.md) · [领域模型](architecture/domain-model.md) |
-| [subsystems/](subsystems/) | 每个子系统具体怎么实现 | [行情数据](subsystems/market-data.md) · [存储与数据湖](subsystems/storage.md) · [回测引擎](subsystems/backtest.md) · [交易执行与风控](subsystems/execution-risk.md) · [用户界面](subsystems/ui.md) · [策略 SDK](subsystems/strategy-sdk.md) |
+| [subsystems/](subsystems/) | 每个子系统具体怎么实现 | [行情数据](subsystems/market-data.md) · [存储与数据湖](subsystems/storage.md) · [回测引擎](subsystems/backtest.md) · [模拟柜台与审计恢复](subsystems/simtrade.md) · [交易执行与风控](subsystems/execution-risk.md) · [用户界面](subsystems/ui.md) · [策略 SDK](subsystems/strategy-sdk.md) |
 | [engineering/](engineering/) | 用什么工具、按什么规矩写 | [技术栈与选型](engineering/tech-stack.md) · [工程实践](engineering/engineering.md) |
 | [reference/](reference/) | 决策记录与速查 | [架构决策记录](reference/adr.md) · [附录](reference/appendix.md) |
 | [notes/](notes/README.md) | 踩过的坑、验证过的命令、外部接口的变化 | [踩坑与关键信息](notes/README.md) |
