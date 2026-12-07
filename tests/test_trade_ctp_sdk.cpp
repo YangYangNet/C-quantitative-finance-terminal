@@ -1,3 +1,5 @@
+#include <ThostFtdcTraderApi.h>
+
 #include <qft/ctp_stub/control.hpp>
 #include <qft/trade_ctp_sdk/trader_sdk_adapter.hpp>
 #include <qft/trade_ctp/order_binding.hpp>
@@ -9,6 +11,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -80,10 +83,87 @@ struct Recorder {
   }
 };
 
+// 严格桩自检：直接用桩 API + 假 SPI 走一遍协议链，验证桩会拒绝
+// 乱序请求与错误的撤单 ActionFlag——否则常量抄反仍会被桩"绿灯"掩盖。
+class StrictSpi final : public CThostFtdcTraderSpi {
+ public:
+  explicit StrictSpi(CThostFtdcTraderApi& api) : api_(api) {}
+
+  void OnFrontConnected() override { api_.ReqAuthenticate(&auth_, 1); }
+  void OnRspAuthenticate(CThostFtdcRspAuthenticateField*, CThostFtdcRspInfoField* info, int,
+                         bool) override {
+    if (info != nullptr && info->ErrorID != 0) return;
+    api_.ReqUserLogin(&login_, 2);
+  }
+  void OnRspUserLogin(CThostFtdcRspUserLoginField*, CThostFtdcRspInfoField* info, int,
+                      bool) override {
+    const int error = info == nullptr ? -1 : info->ErrorID;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      login_error_ = error;
+      login_seen_ = true;
+    }
+    cv_.notify_all();
+    if (error == 0) api_.ReqSettlementInfoConfirm(&settle_, 3);
+  }
+  void OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField*,
+                                  CThostFtdcRspInfoField* info, int, bool) override {
+    if (info != nullptr && info->ErrorID != 0) return;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      ready_ = true;
+    }
+    cv_.notify_all();
+  }
+  void OnRspOrderAction(CThostFtdcInputOrderActionField*, CThostFtdcRspInfoField* info, int,
+                        bool) override {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      action_error_ = info == nullptr ? -1 : info->ErrorID;
+      action_seen_ = true;
+    }
+    cv_.notify_all();
+  }
+
+  bool wait_ready(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return ready_; });
+  }
+  bool wait_login(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return login_seen_; });
+  }
+  bool wait_action(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return action_seen_; });
+  }
+  int login_error() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return login_error_;
+  }
+  int action_error() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return action_error_;
+  }
+
+ private:
+  CThostFtdcTraderApi& api_;
+  CThostFtdcReqAuthenticateField auth_{};
+  CThostFtdcReqUserLoginField login_{};
+  CThostFtdcSettlementInfoConfirmField settle_{};
+  mutable std::mutex mu_;
+  std::condition_variable cv_;
+  bool ready_{false};
+  bool login_seen_{false};
+  bool action_seen_{false};
+  int login_error_{0};
+  int action_error_{0};
+};
+
 std::string input_for(tc::OrderBinding& binding, sdk::TraderSdkAdapter& adapter,
-                      const std::string& ref) {
+                      const std::string& ref, int qty = 1) {
   Order order = qft::domain::make_order(1, ClientOrderId{"stub-order"}, 1, Side::Buy,
-                                        Offset::Open, qft::domain::OrderType::Limit, Qty{1},
+                                        Offset::Open, qft::domain::OrderType::Limit, Qty{qty},
                                         Price{Decimal::from_raw(3490 * kScale)}, {});
   auto input = tc::ReportTranslator::to_input_order(order, ref, "rb2610", "9999", "stub-user");
   EXPECT_TRUE(input.has_value());
@@ -154,8 +234,8 @@ TEST(TradeCtpSdkSession, CancelAndQueryReconciliation) {
   input_for(binding, adapter, ref);
   ASSERT_TRUE(rec.wait([&] { return !rec.reports.empty(); }));
 
-  const auto* entry = binding.find_by_ref(ref);
-  ASSERT_NE(entry, nullptr);
+  const auto entry = binding.find_by_ref(ref);
+  ASSERT_TRUE(entry.has_value());
   sdk::CancelRequest cancel;
   cancel.order_ref = ref;
   cancel.order_sys_id = entry->order_sys_id;
@@ -196,5 +276,104 @@ TEST(TradeCtpSdkSession, DisconnectClearsReadyAndRelogin) {
   EXPECT_FALSE(adapter.logged_in()) << "断线后不能仍报 ready";
   EXPECT_TRUE(adapter.wait_until_ready(3000));
   EXPECT_GE(adapter.reconnect_attempts(), 1U);
+  qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpStubStrict, RejectsLoginBeforeAuthenticate) {
+  qft::ctp_stub::reset();
+  CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi("");
+  StrictSpi spi{*api};
+  api->RegisterSpi(&spi);
+  CThostFtdcReqUserLoginField login{};
+  EXPECT_EQ(api->ReqUserLogin(&login, 7), 0);
+  ASSERT_TRUE(spi.wait_login(1000));
+  EXPECT_NE(spi.login_error(), 0) << "未认证先登录必须回错误码";
+  api->RegisterSpi(nullptr);
+  api->Release();
+}
+
+TEST(TradeCtpStubStrict, RejectsModifyActionFlagForCancel) {
+  qft::ctp_stub::reset();
+  CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi("");
+  StrictSpi spi{*api};
+  api->RegisterSpi(&spi);
+  api->Init();
+  ASSERT_TRUE(spi.wait_ready(3000)) << "桩应完整走认证→登录→结算确认";
+  CThostFtdcInputOrderActionField action{};
+  action.ActionFlag = '3';  // AF_Modify，不是 AF_Delete('0')
+  EXPECT_EQ(api->ReqOrderAction(&action, 9), 0);
+  ASSERT_TRUE(spi.wait_action(1000));
+  EXPECT_NE(spi.action_error(), 0) << "撤单 ActionFlag 写错必须被桩拒绝";
+  api->RegisterSpi(nullptr);
+  api->Release();
+}
+
+TEST(TradeCtpSdkSession, OfficialInsertRejectProducesRejectEvent) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_insert_scenario(qft::ctp_stub::InsertScenario::Reject);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+  const std::string ref = std::to_string(adapter.max_order_ref() + 1);
+  input_for(binding, adapter, ref);
+  ASSERT_TRUE(rec.wait([&] {
+    return std::any_of(rec.reports.begin(), rec.reports.end(), [](const OrderEventData& e) {
+      return std::holds_alternative<qft::domain::RejectEvent>(e);
+    });
+  }));
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lock(rec.mu);
+    for (const auto& event : rec.reports) {
+      if (const auto* reject = std::get_if<qft::domain::RejectEvent>(&event)) {
+        EXPECT_EQ(reject->reason, "stub insufficient margin");
+        found = true;
+      }
+    }
+  }
+  EXPECT_TRUE(found) << "官方 OrderSubmitStatus='4' 没有产生 RejectEvent";
+  qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpSdkSession, PartialFillThenTradePricesAverage) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_insert_scenario(qft::ctp_stub::InsertScenario::PartialFill);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+  const std::string ref = std::to_string(adapter.max_order_ref() + 1);
+  input_for(binding, adapter, ref, 2);
+  ASSERT_TRUE(rec.wait([&] {
+    int fills = 0;
+    for (const auto& e : rec.reports) {
+      if (std::holds_alternative<FillEvent>(e)) ++fills;
+    }
+    return fills >= 2;
+  }));
+
+  Order order = qft::domain::make_order(1, ClientOrderId{"stub-order"}, 1, Side::Buy, Offset::Open,
+                                        qft::domain::OrderType::Limit, Qty{2},
+                                        Price{Decimal::from_raw(3490 * kScale)}, {});
+  ASSERT_TRUE(qft::domain::apply_event(
+                  order, qft::domain::OrderEvent{1, 1, {}, qft::domain::SubmitEvent{}})
+                  .has_value());
+  ASSERT_TRUE(qft::domain::apply_event(
+                  order, qft::domain::OrderEvent{2, 1, {}, qft::domain::SentEvent{}})
+                  .has_value());
+  // 不手工补 AckEvent：桩的 NoTradeQueueing 回报会由翻译层产生 Ack，
+  // 这条路径就是 CLI 真实走的路径。
+  qft::domain::EventSeq seq = 3;
+  std::lock_guard<std::mutex> lock(rec.mu);
+  for (const auto& event : rec.reports) {
+    ASSERT_TRUE(qft::domain::apply_event(
+                    order, qft::domain::OrderEvent{seq++, 1, {}, event})
+                    .has_value());
+  }
+  EXPECT_EQ(order.filled.v, 2);
+  EXPECT_EQ(order.unpriced_filled.v, 0);
+  EXPECT_EQ(order.avg_fill_price.raw(), 3500 * kScale)
+      << "先零价 AckFill、再 OnRtnTrade 时均价不能是 0";
   qft::ctp_stub::reset();
 }

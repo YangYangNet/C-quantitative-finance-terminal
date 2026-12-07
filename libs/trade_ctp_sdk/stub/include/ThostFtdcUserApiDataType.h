@@ -57,4 +57,6 @@ typedef char TThostFtdcParticipantIDType[11];
 #define THOST_TERT_RESUME '1'
 #define THOST_TERT_QUICK '2'
 
-#define THOST_FTDC_AF_Delete '3'
+// 与官方 6.7.11 对齐：删除(撤单)='0'，'3' 是改单。
+#define THOST_FTDC_AF_Delete '0'
+#define THOST_FTDC_AF_Modify '3'
