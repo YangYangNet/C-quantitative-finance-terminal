@@ -40,6 +40,8 @@ public:
 
 `send_order` 必须**幂等**：同一个 `ClientOrderId` 重复提交，适配器返回"已存在"而不是重复下单。
 
+CTP 实现见 `libs/trade_ctp`（[ADR-030](../reference/adr.md)）：核心只做**报单字段翻译 + OrderRef 重绑定 + 回报去重**，把 `OnRtnOrder/OnRtnTrade` 翻成 `domain::OrderEventData` 后交给 OMS 的 `apply_event`，**不自带状态机**。关键语义：`OnRtnOrder.VolumeTraded` 是累计量（翻成 `AckFillEvent`），`OnRtnTrade.Volume` 是本次增量（在 `OrderBinding` 里按 `TradeID` 去重后累加再翻成 `FillEvent`）；`OrderSubmitStatus=InsertRejected` 才是拒单权威信号。合约代码必须由 `InstrumentRegistry` 提供，不能拿内部 `InstrumentId` 当交易所代码。真实 `TraderApi` 会话层尚未落地，本模块不可称为"已接通实盘 CTP"。
+
 ## 3. CTP 交易适配器
 
 ### 3.1 启动流程

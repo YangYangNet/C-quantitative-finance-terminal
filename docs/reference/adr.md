@@ -550,6 +550,18 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-030：交易 CTP 适配器只做翻译、重绑定与回报去重
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：CTP 的 `OnRtnOrder`/`OnRtnTrade` 与本地订单状态机是两套语义：CTP 用 `OrderRef`+`FrontID`+`SessionID` 标识报单，`VolumeTraded` 是累计量而 `OnRtnTrade.Volume` 是增量，`OrderSubmitStatus` 才是拒单权威信号。若在适配器里再写一份状态判断，就会与 `domain::apply_event` 形成两套真相，违反 ADR-026。
+
+**决策**：新增 `libs/trade_ctp`（`qft_trade_ctp`），只依赖 `qft_domain + qft_core`，**只做三件事**：① `to_input_order` 把订单意图翻译成 CTP 报单字段（合约代码必须由 `InstrumentRegistry` 提供，禁止用内部 `InstrumentId` 冒充）；② `OrderBinding` 维护 `OrderRef ↔ OrderId/ClientOrderId/OrderSysID` 映射，支持从柜台回报重绑定，并用 `seen_trade_ids` 把增量成交累加成累计量；③ `ReportTranslator` 把回报翻译成 `Ack/AckFill/Reject/Canceled/Fill` 事件并按 `(OrderRef,状态,累计量,提交状态)` 与 `TradeID` 双层去重。**适配器不调用 `apply_event`、不实现状态机**，事件交给 OMS 投影。核心不 include 厂商头，用中性字段结构承载，离线可单测。
+
+**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。真实 `ThostFtdcTraderApi` 会话（登录/结算单确认/发单/回调注册）属于 IO 层，尚未落地，不得把本模块称为"已接通实盘 CTP"；在此之前不宣称 M5 交易侧完成。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -583,6 +595,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 027 | 模拟交易层独立于回测引擎 | Accepted |
 | 028 | 订单审计落在 SQLite 事务表，恢复不一致即拒绝启动 | Accepted |
 | 029 | 事前风控是纯函数，拒单原因由调用方入审计 | Accepted |
+| 030 | 交易 CTP 适配器只做翻译、重绑定与回报去重 | Accepted |
 
 ---
 
