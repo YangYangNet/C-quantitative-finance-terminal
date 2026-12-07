@@ -108,6 +108,8 @@ add_subdirectory(libs/domain)
 add_subdirectory(libs/simtrade)
 add_subdirectory(libs/trade_ctp)
 option(QFT_BUILD_TRADE_CTP_SDK "Build the optional CTP trader SDK session adapter" OFF)
+# CI 用桩头/桩库编译并测试会话层；桩不连接柜台，不能当实盘联调证据。
+option(QFT_CTP_SDK_STUB "Use the in-repo CTP trader API test stub" OFF)
 add_subdirectory(libs/trade_ctp_sdk)
 add_subdirectory(libs/indicators)
 add_subdirectory(storage)

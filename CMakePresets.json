@@ -35,6 +35,16 @@
       "cacheVariables": { "QFT_BUILD_DESKTOP": "OFF" }
     },
     {
+      "name": "debug-ctp",
+      "displayName": "Debug - CTP trader SDK via in-repo test stub",
+      "inherits": "debug",
+      "binaryDir": "${sourceDir}/build/debug-ctp",
+      "cacheVariables": {
+        "QFT_BUILD_TRADE_CTP_SDK": "ON",
+        "QFT_CTP_SDK_STUB": "ON"
+      }
+    },
+    {
       "name": "vs2022",
       "displayName": "Visual Studio 17 2022 x64 (multi-config)",
       "generator": "Visual Studio 17 2022",
@@ -55,6 +65,7 @@
     { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "core-only", "configurePreset": "core-only" },
+    { "name": "debug-ctp", "configurePreset": "debug-ctp" },
     { "name": "vs2022-debug", "configurePreset": "vs2022", "configuration": "Debug" },
     { "name": "vs2022-release", "configurePreset": "vs2022", "configuration": "Release" }
   ],
@@ -72,6 +83,11 @@
     {
       "name": "core-only",
       "configurePreset": "core-only",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    },
+    {
+      "name": "debug-ctp",
+      "configurePreset": "debug-ctp",
       "output": { "outputOnFailure": true, "verbosity": "default" }
     },
     {

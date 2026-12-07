@@ -155,3 +155,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'core-only build failed' }
           ctest --preset core-only --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw 'core-only test failed' }
+
+      # 交易 SDK 之前完全没进 CI：用仓库内桩头/桩库编译会话层与 --feed ctp，
+      # 覆盖认证链、断线重登录、撤单/查单和端到端审计闭环（桩≠实盘联调）。
+      - name: Configure / Build / Test (debug-ctp, stub trader SDK)
+        shell: pwsh
+        run: |
+          cmake --preset debug-ctp "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'debug-ctp configure failed' }
+          cmake --build --preset debug-ctp
+          if ($LASTEXITCODE -ne 0) { throw 'debug-ctp build failed' }
+          ctest --preset debug-ctp --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'debug-ctp test failed' }

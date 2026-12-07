@@ -38,6 +38,59 @@ add_executable(qft_trade_ctp_tests test_trade_ctp.cpp)
 target_link_libraries(qft_trade_ctp_tests PRIVATE qft_trade_ctp GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_trade_ctp_tests)
 
+# 可选 SDK（或 CI 桩）会话层：认证链、重连、撤单、查单都有测试。
+if(TARGET qft_trade_ctp_sdk)
+    add_executable(qft_trade_ctp_sdk_tests test_trade_ctp_sdk.cpp)
+    if(QFT_CTP_SDK_STUB)
+        target_include_directories(qft_trade_ctp_sdk_tests PRIVATE
+            "${CMAKE_SOURCE_DIR}/libs/trade_ctp_sdk/stub/include")
+    endif()
+    target_link_libraries(qft_trade_ctp_sdk_tests PRIVATE qft_trade_ctp_sdk GTest::gtest
+                          GTest::gtest_main)
+    gtest_discover_tests(qft_trade_ctp_sdk_tests)
+
+    # 端到端：桩柜台自动成交 → 回报落 SQLite → 重启查单对账。
+    if(TARGET qft_trade)
+        set(_ctp_cli_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_cli_orders.db")
+        add_test(NAME TradeCtp.CliStubDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_cli_db}")
+        set_tests_properties(TradeCtp.CliStubDbClean PROPERTIES FIXTURES_SETUP ctp_cli_db)
+        add_test(NAME TradeCtp.CliStubClosedLoop
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cli_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --price 3490 --qty 1 --multiplier 10 --equity 1000000
+                --available 900000 --last-price 3490 --wait-ms 5000)
+        set_tests_properties(TradeCtp.CliStubClosedLoop PROPERTIES
+            FIXTURES_REQUIRED ctp_cli_db
+            ENVIRONMENT "QFT_CTP_STUB_FILL=1")
+
+        # 第二条端到端路径：在途撤单 → Canceled 落库 → 重启查单对账。
+        set(_ctp_cancel_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_cancel_orders.db")
+        add_test(NAME TradeCtp.CliStubCancelDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_cancel_db}")
+        set_tests_properties(TradeCtp.CliStubCancelDbClean PROPERTIES
+            FIXTURES_SETUP ctp_cancel_db)
+        add_test(NAME TradeCtp.CliStubCancel
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --price 3490 --qty 1 --multiplier 10 --equity 1000000
+                --available 900000 --last-price 3490 --wait-ms 5000
+                --cancel-after-ms 200)
+        set_tests_properties(TradeCtp.CliStubCancel PROPERTIES FIXTURES_REQUIRED ctp_cancel_db)
+        add_test(NAME TradeCtp.CliStubCancelRestart
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --price 3490 --qty 1 --multiplier 10 --equity 1000000
+                --available 900000 --last-price 3490 --wait-ms 5000)
+        set_tests_properties(TradeCtp.CliStubCancelRestart PROPERTIES
+            FIXTURES_REQUIRED ctp_cancel_db
+            DEPENDS TradeCtp.CliStubCancel)
+    endif()
+endif()
+
 # CI 守卫：领域层只依赖 core，禁止 Qt / duckdb / CTP / storage 渗入。
 add_test(NAME Domain.DependencyBoundary
          COMMAND "${CMAKE_COMMAND}"
