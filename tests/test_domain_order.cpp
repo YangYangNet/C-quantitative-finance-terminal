@@ -248,6 +248,23 @@ TEST(DomainOrder, NotionalOverflowSaturatesWithoutUndefinedBehavior) {
   qft::core::clear_arithmetic_overflow();
 }
 
+TEST(DomainOrder, ZeroPriceFillOnlyAdvancesQuantity) {
+  // CTP OnRtnOrder 的 AckFill 只有累计量，没有成交价；限价 3490、实际成交
+  // 3500 时若用限价累进，均价会偏低。price<=0 必须只推进 filled。
+  Order o = base_order(9, Qty{10});
+  ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(3, o.id, AckEvent{})).has_value());
+  ASSERT_TRUE(apply_event(
+                  o, event(4, o.id, FillEvent{Qty{2}, Price{Decimal::from_raw(3'500'000'000LL)},
+                                              "t-real", 1}))
+                  .has_value());
+  ASSERT_TRUE(apply_event(o, event(5, o.id, AckFillEvent{Qty{4}, Price{}, 0})).has_value());
+  EXPECT_EQ(o.filled.v, 4);
+  EXPECT_EQ(o.avg_fill_price.raw(), 3'500'000'000LL) << "量推进了，均价不能被限价覆盖";
+  EXPECT_EQ(o.status, OrderStatus::PartiallyFilled);
+}
+
 TEST(DomainOrder, FillDedupKeyPrefersBrokerTradeId) {
   Fill f;
   f.order_id = 1;

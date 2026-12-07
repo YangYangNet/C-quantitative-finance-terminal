@@ -24,6 +24,8 @@ struct SendFailEvent {
 struct AckEvent {};  // Submitted -> Accepted（未成交确认）
 struct AckFillEvent {
   Qty cumulative_qty{0};  // 柜台累计成交量（CTP VolumeTraded），不是增量
+  // price<=0 表示"只确认了量、没有权威成交价"：apply_event 只推进 filled，
+  // 不更新 avg_fill_price。CTP OnRtnOrder 必须传 0，均价交给 OnRtnTrade。
   Price price{};
   std::int64_t trade_count{0};
 };

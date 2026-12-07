@@ -67,6 +67,9 @@ inline constexpr std::string_view kHedge = "3";
 // THOST_FTDC_FCC_NotForceClose
 inline constexpr std::string_view kNotForceClose = "0";
 
+// THOST_FTDC_AF_Delete（报单操作只支持删除，即撤单）
+inline constexpr std::string_view kActionDelete = "3";
+
 }  // namespace ctp_const
 
 // CTP 报单状态常量（ThostFtdcOrderStatusType）中与 OMS 相关的子集。

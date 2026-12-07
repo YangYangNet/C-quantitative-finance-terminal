@@ -140,8 +140,8 @@ TEST(TradeCtpTranslator, OnRtnOrderUsesAckFillWithCumulativeVolume) {
   ASSERT_TRUE(partial.has_value());
   const auto* ack_fill = std::get_if<AckFillEvent>(&*partial);
   ASSERT_NE(ack_fill, nullptr);
-  EXPECT_EQ(ack_fill->cumulative_qty.v, 3);  // CTP VolumeTraded 是累计量
-  EXPECT_EQ(ack_fill->price.v.raw(), 3521 * kScale);
+  EXPECT_EQ(ack_fill->cumulative_qty.v, 3);     // CTP VolumeTraded 是累计量
+  EXPECT_EQ(ack_fill->price.v.raw(), 0) << "OnRtnOrder 的限价不能当成交价";
 }
 
 TEST(TradeCtpTranslator, RepeatedOrderStatusIsDeduplicated) {

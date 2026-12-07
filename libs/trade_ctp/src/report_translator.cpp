@@ -129,10 +129,10 @@ std::optional<OrderEventData> ReportTranslator::translate_order(const CtpOrderFi
   if (is_canceled(field)) return qft::domain::CanceledEvent{};
 
   // OnRtnOrder 的 VolumeTraded 是累计成交量，走 AckFill（不是增量 Fill）。
+  // LimitPrice 是委托价而不是成交价：这里必须传 0，domain 遇到 0 只推进
+  // 累计量、不污染均价；真实成交价只来自 OnRtnTrade / ReqQryTrade。
   if (field.volume_traded > 0) {
-    const auto price = parse_price(field.limit_price);
-    if (!price) return std::nullopt;
-    return qft::domain::AckFillEvent{qft::domain::Qty{field.volume_traded}, *price, 0};
+    return qft::domain::AckFillEvent{qft::domain::Qty{field.volume_traded}, qft::domain::Price{}, 0};
   }
   return qft::domain::AckEvent{};
 }
