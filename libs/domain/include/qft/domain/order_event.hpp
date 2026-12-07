@@ -27,6 +27,9 @@ struct AckFillEvent {
   Price price{};
   std::int64_t trade_count{0};
 };
+// 拒单：Created 态为事前风控拒单（reason 来自 risk_gate::Reject），
+// Submitted/Unknown 态为柜台拒单。两种都把 reason 落进 Order::reject_reason
+// 并随事件入审计表，事后可解释"这笔为什么没发"。
 struct RejectEvent {
   std::string reason;
 };

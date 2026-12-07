@@ -124,7 +124,11 @@ std::optional<OrderStatus> transition(OrderStatus current,
           // Submitted 直接收到带成交量的回报（成交先于报单确认到达的乱序场景）。
           if (current == OrderStatus::Submitted) return OrderStatus::PartiallyFilled;
         } else if constexpr (std::is_same_v<T, RejectEvent>) {
-          if (current == OrderStatus::Submitted || current == OrderStatus::Unknown) {
+          // Created -> Rejected 是领域模型 §6 的 local_reject（事前风控拒单）：
+          // reason 由调用方从 risk_gate::Reject.reason 填入，随事件落审计表。
+          // Submitted/Unknown -> Rejected 是柜台拒单，语义共用同一事件类型。
+          if (current == OrderStatus::Created || current == OrderStatus::Submitted ||
+              current == OrderStatus::Unknown) {
             return OrderStatus::Rejected;
           }
         } else if constexpr (std::is_same_v<T, TimeoutEvent>) {

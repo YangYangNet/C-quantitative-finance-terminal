@@ -17,7 +17,10 @@ add_executable(qft_core_tests
 target_link_libraries(qft_core_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_core_tests)
 
-add_executable(qft_domain_tests test_domain_order.cpp)
+add_executable(qft_domain_tests
+    test_domain_order.cpp
+    test_risk_gate.cpp
+)
 target_link_libraries(qft_domain_tests PRIVATE qft_domain GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_domain_tests)
 

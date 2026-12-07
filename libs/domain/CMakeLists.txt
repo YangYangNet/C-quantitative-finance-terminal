@@ -1,5 +1,6 @@
 add_library(qft_domain STATIC
     src/order.cpp
+    src/risk_gate.cpp
 )
 
 target_include_directories(qft_domain PUBLIC
