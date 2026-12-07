@@ -145,6 +145,8 @@ std::strncpy(f.OrderRef, next_order_ref(), ...);
 
 所有阈值来自 `RiskLimits` 配置，可按策略/账户覆盖；拒单必须产生 `RiskReject` 事件并可追溯原因码。
 
+**M5 实现边界**：事前检查已落地为纯函数 `qft::domain::risk_gate::check(request, account_snapshot, limits) -> Allow | Reject{rule, reason}`（见 ADR-029）。它不做 IO、不持有连接、不读时钟，同一输入必得同一决策；金额比较走 core 的 1e-8 定点，不引入 double 累加。**拒单原因由调用方 OMS 投递 `RejectEvent{reason}` 写进 `order_events`**，风控本体不碰审计表；`Created --local_reject--> Rejected` 已在订单状态机实现，重放后 `Order::reject_reason` 可复原。表中"报单频率"用快照里的 `orders_in_window` 与 `max_orders_per_window` 表达，时间窗口由调用方维护。§6.2/§6.3 的事中监控与熔断尚未落地，不属于该纯函数。
+
 ### 6.2 事中监控（每个 tick / 每秒）
 
 - 权益回撤：日内回撤 > 5% → 停止开仓；> 10% → 全部平仓并锁定。

@@ -4,6 +4,7 @@
 
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
+#include <qft/domain/risk_gate.hpp>
 #include <qft/core/result.hpp>
 #include <qft/storage/order_store.hpp>
 
@@ -527,6 +528,65 @@ TEST(SimTradeAcceptance, BPrime_EmptyOmsRecoversFromSqliteAndRejectsCorruptedSna
         return problem.find("filled") != std::string::npos;
       });
   EXPECT_TRUE(reported_filled) << "恢复报告里没有指出不一致字段: " << join_problems(bad->problems);
+}
+
+// 风控是纯函数，不写 IO；调用方 OMS 收到 Reject 后投递 RejectEvent，
+// 才能把"为什么没发"写进 order_events 并在重启后复原。
+TEST(RiskGateAudit, RejectReasonSurvivesAuditReplay) {
+  namespace rg = qft::domain::risk_gate;
+  TempDb db;
+  auto opened = OrderStore::open(db.path);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message;
+  OrderStore store = std::move(*opened);
+
+  rg::AccountSnapshot account;
+  account.equity = qft::core::money_from_raw(10000 * qft::core::Decimal::kScale);
+  account.available = account.equity;
+  account.last_price = qft::core::price_from_raw(100 * qft::core::Decimal::kScale);
+  account.trading_session_open = false;  // 命中"非交易时段"
+
+  rg::RiskRequest request;
+  request.client_id = ClientOrderId{"risk-20261207-0001"};
+  request.instrument = InstrumentId{1};
+  request.qty = Qty{1};
+  request.price = account.last_price;
+
+  // 构造拒绝决策：不放宽账户，说明真实被风控拦下。
+  const auto decision = rg::check(request, account);
+  const rg::Reject* reject = rg::rejected(decision);
+  ASSERT_NE(reject, nullptr) << "预期风控拒单";
+  EXPECT_EQ(reject->rule, rg::RiskRule::OutsideTradingSession);
+
+  // 调用方：为被拒订单建 Created 种子，投递 RejectEvent。Created -> Rejected
+  // 是领域模型的 local_reject 边（事前风控拒单）。
+  const OrderId ref = 9001;
+  const Timestamp ts = std::chrono::time_point_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now());
+  Order online = make_order(ref, request.client_id, request.instrument, request.side,
+                            request.offset, request.type, request.qty, request.price, ts);
+  const OrderEvent reject_event{1, ref, ts, RejectEvent{reject->reason}};
+  auto applied = apply_event(online, reject_event);
+  ASSERT_TRUE(applied.has_value()) << applied.error().message;
+  EXPECT_EQ(online.status, OrderStatus::Rejected);
+  EXPECT_EQ(online.reject_reason, reject->reason);
+
+  auto written = store.write_batch({reject_event}, {online});
+  ASSERT_TRUE(written.has_value()) << written.error().message;
+
+  // 空 OMS：只有订单种子，从 SQLite 事件重放后必须逐字段复原拒单原因。
+  const auto seed = [&](OrderId, std::string_view, std::string_view) -> qft::core::Result<Order> {
+    return qft::core::Result<Order>::ok(
+        make_order(ref, request.client_id, request.instrument, request.side, request.offset,
+                   request.type, request.qty, request.price, ts));
+  };
+  auto recovered = recover_orders(store, seed);
+  ASSERT_TRUE(recovered.has_value()) << recovered.error().message;
+  ASSERT_TRUE(recovered->ok()) << join_problems(recovered->problems);
+  ASSERT_EQ(recovered->orders.size(), 1U);
+  const Order& restored = recovered->orders.at(ref);
+  check_order_equal(online, restored, ref, {reject_event}, "风控拒单审计重放");
+  EXPECT_EQ(restored.reject_reason, reject->reason);
+  EXPECT_FALSE(restored.reject_reason.empty());
 }
 
 }  // namespace

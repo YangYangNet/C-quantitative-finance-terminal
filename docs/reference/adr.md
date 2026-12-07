@@ -538,6 +538,18 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-029：事前风控是纯函数，拒单原因由调用方入审计
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：`execution-risk.md §6.1` 列了 11 条事前规则。若风控自己写日志/发回报，它就要持有 SQLite 连接或 OMS 指针，既无法脱离 IO 单测，也会让"是否放行"依赖外部状态。此外领域模型有 `Created --local_reject--> Rejected` 一条边，但状态机此前只实现了 `Submitted/Unknown --reject--> Rejected`，事前拒单无法落到订单上，事后无法解释"这笔为什么没发"。
+
+**决策**：`libs/domain` 新增 `risk_gate`：`check(request, account_snapshot, limits) -> Allow | Reject{rule, reason}`，无 IO、无连接、无时钟、不改入参，固定短路顺序保证同样输入原因稳定；金额比较走 core 定点，不引入 double 累加。规则集对应 §6.1（实盘开关、名义金额、持仓、杠杆、价格偏离、单量、频率、重复单、时段、可用资金、自成交），每条至少一个可触发单测。**拒单原因由调用方 OMS 投递 `RejectEvent{reason}` 落 `order_events`**，风控本体不碰审计表；`RejectEvent` 增补 `Created -> Rejected` 的 `local_reject` 迁移，与领域模型 §6 对齐。
+
+**后果**：风控可纯函数单测，OMS 承担唯一写入口，避免风控和存储双向依赖。拒单原因随事件入表，空 OMS 重放后 `Order::reject_reason` 逐字段复原（复用 B' 的 `check_order_equal`）。阈值来自 `RiskLimits` 配置，不含 Kill Switch/事中熔断（那是 §6.2/§6.3 的状态机与 IO，不属于本纯函数）。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -570,6 +582,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 026 | 领域层独立与两套 Fill 的收敛期限 | Accepted |
 | 027 | 模拟交易层独立于回测引擎 | Accepted |
 | 028 | 订单审计落在 SQLite 事务表，恢复不一致即拒绝启动 | Accepted |
+| 029 | 事前风控是纯函数，拒单原因由调用方入审计 | Accepted |
 
 ---
 
