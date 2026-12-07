@@ -50,13 +50,14 @@ struct Order {
 
   Qty qty{0};
   Qty filled{0};
-  // 已累计成交中还没有权威成交价的部分。CTP OnRtnOrder 先推累计量（价格传 0）
-  // 再推 OnRtnTrade 时，若只用 filled 当定价进度，后到的成交会因 cum<=filled
-  // 被跳过、均价永远是 0。这里单独记"未定价数量"，与 filled 一起构成定价进度。
-  Qty unpriced_filled{0};
+  // 已计入 avg_fill_price 的手数，单调不减。CTP OnRtnOrder 先推累计量（价格 0）
+  // 再推 OnRtnTrade 时必须能补价；用 filled - unpriced 反推会让重启后的旧成交
+  // 把定价进度撑大。这里只记显式定价进度：新成交的 priced = min(filled, priced+delta)，
+  // cumulative <= priced 的旧回报直接忽略，均价不会被重算漂移。
+  Qty priced_qty{0};
   Price price{};
   Price stop_price{};
-  // 加权均价只覆盖已定价的 (filled - unpriced_filled) 手。
+  // 加权均价只覆盖已定价的 priced_qty 手（filled 可因零价回报先走）。
   Decimal avg_fill_price{};
 
   OrderStatus status{OrderStatus::Created};

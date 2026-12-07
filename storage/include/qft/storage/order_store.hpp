@@ -33,9 +33,9 @@ struct StoredOrderRow {
   std::int32_t status{0};
   std::int64_t filled{0};
   std::int64_t avg_price{0};
-  // 未定价成交量也参与恢复比对：重放必须和快照一致，否则重启后会用错误的
-  // 定价进度给后到的成交补价（历史库缺列时按 0 迁移）。
-  std::int64_t unpriced_filled{0};
+  // 已定价成交量也参与恢复比对：重放必须和快照一致，否则重启后会用错误的
+  // 定价进度给后到的成交补价。单调量，不从 filled 反推。
+  std::int64_t priced_qty{0};
   std::int64_t updated_ts_ns{0};
 };
 

@@ -277,7 +277,7 @@ TEST(DomainOrder, ZeroPriceAckFillThenTradeWithSameCumulativePricesAverage) {
   ASSERT_TRUE(apply_event(o, event(3, o.id, AckEvent{})).has_value());
   ASSERT_TRUE(apply_event(o, event(4, o.id, AckFillEvent{Qty{4}, Price{}, 0})).has_value());
   EXPECT_EQ(o.filled.v, 4);
-  EXPECT_EQ(o.unpriced_filled.v, 4);
+  EXPECT_EQ(o.priced_qty.v, 0);  // 零价只推进累计量，定价进度不动
   EXPECT_EQ(o.avg_fill_price.raw(), 0);
 
   ASSERT_TRUE(apply_event(o,
@@ -286,20 +286,71 @@ TEST(DomainOrder, ZeroPriceAckFillThenTradeWithSameCumulativePricesAverage) {
                                                    "t-1", 1}))
                   .has_value());
   EXPECT_EQ(o.filled.v, 4);
-  EXPECT_EQ(o.unpriced_filled.v, 0);
+  EXPECT_EQ(o.priced_qty.v, 4);
   EXPECT_EQ(o.avg_fill_price.raw(), 3500 * kScale);
   EXPECT_EQ(o.status, OrderStatus::PartiallyFilled);
 
   // 再走一遍：零价推进到 6 手，后到的 6 手成交价 3600 只补 2 手，均价按 6 手加权重算。
   ASSERT_TRUE(apply_event(o, event(6, o.id, AckFillEvent{Qty{6}, Price{}, 0})).has_value());
-  EXPECT_EQ(o.unpriced_filled.v, 2);
+  EXPECT_EQ(o.priced_qty.v, 4);
   ASSERT_TRUE(apply_event(o,
                           event(7, o.id, FillEvent{Qty{6},
                                                    Price{Decimal::from_raw(3600 * kScale)},
                                                    "t-2", 1}))
                   .has_value());
-  EXPECT_EQ(o.unpriced_filled.v, 0);
+  EXPECT_EQ(o.priced_qty.v, 6);
   EXPECT_EQ(o.avg_fill_price.raw(), 353'333'333'333LL);
+}
+
+TEST(DomainOrder, RestartReplayKeepsAveragePrice) {
+  // 重启后 query_trades 会把历史成交再推一遍，累计量可能都小于当前 filled。
+  // 这些旧回报只能当对账确认：定价进度不回退、均价不重算。
+  // 回归：曾用 filled - cumulative 反推未定价量，T1(cum=1) 就把定价进度
+  // 撑回 1，T2/T3 再逐笔补价，均价从 3550 漂到 3566（PnL 跟着错）。
+  Order o = base_order(11, Qty{10});
+  ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(3, o.id, AckEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(4, o.id, AckFillEvent{Qty{3}, Price{}, 0})).has_value());
+  ASSERT_TRUE(apply_event(o,
+                          event(5, o.id, FillEvent{Qty{3},
+                                                   Price{Decimal::from_raw(3550 * kScale)},
+                                                   "t-3", 1}))
+                  .has_value());
+  ASSERT_EQ(o.filled.v, 3);
+  ASSERT_EQ(o.priced_qty.v, 3);
+  ASSERT_EQ(o.avg_fill_price.raw(), 3550 * kScale);
+
+  const std::int64_t expected_avg = o.avg_fill_price.raw();
+  // 旧成交回放：cum=1/2/3 全都 <= priced_qty=3，必须整段忽略。
+  ASSERT_TRUE(apply_event(o,
+                          event(6, o.id, FillEvent{Qty{1},
+                                                   Price{Decimal::from_raw(3500 * kScale)},
+                                                   "old-1", 1}))
+                  .has_value());
+  ASSERT_TRUE(apply_event(o,
+                          event(7, o.id, FillEvent{Qty{2},
+                                                   Price{Decimal::from_raw(3600 * kScale)},
+                                                   "old-2", 1}))
+                  .has_value());
+  ASSERT_TRUE(apply_event(o,
+                          event(8, o.id, FillEvent{Qty{3},
+                                                   Price{Decimal::from_raw(3550 * kScale)},
+                                                   "old-3", 1}))
+                  .has_value());
+  EXPECT_EQ(o.filled.v, 3);
+  EXPECT_EQ(o.priced_qty.v, 3) << "旧回报不许把定价进度撑大";
+  EXPECT_EQ(o.avg_fill_price.raw(), expected_avg) << "旧成交回放不得重算均价";
+
+  // 真新成交仍只补 (priced, cum] 那一段，均价按 3 手旧价 + 1 手新价加权。
+  ASSERT_TRUE(apply_event(o,
+                          event(9, o.id, FillEvent{Qty{4},
+                                                   Price{Decimal::from_raw(3400 * kScale)},
+                                                   "new-4", 1}))
+                  .has_value());
+  EXPECT_EQ(o.filled.v, 4);
+  EXPECT_EQ(o.priced_qty.v, 4);
+  EXPECT_EQ(o.avg_fill_price.raw(), (3550 * 3 + 3400) * kScale / 4);
 }
 
 TEST(DomainOrder, FillDedupKeyPrefersBrokerTradeId) {

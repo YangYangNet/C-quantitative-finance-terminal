@@ -372,7 +372,7 @@ TEST(TradeCtpSdkSession, PartialFillThenTradePricesAverage) {
                     .has_value());
   }
   EXPECT_EQ(order.filled.v, 2);
-  EXPECT_EQ(order.unpriced_filled.v, 0);
+  EXPECT_EQ(order.priced_qty.v, 2);
   EXPECT_EQ(order.avg_fill_price.raw(), 3500 * kScale)
       << "先零价 AckFill、再 OnRtnTrade 时均价不能是 0";
   qft::ctp_stub::reset();
