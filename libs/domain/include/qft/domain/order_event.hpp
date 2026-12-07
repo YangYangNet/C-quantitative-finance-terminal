@@ -1,0 +1,77 @@
+#pragma once
+
+#include <qft/domain/ids.hpp>
+#include <qft/domain/order.hpp>
+
+#include <qft/core/result.hpp>
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <variant>
+
+// 订单事件：事件化是状态机可回放、可幂等的前提（M5 验收 B/C）。
+// 每个事件带全局单调 event_seq；同一 seq 重复 apply 不改变状态、不累计成交量、
+// 不新增事件行。乱序投递后按 seq 排序重放与在线收敛到同一终态。
+namespace qft::domain {
+
+struct SubmitEvent {};   // Created -> PendingSubmit（风控已过）
+struct SentEvent {};     // PendingSubmit -> Submitted（已写 socket/柜台）
+struct SendFailEvent {
+  std::string reason;
+};
+struct AckEvent {};  // Submitted -> Accepted（未成交确认）
+struct AckFillEvent {
+  Qty cumulative_qty{0};  // 柜台累计成交量（CTP VolumeTraded），不是增量
+  Price price{};
+  std::int64_t trade_count{0};
+};
+struct RejectEvent {
+  std::string reason;
+};
+struct TimeoutEvent {};  // Submitted/PendingCancel -> Unknown
+struct FillEvent {
+  Qty cumulative_qty{0};  // 累计成交量：重复回报（同 qty）不会重复加
+  Price price{};
+  std::string broker_trade_id;  // CTP TradeID，去重键
+  std::int64_t trade_count{0};
+};
+struct CancelEvent {};     // Accepted/PartiallyFilled -> PendingCancel
+struct CanceledEvent {};   // PendingCancel -> Canceled
+struct ExpireEvent {};     // Accepted/PartiallyFilled -> Expired（收盘/过期）
+struct QueryEvent {        // Unknown -> 以柜台为准的终态
+  OrderStatus confirmed{OrderStatus::Accepted};
+  Qty cumulative_qty{0};
+  Price price{};
+  std::string reason;
+};
+
+using OrderEventData =
+    std::variant<SubmitEvent, SentEvent, SendFailEvent, AckEvent, AckFillEvent, RejectEvent,
+                 TimeoutEvent, FillEvent, CancelEvent, CanceledEvent, ExpireEvent, QueryEvent>;
+
+struct OrderEvent {
+  EventSeq seq{0};      // 全局单调；重放/幂等键
+  OrderId order_id{kInvalidOrder};
+  Timestamp ts{};       // 事件时间（UTC ns）
+  OrderEventData data{};
+};
+
+[[nodiscard]] std::string_view event_type_name(const OrderEventData& data) noexcept;
+
+// 纯迁移函数：不修改 order，只回答"该事件在当前状态下是否合法"。
+// 非法迁移返回 invalid_transition 错误（错误码 5003，文档只增不改）。
+[[nodiscard]] qft::core::Result<OrderStatus> transition(OrderStatus current,
+                                                        const OrderEventData& data) noexcept;
+
+// 应用事件：合法则就地更新 order（成交量/均价/时间戳/状态），记录 seq；
+// 重复 seq（<= 已应用的最大 seq 或已存在）直接返回 ok 且不改动。
+// 违反不变量（如累计成交量倒退）返回错误，order 保持原样。
+[[nodiscard]] qft::core::Result<void> apply_event(Order& order, const OrderEvent& event);
+
+// 按 event_seq 顺序重放一批事件到指定订单，返回最终订单。
+// 重复 seq 自动跳过；输入无需已排序（内部按 seq 稳定排序）。
+[[nodiscard]] qft::core::Result<Order> replay_events(Order seed,
+                                                     std::vector<OrderEvent> events);
+
+}  // namespace qft::domain

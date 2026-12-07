@@ -103,6 +103,8 @@ endif()
 # Build targets
 # ---------------------------------------------------------------------------
 add_subdirectory(libs/core)
+# 领域层：core ← domain ← {engine, storage, trade_ctp}，单向依赖。
+add_subdirectory(libs/domain)
 add_subdirectory(libs/indicators)
 add_subdirectory(storage)
 add_subdirectory(libs/engine)
@@ -124,7 +126,7 @@ endif()
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
 
-set(_qft_install_targets qft_cli qft_core qft_indicators qft_storage qft_engine qft_market)
+set(_qft_install_targets qft_cli qft_core qft_domain qft_indicators qft_storage qft_engine qft_market)
 if(QFT_BUILD_DESKTOP)
     list(APPEND _qft_install_targets qft_live qft_market_ws)
 endif()
@@ -137,6 +139,7 @@ install(TARGETS ${_qft_install_targets}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY libs/domain/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY libs/indicators/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY storage/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY libs/engine/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

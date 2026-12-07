@@ -17,6 +17,16 @@ add_executable(qft_core_tests
 target_link_libraries(qft_core_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_core_tests)
 
+add_executable(qft_domain_tests test_domain_order.cpp)
+target_link_libraries(qft_domain_tests PRIVATE qft_domain GTest::gtest GTest::gtest_main)
+gtest_discover_tests(qft_domain_tests)
+
+# CI 守卫：领域层只依赖 core，禁止 Qt / duckdb / CTP / storage 渗入。
+add_test(NAME Domain.DependencyBoundary
+         COMMAND "${CMAKE_COMMAND}"
+                 -DQFT_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+                 -P "${CMAKE_CURRENT_SOURCE_DIR}/check_domain_deps.cmake")
+
 add_executable(qft_chart_math_tests test_chart_math.cpp)
 target_include_directories(qft_chart_math_tests PRIVATE "${CMAKE_SOURCE_DIR}/apps/desktop")
 target_link_libraries(qft_chart_math_tests PRIVATE GTest::gtest GTest::gtest_main)
