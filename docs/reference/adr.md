@@ -595,6 +595,22 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-033：协议常量逐条对官方头交叉校验，桩必须能抓协议错
+
+**背景**：ADR-031 的 golden 只断言了"自己抄的那份值"，属于自证循环。`ctp_const::kActionDelete` 被写成 `'3'`（官方 `AF_Delete='0'`、`'3'` 是改单），`submit_status` 整块错位（官方 `InsertRejected='4'`，`'2'` 是 `ModifySubmitted`）。桩不校验 `ActionFlag`、也不注入真拒单，三个撤销/拒单测试全绿；实盘一撤单就会被柜台丢弃，真拒单识别不到、OMS 等满超时。另有两个真实缺陷：零价 `AckFill` 之后 `FillEvent` 因 `cumulative <= filled` 被跳过，均价恒为 0；`OrderBinding` 跨线程改查无锁；`wait_until_ready/wait_queries_done` 的 notify 在锁外，存在丢唤醒窗口。
+
+**决策**：
+1. `ctp_fields.hpp` 的常量表补齐官方 6.7.11 的字符枚举全表（Direction/Offset/PriceType/TimeCondition/VolumeCondition/ContingentCondition/HedgeFlag/ForceCloseReason/ActionFlag/OrderSubmitStatus/OrderStatus）。`kActionDelete='0'`、`kActionModify='3'`；SubmitStatus 用 `0/1/2/3/4/5/6`，拒单为 `4/5/6`。`is_rejected()` 同时覆盖三种拒单。
+2. 新增可选交叉校验：设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）指向官方 `include` 时，CMake 从 `ThostFtdcUserApiDataType.h` 的 `#define` 生成金标头，`TradeCtpProtocolGolden.EveryConstantMatchesVendorHeaderMacro` 把常量表逐条与厂商宏对拍；缺宏即配置失败，不静默跳过。已做过反向验证：把 `kActionDelete` 改回 `'3'` 会让该用例失败。
+3. `debug-ctp` 桩变严格：校验请求顺序（未认证不得登录、未登录不得确认结算、未就绪不得报单/撤单/查询），撤单 `ActionFlag != '0'` 直接回错误；可注入 `InsertRejected='4'` 与部分成交→补齐两条回报路径。桩头里的 `THOST_FTDC_AF_Delete` 也按官方改为 `'0'`。
+4. `Order` 新增 `unpriced_filled`：零价 `AckFill`/`QueryEvent` 只推进 `filled` 与未定价数量；真实 `FillEvent` 以 `filled - unpriced_filled` 为定价起点补价，因此"先累计量后成交价"的乱序也能算对均价。`orders` 快照增加 `unpriced_filled` 列（旧库按 0 迁移），恢复时双向比对，避免重启后定价进度漂移。
+5. `OrderBinding` 全部操作内部加锁，查询返回 `BindingEntry` 快照副本而非内部指针；`ready`/`pending_queries` 状态修改与 `cv_.notify_all()` 放进同一把 `mu_` 作用域，消除丢唤醒。
+6. P2 顺手收口：`ReqOrderInsert` 提交失败与报单翻译失败都落 `RejectEvent`，DB 不再留下孤立的 Submitted。
+
+**后果**：上一轮"191/191 全绿但协议错漏网"的自证循环被打破；CI 里协议错、乱序请求、错 `ActionFlag`、零价均价都会失败。未设置 `QFT_CTP_HEADER_DIR` 时仍跑仓库内逐条 golden，但那不是厂商头交叉校验。真实 SimNow 联调仍未进行：开仓 → 看 `OnRtnOrder/OnRtnTrade` → 撤单 → 重启查单对账，四步全过前不合 main、不打 `v0.5-ctp`。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -631,6 +647,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 030 | 交易 CTP 适配器只做翻译、重绑定与回报去重 | Accepted |
 | 031 | 协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查 | Accepted |
 | 032 | 交易会话完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp` | Accepted |
+| 033 | 协议常量对官方头交叉校验，严格桩抓协议错，未定价成交量与线程安全 | Accepted |
 
 ---
 

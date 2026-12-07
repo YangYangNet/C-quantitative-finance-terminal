@@ -99,7 +99,7 @@ std::strncpy(f.OrderRef, next_order_ref(), ...);
 
 **离线闭环**：`qft-trade --feed sim --db data/orders.db` 用固定种子剧本跑「下单 → 回报 → 审计落库」；再次执行同一命令，空 OMS 从 SQLite 按 `event_seq` 重放并与快照逐字段比对后打印终态。该模式不连接柜台，不能替代真实联调。
 
-**CTP 会话与审计闭环**：`--feed ctp` 在 `QFT_BUILD_TRADE_CTP_SDK=ON` 时走真实 SDK 或 CI 桩：先由 `OnFrontConnected` 触发 `ReqAuthenticate`，认证成功才 `ReqUserLogin`，登录成功才 `ReqSettlementInfoConfirm`，收到该应答成功才算 ready。断线即撤销 ready 并告警，CTP 前置由 SDK 自动重连，会话层按退避重走认证链，不在回调里二次 `Init`。入口必须先过 `RiskGate::check`（合约乘数由 `--multiplier` 从合约表带入），再 `Submit/Sent → ReqOrderInsert → Ack/AckFill/Fill → SQLite`，等终态或超时失败；支持 `--cancel-after-ms` 撤单与重启 `ReqQryOrder/ReqQryTrade` 对账。合约、价格、权益、可用、最新价、乘数都必须显式传入，不再用过期合约 rb2601/3500 的假默认值。`debug-ctp` preset 用仓库内桩编译并测试这条路径（含成交/撤单/重启/断线重登录），但**桩测试不等于 SimNow 联调**：当前本机缺 `thosttraderapi_se.lib`，实盘认证、开/平今/平昨、真实断线恢复仍待权限恢复后实测（ADR-030/031/032）。
+**CTP 会话与审计闭环**：`--feed ctp` 在 `QFT_BUILD_TRADE_CTP_SDK=ON` 时走真实 SDK 或 CI 桩：先由 `OnFrontConnected` 触发 `ReqAuthenticate`，认证成功才 `ReqUserLogin`，登录成功才 `ReqSettlementInfoConfirm`，收到该应答成功才算 ready。断线即撤销 ready 并告警，CTP 前置由 SDK 自动重连，会话层按退避重走认证链，不在回调里二次 `Init`。入口必须先过 `RiskGate::check`（合约乘数由 `--multiplier` 从合约表带入），再 `Submit/Sent → ReqOrderInsert → Ack/AckFill/Fill → SQLite`，等终态或超时失败；支持 `--cancel-after-ms` 撤单与重启 `ReqQryOrder/ReqQryTrade` 对账。合约、价格、权益、可用、最新价、乘数都必须显式传入，不再用过期合约 rb2601/3500 的假默认值。`debug-ctp` preset 用仓库内桩编译并测试这条路径（含成交/撤单/重启/断线重登录）。桩按官方 6.7.11 校验协议顺序与撤单 `ActionFlag='0'`（`'3'` 是改单），并能注入 `OrderSubmitStatus='4'` 真拒单与部分成交；协议常量 golden 在设置 `QFT_CTP_HEADER_DIR` 时逐条对拍厂商头（ADR-033）。`OnRtnOrder` 的零价累计量只推进 `filled`/`unpriced_filled`，均价只由 `OnRtnTrade`/查成交按"已定价数量之后的增量"补齐，快照也持久化未定价数量供重启恢复。但**桩测试不等于 SimNow 联调**：当前本机缺 `thosttraderapi_se.lib`，实盘认证、开/平今/平昨、真实断线恢复仍待权限恢复后实测（ADR-030/031/032/033）。
 
 ### 3.3 撤单与查询
 

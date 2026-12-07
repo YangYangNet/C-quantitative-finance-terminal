@@ -101,6 +101,10 @@ ctest --preset debug
 交易 SDK（可选）单独用 `debug-ctp` preset：`QFT_BUILD_TRADE_CTP_SDK=ON` +
 `QFT_CTP_SDK_STUB=ON`，用仓库内桩头/桩库把会话层与 `qft-trade --feed ctp` 编进 CI。
 桩不是厂商 SDK，桩测试通过不等于实盘联调通过。
+若本机有 CTP 6.7.11 官方头，可在配置时设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）
+指向其 `include` 目录：CMake 会从 `ThostFtdcUserApiDataType.h` 生成金标，
+`TradeCtpProtocolGolden.EveryConstantMatchesVendorHeaderMacro` 逐条对拍全部协议常量；
+未设置时只跑仓库内的逐条 golden。该项为可选，CI 不依赖厂商头。
 
 ### 2.3 依赖
 
