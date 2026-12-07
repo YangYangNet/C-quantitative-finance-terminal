@@ -3,6 +3,7 @@
 #include <qft/trade_ctp/ctp_fields.hpp>
 #include <qft/trade_ctp/order_binding.hpp>
 
+#include <qft/core/result.hpp>
 #include <qft/domain/order_event.hpp>
 
 #include <optional>
@@ -25,11 +26,11 @@ class ReportTranslator {
   // 报单请求 → CTP 报单字段。纯翻译，不做风控、不分配 OrderRef。
   // instrument_code 必须由调用方从 InstrumentRegistry 查得（如 "rb2601"）；
   // domain::InstrumentId 只是运行期内部编号，绝不能当交易所合约代码发出去。
-  [[nodiscard]] static CtpInputOrder to_input_order(const qft::domain::Order& order,
-                                                    std::string_view order_ref,
-                                                    std::string_view instrument_code,
-                                                    std::string_view broker_id,
-                                                    std::string_view investor_id);
+  // Offset::Auto、缺少止损价等无法无损翻译的请求返回 Error，由调用方改正后重试。
+  [[nodiscard]] static qft::core::Result<CtpInputOrder> to_input_order(
+      const qft::domain::Order& order, std::string_view order_ref,
+      std::string_view instrument_code, std::string_view broker_id,
+      std::string_view investor_id);
 
   // OnRtnTrade → FillEvent；成交价 double 在此解析为 1e-8 定点。
   // 返回 nullopt 表示重复成交或缺少绑定，调用方不应投递。

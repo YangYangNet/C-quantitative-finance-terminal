@@ -3,6 +3,7 @@
 #include <qft/domain/order.hpp>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -12,6 +13,61 @@
 //
 // 约定：所有 char[] 在进入本层前已由 SDK 适配层做 GBK→UTF-8 转换。
 namespace qft::trade_ctp {
+
+// CTP 协议常量表。**唯一来源**：CTP 6.7.11
+// include/ThostFtdcUserApiDataType.h 的 #define；逐条对拍见 tests/test_trade_ctp.cpp
+// 的 TradeCtpProtocolGolden。禁止在翻译层写魔法字符，新增常量先更新这张表与 golden。
+//
+// 容易记错的三组（已按官方头文件校对）：
+//   GFS='2' / GFD='3'（不是 GFD='2'）；IOC='1'（不是 '3'）；
+//   LastPriceGreaterEqualStopPrice='6' / LastPriceLesserThanStopPrice='7'
+//   （'6' 不是 LessThan）。
+namespace ctp_const {
+
+// THOST_FTDC_D_Buy / THOST_FTDC_D_Sell
+inline constexpr std::string_view kBuy = "0";
+inline constexpr std::string_view kSell = "1";
+
+// THOST_FTDC_OF_*：'2' 是强平，不是平今；平今='3'、平昨='4'。
+inline constexpr std::string_view kOpen = "0";
+inline constexpr std::string_view kClose = "1";
+inline constexpr std::string_view kForceClose = "2";
+inline constexpr std::string_view kCloseToday = "3";
+inline constexpr std::string_view kCloseYesterday = "4";
+
+// THOST_FTDC_OPT_*：'1' 是 AnyPrice(市价)，'2' 才是 LimitPrice(限价)。
+inline constexpr std::string_view kAnyPrice = "1";
+inline constexpr std::string_view kLimitPrice = "2";
+
+// THOST_FTDC_TC_*：CTP 没有独立 FOK，FOK = IOC + 成交量条件 CV。
+inline constexpr std::string_view kIOC = "1";
+inline constexpr std::string_view kGFS = "2";
+inline constexpr std::string_view kGFD = "3";
+inline constexpr std::string_view kGTD = "4";
+inline constexpr std::string_view kGTC = "5";
+inline constexpr std::string_view kGFA = "6";
+
+// THOST_FTDC_VC_*
+inline constexpr std::string_view kAV = "1";
+inline constexpr std::string_view kMV = "2";
+inline constexpr std::string_view kCV = "3";
+
+// THOST_FTDC_CC_*：止损单触发条件（见本文件 stop_contingent_condition 的说明）。
+inline constexpr std::string_view kImmediately = "1";
+inline constexpr std::string_view kLastPriceGreaterThanStopPrice = "5";
+inline constexpr std::string_view kLastPriceGreaterEqualStopPrice = "6";
+inline constexpr std::string_view kLastPriceLesserThanStopPrice = "7";
+inline constexpr std::string_view kLastPriceLesserEqualStopPrice = "8";
+
+// THOST_FTDC_HF_*：投机='1'、套利='2'、套保='3'。
+inline constexpr std::string_view kSpeculation = "1";
+inline constexpr std::string_view kArbitrage = "2";
+inline constexpr std::string_view kHedge = "3";
+
+// THOST_FTDC_FCC_NotForceClose
+inline constexpr std::string_view kNotForceClose = "0";
+
+}  // namespace ctp_const
 
 // CTP 报单状态常量（ThostFtdcOrderStatusType）中与 OMS 相关的子集。
 // 用字符串常量而不是厂商枚举，避免把厂商头带进核心。
@@ -44,7 +100,7 @@ struct CtpTradeField {
   std::string instrument;
   std::string exchange_id;
   std::string direction;        // '0'=买 '1'=卖（CTP 常量）
-  std::string offset_flag;      // '0'=开 '1'=平 '2'=平今 '3'=平昨
+  std::string offset_flag;      // '0'=开 '1'=平 '3'=平今 '4'=平昨（'2'=强平，不会出现）
   std::string hedge_flag;
   double price{0.0};            // 成交价：只在此处从 CTP double 解析成定点
   std::int32_t volume{0};
@@ -83,16 +139,16 @@ struct CtpInputOrder {
   std::string order_ref;
   std::string instrument;
   std::string exchange_id;
-  std::string order_price_type;  // '1'=限价 '2'=市价（AnyPrice）
+  std::string order_price_type;  // '2'=限价 '1'=市价（AnyPrice）
   std::string direction;
   std::string comb_offset_flag;
   std::string comb_hedge_flag;
   double limit_price{0.0};
   std::int32_t volume_total_original{0};
-  std::string time_condition;    // '1'=GFD '3'=IOC '4'=FOK
-  std::string volume_condition;  // '1'=AV '2'=MV '3'=FQ
+  std::string time_condition;    // '3'=GFD '5'=GTC '1'=IOC；FOK 也用 '1' + CV
+  std::string volume_condition;  // '1'=AV '2'=MV '3'=CV（FOK）
   std::int32_t min_volume{0};
-  std::string contingent_condition;  // '1'=Immediately
+  std::string contingent_condition;  // '1'=Immediately，止损单为 '5'/'7'
   std::string force_close_reason;    // '0'=NotForceClose
   double stop_price{0.0};
   bool is_auto_suspend{false};
@@ -100,7 +156,13 @@ struct CtpInputOrder {
 };
 
 [[nodiscard]] std::string_view direction_of(qft::domain::Side side) noexcept;
-[[nodiscard]] std::string_view offset_flag_of(qft::domain::Offset offset) noexcept;
+// Offset::Auto 是"平今优先还是平昨优先"的业务决策，不是 CTP 常量：
+// 必须由 OMS 按持仓拆分后给出 Close/CloseToday/CloseYesterday，此处返回 nullopt。
+[[nodiscard]] std::optional<std::string_view> offset_flag_of(qft::domain::Offset offset) noexcept;
 [[nodiscard]] std::string_view hedge_flag_of(qft::domain::HedgeFlag hedge) noexcept;
+// Stop/StopLimit 的触发条件按方向选：买止损用 LastPriceGreaterThanStopPrice，
+// 卖止损用 LastPriceLesserThanStopPrice；非止损单用 Immediately。
+[[nodiscard]] std::string_view stop_contingent_condition(qft::domain::Side side,
+                                                         qft::domain::OrderType type) noexcept;
 
 }  // namespace qft::trade_ctp

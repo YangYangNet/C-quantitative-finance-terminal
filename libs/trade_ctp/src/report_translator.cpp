@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace qft::trade_ctp {
 namespace {
@@ -30,11 +31,26 @@ std::string order_report_key(const CtpOrderField& field) {
 
 }  // namespace
 
-CtpInputOrder ReportTranslator::to_input_order(const qft::domain::Order& order,
-                                                std::string_view order_ref,
-                                                std::string_view instrument_code,
-                                                std::string_view broker_id,
-                                                std::string_view investor_id) {
+qft::core::Result<CtpInputOrder> ReportTranslator::to_input_order(
+    const qft::domain::Order& order, std::string_view order_ref,
+    std::string_view instrument_code, std::string_view broker_id,
+    std::string_view investor_id) {
+  using qft::core::make_error;
+  using qft::core::Status;
+
+  // Auto 是业务决策，不能猜成平今或平昨；OMS 必须按持仓拆分后再来翻译。
+  const auto offset = offset_flag_of(order.offset);
+  if (!offset) {
+    return qft::core::Result<CtpInputOrder>::fail(make_error(
+        Status::internal_error, "Offset::Auto 必须在 OMS 按持仓拆分平今/平昨后才能翻译"));
+  }
+  using qft::domain::OrderType;
+  const bool is_stop = order.type == OrderType::Stop || order.type == OrderType::StopLimit;
+  if (is_stop && order.stop_price.v.raw() <= 0) {
+    return qft::core::Result<CtpInputOrder>::fail(
+        make_error(Status::internal_error, "Stop/StopLimit 单缺少有效止损价"));
+  }
+
   CtpInputOrder out;
   out.broker_id = broker_id;
   out.investor_id = investor_id;
@@ -42,33 +58,46 @@ CtpInputOrder ReportTranslator::to_input_order(const qft::domain::Order& order,
   out.order_ref = order_ref;
   out.instrument = instrument_code;  // 由 InstrumentRegistry 查得，不用内部 InstrumentId 冒充
   out.direction = std::string{direction_of(order.side)};
-  out.comb_offset_flag = std::string{offset_flag_of(order.offset)};
+  out.comb_offset_flag = std::string{*offset};
   out.comb_hedge_flag = std::string{hedge_flag_of(order.hedge)};
 
-  using qft::domain::OrderType;
   const bool is_limit = order.type == OrderType::Limit || order.type == OrderType::StopLimit;
-  out.order_price_type = is_limit ? "1" : "2";  // THOST_FTDC_OPT_LimitPrice / AnyPrice
+  // 官方常量：LimitPrice='2'、AnyPrice='1'（上一版写反，限价单会按市价报出）。
+  out.order_price_type = std::string{is_limit ? ctp_const::kLimitPrice : ctp_const::kAnyPrice};
   out.limit_price = is_limit ? static_cast<double>(order.price.v.raw()) /
                                    static_cast<double>(qft::domain::Decimal::kScale)
                              : 0.0;
-  out.stop_price = order.type == OrderType::Stop || order.type == OrderType::StopLimit
-                       ? static_cast<double>(order.stop_price.v.raw()) /
-                             static_cast<double>(qft::domain::Decimal::kScale)
-                       : 0.0;
+  out.stop_price = is_stop ? static_cast<double>(order.stop_price.v.raw()) /
+                                 static_cast<double>(qft::domain::Decimal::kScale)
+                           : 0.0;
   out.volume_total_original = static_cast<std::int32_t>(order.qty.v);
 
+  // 官方常量：GFD='3'、GTC='5'、IOC='1'、CV='3'。CTP 无独立 FOK，
+  // FOK = IOC + CV（全部成交否则撤单剩余）；AV 只表示数量条件未启用。
   using qft::domain::TimeInForce;
   switch (order.tif) {
-    case TimeInForce::IOC: out.time_condition = "3"; break;  // THOST_FTDC_TC_IOC
-    case TimeInForce::FOK: out.time_condition = "4"; break;  // THOST_FTDC_TC_FOK
     case TimeInForce::Day:
-    case TimeInForce::GTC: out.time_condition = "1"; break;  // THOST_FTDC_TC_GFD
+      out.time_condition = std::string{ctp_const::kGFD};
+      out.volume_condition = std::string{ctp_const::kAV};
+      break;
+    case TimeInForce::GTC:
+      out.time_condition = std::string{ctp_const::kGTC};
+      out.volume_condition = std::string{ctp_const::kAV};
+      break;
+    case TimeInForce::IOC:
+      out.time_condition = std::string{ctp_const::kIOC};
+      out.volume_condition = std::string{ctp_const::kAV};
+      break;
+    case TimeInForce::FOK:
+      out.time_condition = std::string{ctp_const::kIOC};
+      out.volume_condition = std::string{ctp_const::kCV};
+      break;
   }
-  out.volume_condition = "1";           // THOST_FTDC_VC_AV
   out.min_volume = 0;
-  out.contingent_condition = "1";       // THOST_FTDC_CC_Immediately
-  out.force_close_reason = "0";         // THOST_FTDC_FCC_NotForceClose
-  return out;
+  // 止损单必须带触发条件，否则 StopPrice 形同虚设、到柜台就按普通限价挂出。
+  out.contingent_condition = std::string{stop_contingent_condition(order.side, order.type)};
+  out.force_close_reason = std::string{ctp_const::kNotForceClose};
+  return qft::core::Result<CtpInputOrder>::ok(std::move(out));
 }
 
 std::optional<qft::domain::Price> ReportTranslator::parse_price(double value) noexcept {
