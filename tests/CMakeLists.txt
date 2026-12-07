@@ -21,6 +21,12 @@ add_executable(qft_domain_tests test_domain_order.cpp)
 target_link_libraries(qft_domain_tests PRIVATE qft_domain GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_domain_tests)
 
+# M5 验收 A/B/C：400 笔固定种子剧本，只依赖 domain + core。
+add_executable(qft_simtrade_tests test_simtrade.cpp)
+target_link_libraries(qft_simtrade_tests PRIVATE qft_simtrade qft_domain GTest::gtest
+                      GTest::gtest_main)
+gtest_discover_tests(qft_simtrade_tests)
+
 # CI 守卫：领域层只依赖 core，禁止 Qt / duckdb / CTP / storage 渗入。
 add_test(NAME Domain.DependencyBoundary
          COMMAND "${CMAKE_COMMAND}"

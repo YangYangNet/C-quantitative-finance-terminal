@@ -20,6 +20,7 @@ qfterm/
 ├── libs/
 │   ├── core/                   # 定点数、时间、Result、日志、配置
 │   ├── domain/                 # 领域类型与不变量
+│   ├── simtrade/               # 模拟柜台（剧本/撮合/TraderPort），不依赖回测引擎
 │   ├── indicators/             # 技术指标（纯函数）
 │   └── util/                   # 字符串、编码、文件、哈希
 ├── engine/
