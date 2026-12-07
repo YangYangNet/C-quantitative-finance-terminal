@@ -213,13 +213,18 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     return 0;
   }
 
-  int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField*, int id) override {
+  int ReqQryInvestorPosition(CThostFtdcQryInvestorPositionField* req, int id) override {
     if (!settled_.load(std::memory_order_acquire)) {
       auto info = error_info(kProtocolOrderError, "会话未就绪不能查持仓");
       deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspError(&info, id, true); });
       return 0;
     }
     std::lock_guard<std::mutex> lock(mu_);
+    // 按请求合约回填：桩不能固定回 rb2610，否则查别的合约会静默得到 0 持仓，
+    // 风控的持仓上限检查就被绕过了。空 InstrumentID 保持默认合约。
+    qry_position_instrument_ =
+        (req != nullptr && req->InstrumentID[0] != '\0') ? std::string(req->InstrumentID)
+                                                         : std::string{"rb2610"};
     qry_position_id_ = id;
     qry_position_requested_ = true;
     cv_.notify_all();
@@ -530,8 +535,8 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         const int id = qry_position_id_;
         CThostFtdcRspInfoField info{};
         CThostFtdcInvestorPositionField pos{};
-        // 桩回一笔 rb2610 多头 2 手，验证 SDK 净持仓解析（不是从手填参数读）。
-        copy_text(pos.InstrumentID, sizeof(pos.InstrumentID), "rb2610");
+        // 桩回一笔所请求合约的多头 2 手，验证 SDK 净持仓解析（不是从手填参数读）。
+        copy_text(pos.InstrumentID, sizeof(pos.InstrumentID), qry_position_instrument_.c_str());
         pos.PosiDirection = '2';
         pos.Position = 2;
         deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryInvestorPosition(&pos, &info, id, false); });
@@ -571,6 +576,7 @@ class StubTraderApi final : public CThostFtdcTraderApi {
   int qry_trade_id_{0};
   int qry_account_id_{0};
   int qry_position_id_{0};
+  std::string qry_position_instrument_{"rb2610"};
   CThostFtdcInputOrderField insert_{};
   CThostFtdcInputOrderActionField action_{};
   CThostFtdcOrderField last_order_{};

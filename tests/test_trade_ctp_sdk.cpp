@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <variant>
@@ -124,6 +125,16 @@ class StrictSpi final : public CThostFtdcTraderSpi {
     }
     cv_.notify_all();
   }
+  void OnRspQryInvestorPosition(CThostFtdcInvestorPositionField* field, CThostFtdcRspInfoField*,
+                                int, bool) override {
+    if (field == nullptr) return;  // 末包不带合约，不能覆盖首包记录
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      position_instrument_ = field->InstrumentID;
+      position_seen_ = true;
+    }
+    cv_.notify_all();
+  }
 
   bool wait_ready(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mu_);
@@ -136,6 +147,15 @@ class StrictSpi final : public CThostFtdcTraderSpi {
   bool wait_action(int timeout_ms) {
     std::unique_lock<std::mutex> lock(mu_);
     return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [&] { return action_seen_; });
+  }
+  bool wait_positions(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu_);
+    return cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                        [&] { return position_seen_; });
+  }
+  std::string position_instrument() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return position_instrument_;
   }
   int login_error() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -156,6 +176,8 @@ class StrictSpi final : public CThostFtdcTraderSpi {
   bool ready_{false};
   bool login_seen_{false};
   bool action_seen_{false};
+  bool position_seen_{false};
+  std::string position_instrument_;
   int login_error_{0};
   int action_error_{0};
 };
@@ -281,6 +303,30 @@ TEST(TradeCtpSdkSession, AccountSnapshotComesFromCounterNotHandInput) {
   EXPECT_EQ(pos->second, 2) << "多头 2 手应解析为正数";
 }
 
+TEST(TradeCtpSdkSession, AccountSnapshotRefreshDoesNotDoubleCount) {
+  qft::ctp_stub::reset();
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  // 每轮都重新查资金/持仓（等价于 --account-refresh-ms 的周期刷新）。
+  // 柜台只回同一份 rb2610 持仓 2 手，快照必须整表重建而不是累加。
+  for (int round = 1; round <= 3; ++round) {
+    EXPECT_GE(adapter.query_account(), 0);
+    EXPECT_GE(adapter.query_positions(), 0);
+    ASSERT_TRUE(adapter.wait_queries_done(3000)) << "第 " << round << " 轮查询未应答";
+    const sdk::AccountSnapshotData snap = adapter.account_snapshot();
+    ASSERT_TRUE(snap.valid()) << "第 " << round << " 轮快照不完整";
+    const auto pos = snap.positions.find("rb2610");
+    ASSERT_NE(pos, snap.positions.end());
+    EXPECT_EQ(pos->second, 2) << "第 " << round << " 轮刷新把同一份持仓累加了";
+    EXPECT_EQ(snap.positions.size(), 1U) << "刷新不得残留已不存在的合约";
+  }
+  EXPECT_EQ(adapter.request_errors(), 0U) << "重复 finish 不得制造查询错误";
+  qft::ctp_stub::reset();
+}
+
 TEST(TradeCtpSdkSession, DisconnectClearsReadyAndRelogin) {
   qft::ctp_stub::reset();
   qft::ctp_stub::set_disconnect_after_ready_ms(60);
@@ -326,6 +372,25 @@ TEST(TradeCtpStubStrict, RejectsModifyActionFlagForCancel) {
   EXPECT_EQ(api->ReqOrderAction(&action, 9), 0);
   ASSERT_TRUE(spi.wait_action(1000));
   EXPECT_NE(spi.action_error(), 0) << "撤单 ActionFlag 写错必须被桩拒绝";
+  api->RegisterSpi(nullptr);
+  api->Release();
+}
+
+TEST(TradeCtpStubStrict, PositionQueryHonorsRequestedInstrument) {
+  qft::ctp_stub::reset();
+  CThostFtdcTraderApi* api = CThostFtdcTraderApi::CreateFtdcTraderApi("");
+  StrictSpi spi{*api};
+  api->RegisterSpi(&spi);
+  api->Init();
+  ASSERT_TRUE(spi.wait_ready(3000));
+
+  CThostFtdcQryInvestorPositionField req{};
+  std::strncpy(req.InstrumentID, "rb2601", sizeof(req.InstrumentID) - 1);
+  EXPECT_EQ(api->ReqQryInvestorPosition(&req, 11), 0);
+  ASSERT_TRUE(spi.wait_positions(1000)) << "桩未回持仓";
+  EXPECT_EQ(spi.position_instrument(), "rb2601")
+      << "桩必须按请求合约回填，否则其它合约持仓静默为 0、风控被绕过";
+
   api->RegisterSpi(nullptr);
   api->Release();
 }

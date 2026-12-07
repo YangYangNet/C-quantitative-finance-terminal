@@ -305,7 +305,11 @@ struct TraderSdkAdapter::Impl final {
 
   void finish_query() noexcept {
     std::lock_guard<std::mutex> lock(mu_);
-    pending_queries_.fetch_sub(1, std::memory_order_release);
+    // 错误路径与应答末包可能都走到这里；重复 finish 不得把计数减成负数，
+    // 否则 wait_queries_done 会提前返回，读到还没到齐的半截快照。
+    if (pending_queries_.load(std::memory_order_relaxed) > 0) {
+      pending_queries_.fetch_sub(1, std::memory_order_release);
+    }
     cv_.notify_all();
   }
 
@@ -507,25 +511,29 @@ struct TraderSdkAdapter::Impl final {
       request_errors_.fetch_add(1, std::memory_order_relaxed);
       publish_log("查持仓失败：" + gbk_to_utf8(info->ErrorMsg));
     }
-    if (!failed && field != nullptr) {
-      const std::string instrument = field_string(field->InstrumentID);
-      // PosiDirection: '1'=净, '2'=多, '3'=空；只统计多头持仓手数（净=正、空=负）。
-      const char direction = field->PosiDirection;
-      std::int64_t signed_qty = field->Position;
-      if (direction == '3') signed_qty = -signed_qty;
-      if (!instrument.empty()) {
-        std::lock_guard<std::mutex> lock(account_mu_);
-        account_snap_.positions[instrument] += signed_qty;
+    {
+      std::lock_guard<std::mutex> lock(account_mu_);
+      // 按查询 id 整表重建：每个 id 只清一次，且只在它自己的首包清。
+      // 旧查询的迟到回报已被上面的 id 比较丢弃，不会混进本轮；也不在
+      // 发请求时清，避免并发读者在首包到达前看到一份空持仓。
+      if (positions_accumulated_for_id_ != request_id) {
+        account_snap_.positions.clear();
+        positions_accumulated_for_id_ = request_id;
       }
-    }
-    if (is_last) {
-      {
-        std::lock_guard<std::mutex> lock(account_mu_);
+      if (!failed && field != nullptr) {
+        const std::string instrument = field_string(field->InstrumentID);
+        // PosiDirection: '1'=净, '2'=多, '3'=空；只统计多头持仓手数（净=正、空=负）。
+        const char direction = field->PosiDirection;
+        std::int64_t signed_qty = field->Position;
+        if (direction == '3') signed_qty = -signed_qty;
+        if (!instrument.empty()) account_snap_.positions[instrument] += signed_qty;
+      }
+      if (is_last) {
         account_snap_.positions_valid = !failed;
         account_snap_.positions_error = failed ? (info == nullptr ? -1 : info->ErrorID) : 0;
       }
-      finish_account_query();
     }
+    if (is_last) finish_account_query();
   }
 
   void send_account_query() noexcept {
@@ -790,6 +798,8 @@ struct TraderSdkAdapter::Impl final {
   std::mutex mu_;
   std::mutex report_mu_;
   std::mutex account_mu_;
+  // 已经为哪一轮持仓查询做过整表清空；由 account_mu_ 保护。
+  std::int64_t positions_accumulated_for_id_{-1};
   std::condition_variable cv_;
   std::thread worker_;
   std::string trading_day_;
