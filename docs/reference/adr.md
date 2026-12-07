@@ -498,6 +498,21 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-026：领域层独立，两套 Fill 的收敛期限
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：`docs/architecture/architecture.md §8` 与 `docs/architecture/domain-model.md` 早已规划 `libs/domain / qft_domain`，但代码里只有 `core / engine / indicators / market / market_ws`，订单概念无处安放。M5 交易侧若把状态机塞进 `libs/engine`，会连带把 DuckDB、回测配置和"下一根 open 撮合"语义拖进实盘路径；塞进 `core` 则混淆基础设施与业务语义。
+
+**决策**：
+1. 新增 `libs/domain`（目标 `qft_domain`），实现 `docs/architecture/domain-model.md §6` 的 `Order / OrderStatus / OrderEvent / Fill` 与迁移表。依赖方向固定为单向：`core ← domain ← {engine, storage, trade_ctp}`；`market` 不依赖 domain。领域层不含 Qt / duckdb / CTP / storage 类型，只用 core 的 UTC ns 时间与 1e-8 定点。CI 由 `tests/check_domain_deps.cmake` 静态守卫，命中即失败。
+2. 状态机事件化：每个 `OrderEvent` 带全局单调 `event_seq`，重复 seq 幂等跳过，累计成交量只认增长，终态只接受迟到成交/查询回报更新统计而不改状态。这样在线乱序到达与按 `event_seq` 排序重放收敛到同一终态，支撑 M5 验收 B/C。非法迁移返回错误码 5003（文档只增不改）。
+3. `engine::Fill/Trade`（回测成交，含 signal/fill bar 与滑点）与 `domain::Fill`（成交流水，含 broker_trade_id 去重）**v1 有意并存**：domain 只服务 M5 交易侧，回测侧继续用自己的类型，避免一次性改动 M3 已全绿的行为。收敛期限：M6 组合层引入时统一为 `domain::Fill`，届时回测成交的因果字段作为独立元数据附着，不再各自定义成交。
+
+**后果**：正面——交易侧前四个提交（domain / SimTrader / 审计 / RiskGate）不碰任何 CTP 头文件，CI 不依赖 SimNow 权限即可全绿；回测侧零改动。负面——短期内两处 Fill 类型并存，跨层传递需显式转换，M6 前不得把 `domain::Fill` 直接塞进回测结果。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -527,6 +542,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 023 | 实时 bar 只采交易所 kline，与官方分区物理隔离 | Accepted |
 | 024 | 双流交叉验证与 compact 幂等 | Accepted |
 | 025 | 快照按内容变化推送与 qft-live 缺口落盘 | Accepted |
+| 026 | 领域层独立与两套 Fill 的收敛期限 | Accepted |
 
 ---
 
