@@ -1,8 +1,10 @@
 // 交易侧命令行入口：`--feed sim` 完全离线跑通「下单 → 回报 → 审计落库 → 重启恢复」。
-// --feed ctp 只在编译了可选 SDK 适配目标时可用；真实 SimNow 联调尚未完成。
+// `--feed ctp` 在编译了 SDK/桩后走同一套 OMS 投影：风控 → 报单 → 回报落库 →
+// 等终态 → 查单对账；没等到终态一律非零退出，不虚报闭环。
 #include <qft/core/result.hpp>
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
+#include <qft/domain/risk_gate.hpp>
 #include <qft/simtrade/sim_trader.hpp>
 #include <qft/storage/order_store.hpp>
 #include <qft/trade_ctp/order_binding.hpp>
@@ -14,18 +16,28 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <variant>
 #include <vector>
 
 namespace {
 
+#ifdef QFT_HAS_TRADE_CTP_SDK
+namespace sdk = qft::trade_ctp_sdk;
+#endif
+namespace tc = qft::trade_ctp;
 using qft::domain::Order;
 using qft::domain::OrderEvent;
+using qft::domain::OrderEventData;
 using qft::domain::OrderId;
 using qft::domain::Timestamp;
 using qft::simtrade::OrderRequest;
@@ -34,11 +46,17 @@ using qft::simtrade::ScenarioKind;
 using qft::simtrade::Tick;
 using qft::storage::OrderStore;
 
-// 固定的演示种子：重启后仍能用 client_tag 找回下单参数，重建恢复种子。
 constexpr std::int64_t kDemoTsNs = 1765000000000000000LL;
 constexpr std::int64_t kScale = qft::domain::Decimal::kScale;
 
 Timestamp demo_ts() noexcept { return Timestamp{std::chrono::nanoseconds{kDemoTsNs}}; }
+
+Timestamp now_ts() {
+  return Timestamp{std::chrono::nanoseconds(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(
+          std::chrono::system_clock::now().time_since_epoch())
+          .count())};
+}
 
 std::string option(int argc, char** argv, std::string_view name, std::string fallback = {}) {
   for (int i = 1; i + 1 < argc; ++i) {
@@ -52,6 +70,25 @@ bool has_flag(int argc, char** argv, std::string_view flag) {
     if (flag == argv[i]) return true;
   }
   return false;
+}
+
+bool required_int(int argc, char** argv, std::string_view name, std::int64_t& out,
+                  std::string_view error) {
+  const std::string value = option(argc, argv, name);
+  if (value.empty()) {
+    std::cerr << "实盘模式必须显式提供 " << name << "：" << error << "\n";
+    return false;
+  }
+  try {
+    std::size_t used = 0;
+    const long long parsed = std::stoll(value, &used);
+    if (used != value.size()) throw std::invalid_argument{"trailing"};
+    out = static_cast<std::int64_t>(parsed);
+    return true;
+  } catch (const std::exception&) {
+    std::cerr << name << " 不是整数: " << value << "\n";
+    return false;
+  }
 }
 
 Scenario demo_scenario() {
@@ -112,7 +149,6 @@ int run_sim(const std::filesystem::path& db_path) {
     return qft::core::Result<Order>::ok(qft::simtrade::make_sim_order(ref, it->second, demo_ts()));
   };
 
-  // 每次启动先恢复：快照与事件逐字段不符就拒绝继续交易。
   auto recovered = qft::storage::recover_orders(store, seed_factory);
   if (!recovered) {
     std::cerr << "恢复失败: " << recovered.error().message << "\n";
@@ -142,14 +178,12 @@ int run_sim(const std::filesystem::path& db_path) {
   }
   trader.finalize(scenario.ticks.back());
 
-  // OMS 镜像：用与恢复路径相同的种子函数投影事件，保证两边可比。
   std::map<OrderId, Order> online;
   for (const OrderEvent& event : received) {
     const auto req_it = trader.submitted_requests().find(event.order_id);
     if (req_it == trader.submitted_requests().end()) continue;
     auto [it, inserted] = online.try_emplace(
-        event.order_id,
-        qft::simtrade::make_sim_order(event.order_id, req_it->second, demo_ts()));
+        event.order_id, qft::simtrade::make_sim_order(event.order_id, req_it->second, demo_ts()));
     (void)inserted;
     auto applied = qft::domain::apply_event(it->second, event);
     if (!applied) {
@@ -180,16 +214,87 @@ int run_sim(const std::filesystem::path& db_path) {
   return 0;
 }
 
+#ifdef QFT_HAS_TRADE_CTP_SDK
+// 极简 OMS：把适配器回报投影到 domain 状态机并逐条落 SQLite。
+// 真实 OMS 会有更多路由，这里只覆盖"一笔订单的审计闭环"这条最小路径。
+struct CtpOms {
+  OrderStore& store;
+  std::map<OrderId, Order> orders;
+  qft::domain::EventSeq next_seq{1};
+  std::mutex mu;
+  std::condition_variable cv;
+  bool terminal{false};
+  bool failed{false};
+  std::size_t persisted_events{0};
+
+  void project(OrderId id, OrderEventData data) {
+    OrderEvent event;
+    {
+      std::lock_guard<std::mutex> lock(mu);
+      if (failed) return;
+      auto it = orders.find(id);
+      if (it == orders.end()) return;  // 未绑定回报不进 OMS
+      Order& order = it->second;
+      // 查单结果是权威状态：内存里还在途时先合法迁移到 Unknown，再按查询确认。
+      if (const auto* query = std::get_if<qft::domain::QueryEvent>(&data)) {
+        if (!order.is_terminal() && order.status != qft::domain::OrderStatus::Unknown) {
+          append_locked(order, qft::domain::TimeoutEvent{});
+        }
+        if (order.is_terminal() && query->confirmed != order.status) {
+          failed = true;
+          std::cerr << "对账不一致: 本地=" << status_text(order) << " 柜台="
+                    << qft::domain::order_status_name(query->confirmed) << "\n";
+          cv.notify_all();
+          return;
+        }
+      }
+      append_locked(order, std::move(data));
+      if (order.is_terminal()) terminal = true;
+      cv.notify_all();
+    }
+  }
+
+  bool wait_terminal(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu);
+    return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                       [this] { return terminal || failed; }) &&
+           terminal && !failed;
+  }
+
+ private:
+  void append_locked(Order& order, OrderEventData data) {
+    const OrderEvent event{next_seq++, order.id, now_ts(), std::move(data)};
+    auto applied = qft::domain::apply_event(order, event);
+    if (!applied) {
+      failed = true;
+      std::cerr << "OMS 投影失败 ref=" << order.id << ": " << applied.error().message << "\n";
+      cv.notify_all();
+      return;
+    }
+    auto written = store.write_batch({event}, {order});
+    if (!written) {
+      failed = true;
+      std::cerr << "审计落库失败: " << written.error().message << "\n";
+      cv.notify_all();
+      return;
+    }
+    ++persisted_events;
+  }
+};
+#endif
+
 int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
 #ifndef QFT_HAS_TRADE_CTP_SDK
   (void)argc;
   (void)argv;
   (void)db_path;
-  std::cerr << "--feed ctp 需要 QFT_BUILD_TRADE_CTP_SDK=ON 且本机安装 CTP 交易 API；"
+  std::cerr << "--feed ctp 需要 QFT_BUILD_TRADE_CTP_SDK=ON（本机 SDK 或 debug-ctp 桩 preset）；"
                "当前未启用。真实 SimNow 联调尚未完成。\n";
   return 2;
 #else
-  // 有 SDK 时也只做「翻译 + 发单 + 回报落库」；风控由调用方完成，状态机在 domain。
+  std::error_code ec;
+  if (db_path.has_parent_path()) std::filesystem::create_directories(db_path.parent_path(), ec);
+
   auto opened = OrderStore::open(db_path);
   if (!opened) {
     std::cerr << "打开审计库失败: " << opened.error().message << "\n";
@@ -197,9 +302,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   }
   OrderStore store = std::move(*opened);
 
-  qft::trade_ctp::OrderBinding binding;
-  std::vector<OrderEvent> received;
-  qft::trade_ctp_sdk::TraderConfig config;
+  sdk::TraderConfig config;
   config.front_address = option(argc, argv, "--front");
   config.flow_path = option(argc, argv, "--flow", "data/ctp_flow");
   config.broker_id = option(argc, argv, "--broker");
@@ -207,46 +310,186 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   config.password = option(argc, argv, "--password");
   config.app_id = option(argc, argv, "--app-id");
   config.auth_code = option(argc, argv, "--auth-code");
-  if (config.front_address.empty() || config.broker_id.empty() || config.investor_id.empty()) {
-    std::cerr << "ctp 模式需要 --front --broker --investor（密码可用环境变量另行注入）\n";
+  const std::string instrument = option(argc, argv, "--instrument");
+  const std::string client_tag = option(argc, argv, "--client-tag", "trade-ctp-1");
+  // 不提供过期合约/价格的假默认值：实盘必须显式指定交易标的与报价。
+  if (config.front_address.empty() || config.broker_id.empty() || config.investor_id.empty() ||
+      config.app_id.empty() || config.auth_code.empty() || instrument.empty()) {
+    std::cerr << "ctp 模式需要 --front --broker --investor --app-id --auth-code --instrument\n";
     return 2;
   }
 
-  const std::string instrument = option(argc, argv, "--instrument", "rb2601");
-  const std::int64_t price_raw = std::stoll(option(argc, argv, "--price", "3500"));
-  const std::int64_t qty = std::stoll(option(argc, argv, "--qty", "1"));
+  std::int64_t price_raw = 0;
+  std::int64_t qty = 0;
+  std::int64_t multiplier = 0;
+  std::int64_t equity = 0;
+  std::int64_t available = 0;
+  std::int64_t last_price = 0;
+  std::int64_t wait_ms = 30000;
+  std::int64_t cancel_after_ms = 0;
+  if (!required_int(argc, argv, "--price", price_raw, "不能用默认价格冒充当前行情") ||
+      !required_int(argc, argv, "--qty", qty, "必须指定手数") ||
+      !required_int(argc, argv, "--multiplier", multiplier, "合约乘数来自合约表") ||
+      !required_int(argc, argv, "--equity", equity, "风控需要账户权益") ||
+      !required_int(argc, argv, "--available", available, "风控需要可用资金") ||
+      !required_int(argc, argv, "--last-price", last_price, "风控需要最新价做价格保护")) {
+    return 2;
+  }
+  if (const std::string value = option(argc, argv, "--wait-ms"); !value.empty()) wait_ms = std::stoll(value);
+  if (const std::string value = option(argc, argv, "--cancel-after-ms"); !value.empty()) {
+    cancel_after_ms = std::stoll(value);
+  }
+
   const OrderId ref = 1;
-  const auto client_tag = option(argc, argv, "--client-tag", "trade-ctp-1");
-  Order order = qft::domain::make_order(
+  Order seed = qft::domain::make_order(
       ref, qft::domain::ClientOrderId{client_tag}, qft::domain::InstrumentId{1},
       qft::domain::Side::Buy, qft::domain::Offset::Open, qft::domain::OrderType::Limit,
-      qft::domain::Qty{qty},
-      qft::domain::Price{qft::domain::Decimal::from_raw(price_raw * kScale)}, demo_ts());
-  const std::string order_ref = "1000001";
-  if (!binding.bind(order_ref, ref, order.client_id)) return 2;
-
-  const auto input = qft::trade_ctp::ReportTranslator::to_input_order(
-      order, order_ref, instrument, config.broker_id, config.investor_id);
-  if (!input) {
-    std::cerr << "报单翻译失败: " << input.error().message << "\n";
+      qft::domain::Qty{qty}, qft::domain::Price{qft::domain::Decimal::from_raw(price_raw * kScale)},
+      demo_ts());  // 种子时间必须跨重启稳定，否则回放与快照的 updated_ts 不符
+  const auto seed_factory = [&seed, &client_tag, &instrument](OrderId id, std::string_view tag,
+                                                              std::string_view ins)
+      -> qft::core::Result<Order> {
+    // orders 表 instrument 存的是内部 InstrumentId 字符串（见 order_store），
+    // 交易所合约代码 instrument 只用于 CTP 报单，不参与快照比对。
+    if (id != seed.id || tag != client_tag || ins != std::to_string(seed.instrument)) {
+      return qft::core::Result<Order>::fail(qft::core::make_error(
+          qft::core::Status::internal_error,
+          "审计库含本入口不认识的订单，拒绝带病恢复: client=" + std::string{tag}));
+    }
+    return qft::core::Result<Order>::ok(seed);
+  };
+  auto recovered = qft::storage::recover_orders(store, seed_factory);
+  if (!recovered) {
+    std::cerr << "恢复失败: " << recovered.error().message << "\n";
+    return 2;
+  }
+  if (!recovered->ok()) {
+    std::cerr << "账本不一致，拒绝启动:\n";
+    for (const std::string& problem : recovered->problems) std::cerr << "  " << problem << "\n";
     return 2;
   }
 
-  qft::trade_ctp_sdk::TraderSdkAdapter adapter{
+  CtpOms oms{store};
+  oms.orders = recovered->orders;
+  auto existing_events = store.load_events();
+  if (!existing_events) {
+    std::cerr << "读取事件失败: " << existing_events.error().message << "\n";
+    return 2;
+  }
+  for (const auto& event : *existing_events) {
+    oms.next_seq = std::max(oms.next_seq, static_cast<qft::domain::EventSeq>(event.seq + 1));
+  }
+  if (oms.orders.empty()) oms.orders.emplace(ref, seed);
+
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{
       config, binding,
-      [](const qft::trade_ctp_sdk::Report&) {
-        // 回报落库需要 OMS 分配 event_seq；真实联调前先在测试夹具里闭环。
+      [&oms](const sdk::Report& report) { oms.project(report.first, report.second); },
+      [](const sdk::SessionStatus& status) {
+        std::cerr << "[ctp-session] " << sdk::session_state_name(status.state) << " "
+                  << status.message << "\n";
       }};
-  if (!adapter.start()) {
-    std::cerr << "CTP 登录失败或超时\n";
+  if (!adapter.start(10000)) {
+    std::cerr << "CTP 认证/登录/结算确认未完成或超时，当前状态="
+              << sdk::session_state_name(adapter.state()) << "\n";
     return 2;
   }
-  const int request_id = adapter.submit(*input);
-  std::cout << "CTP 报单请求号=" << request_id << " trading_day=" << adapter.trading_day()
+
+  std::string order_ref = option(argc, argv, "--order-ref");
+  if (order_ref.empty()) {
+    tc::OrderRefAllocator allocator{adapter.max_order_ref()};
+    order_ref = allocator.next();
+  }
+  if (!binding.bind(order_ref, ref, qft::domain::ClientOrderId{client_tag})) {
+    std::cerr << "OrderRef 绑定失败: " << order_ref << "\n";
+    return 2;
+  }
+  std::cout << "会话就绪 trading_day=" << adapter.trading_day() << " OrderRef=" << order_ref
             << "\n";
-  // 回报的审计落库由 OMS 层负责，本入口不在这里伪造状态机（ADR-030）。
-  (void)store;
-  (void)received;
+
+  if (oms.orders.empty() || oms.orders.begin()->second.status == qft::domain::OrderStatus::Created) {
+    // 事前风控在这里执行：适配器/翻译层只是调用方，不替业务跳过检查。
+    qft::domain::risk_gate::RiskRequest risk;
+    risk.live = true;
+    risk.client_id = qft::domain::ClientOrderId{client_tag};
+    risk.instrument = seed.instrument;
+    risk.side = seed.side;
+    risk.offset = seed.offset;
+    risk.type = seed.type;
+    risk.qty = seed.qty;
+    risk.qty_multiplier = multiplier;
+    risk.price = seed.price;
+    qft::domain::risk_gate::AccountSnapshot account;
+    account.equity = qft::domain::Money{qft::domain::Decimal::from_raw(equity * kScale)};
+    account.available = qft::domain::Money{qft::domain::Decimal::from_raw(available * kScale)};
+    account.last_price =
+        qft::domain::Price{qft::domain::Decimal::from_raw(last_price * kScale)};
+    account.live_trading_enabled = true;
+    for (const auto& [id, order] : oms.orders) {
+      // 尚未落库的本次订单不能把自己当成"重复 ClientOrderId"。
+      if (id == ref || order.client_id == seed.client_id) continue;
+      if (!order.is_terminal()) account.active_client_ids.push_back(order.client_id);
+    }
+    const auto decision = qft::domain::risk_gate::check(risk, account);
+    if (const auto* reject = qft::domain::risk_gate::rejected(decision)) {
+      std::cerr << "风控拒单: " << reject->reason << "\n";
+      oms.project(ref, qft::domain::RejectEvent{reject->reason});
+      return 2;
+    }
+
+    auto input = tc::ReportTranslator::to_input_order(seed, order_ref, instrument, config.broker_id,
+                                                      config.investor_id);
+    if (!input) {
+      std::cerr << "报单翻译失败: " << input.error().message << "\n";
+      return 2;
+    }
+    // 命令侧事件由调用方写：风控过后 Submit/Sent，柜台回报才可能 Ack/AckFill。
+    oms.project(ref, qft::domain::SubmitEvent{});
+    oms.project(ref, qft::domain::SentEvent{});
+    const int request_id = adapter.submit(*input);
+    if (request_id < 0) {
+      std::cerr << "ReqOrderInsert 未提交\n";
+      return 2;
+    }
+    std::cout << "报单请求号=" << request_id << "\n";
+    if (cancel_after_ms > 0) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(cancel_after_ms));
+      sdk::CancelRequest cancel;
+      cancel.order_ref = order_ref;
+      cancel.exchange_id = option(argc, argv, "--exchange", "SHFE");
+      cancel.instrument = instrument;
+      const auto* entry = binding.find_by_ref(order_ref);
+      if (entry != nullptr) {
+        cancel.order_sys_id = entry->order_sys_id;
+        cancel.front_id = entry->front_id;
+        cancel.session_id = entry->session_id;
+      }
+      if (adapter.cancel(cancel) < 0) {
+        std::cerr << "撤单请求未提交\n";
+        return 2;
+      }
+      // 撤单命令事件由 OMS 落审计；柜台的 CanceledEvent 才会推进到终态。
+      oms.project(ref, qft::domain::CancelEvent{});
+    }
+    if (!oms.wait_terminal(static_cast<int>(wait_ms))) {
+      std::cerr << "未在 " << wait_ms << "ms 内等到终态，不宣称闭环\n";
+      return 2;
+    }
+  }
+
+  // 启动/重启都查单对账：查成交补历史成交价，QueryEvent 交给 OMS 核对终态。
+  if (adapter.query_orders() < 0 || adapter.query_trades() < 0 || !adapter.wait_queries_done(5000)) {
+    std::cerr << "查单/查成交未完成，不能认定对账通过\n";
+    return 2;
+  }
+  {
+    std::lock_guard<std::mutex> lock(oms.mu);
+    if (oms.failed) return 2;
+    std::cout << "审计落库 " << oms.persisted_events << " 条事件；最终状态 "
+              << status_text(oms.orders.begin()->second) << " filled="
+              << oms.orders.begin()->second.filled.v << " avg="
+              << oms.orders.begin()->second.avg_fill_price.raw() << "\n";
+  }
   return 0;
 #endif
 }
@@ -256,7 +499,8 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
 int main(int argc, char** argv) {
   if (has_flag(argc, argv, "--help")) {
     std::cout << "用法: qft-trade [--feed sim|ctp] [--db <path>] [--front ... --broker ... "
-                 "--investor ...]\n";
+                 "--investor ... --app-id ... --auth-code ... --instrument ... --price ... "
+                 "--qty ... --multiplier ... --equity ... --available ... --last-price ...]\n";
     return 0;
   }
   const std::string feed = option(argc, argv, "--feed", "sim");
