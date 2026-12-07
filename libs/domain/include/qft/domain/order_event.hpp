@@ -61,7 +61,9 @@ struct OrderEvent {
 [[nodiscard]] std::string_view event_type_name(const OrderEventData& data) noexcept;
 
 // 纯迁移函数：不修改 order，只回答"该事件在当前状态下是否合法"。
-// nullopt = 非法迁移；有值 = 合法的目标状态候选。
+// nullopt = 非法迁移（不是错误码）；有值 = 合法的目标状态候选。
+// 5003 invalid_transition 由 apply_event / replay_events 在真的违反不变量时返回，
+// 不要再把错误码语义写进本函数。
 //
 // 注意契约：成交类事件一律返回 PartiallyFilled 作为候选，**精确终态
 // （Filled / PartiallyFilled）只由 apply_event 依据累计成交量判定**。
@@ -71,8 +73,10 @@ struct OrderEvent {
                                                     const OrderEventData& data) noexcept;
 
 // 应用事件：合法则就地更新 order（成交量/均价/时间戳/状态），记录 seq；
-// 重复 seq（<= 已应用的最大 seq 或已存在）直接返回 ok 且不改动。
-// 违反不变量（如累计成交量倒退）返回错误，order 保持原样。
+// 重复 seq（已存在）直接返回 ok 且不改动。
+// 违反不变量（如累计成交量倒退、非法命令）返回 5003，order 保持原样。
+// 例外：Rejected 后迟到的 Fill/AckFill/Query 视为脏数据，计
+// order.inconsistent_late_fill 并忽略，返回 ok；不在 trade_ctp 捕获错误码降级。
 [[nodiscard]] qft::core::Result<void> apply_event(Order& order, const OrderEvent& event);
 
 // 按 event_seq 顺序重放一批事件到指定订单，返回最终订单。

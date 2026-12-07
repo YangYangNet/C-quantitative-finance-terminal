@@ -2,8 +2,11 @@
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
 
+#include <qft/core/overflow.hpp>
+
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -159,17 +162,24 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
   if (order.has_seq(event.seq)) return qft::core::Result<void>::ok();
 
   const bool terminal = order.is_terminal();
+  const bool fill_like = std::holds_alternative<FillEvent>(event.data) ||
+                         std::holds_alternative<AckFillEvent>(event.data) ||
+                         std::holds_alternative<QueryEvent>(event.data);
+
+  // 柜台先拒单、之后又补推成交是真实存在的脏数据。选 domain 层降级：
+  // 计 inconsistent_late_fill 并忽略（状态与成交量都不变），不返回 5003，
+  // 避免一条脏事件让整场对账回放失败。策略见 ADR-026。
+  if (terminal && order.status == OrderStatus::Rejected && fill_like) {
+    ++order.inconsistent_late_fill;
+    order.applied_seqs.push_back(event.seq);
+    return qft::core::Result<void>::ok();
+  }
+
   const auto next = transition(order.status, event.data);
   if (!next) {
     // 终态下只允许"迟到的成交/确认回报"更新统计（不改状态）；
     // Cancel/Submit/Sent 这类命令必须拒绝，否则等于对已结束订单重复下单。
-    // Rejected 除外：拒单从未在柜台成交，迟到成交会把 filled 累计上去，
-    // 造成"拒单却有成交量"的脏数据（Filled/Canceled/Expired 才有真实成交）。
-    const bool late_report =
-        order.status != OrderStatus::Rejected &&
-        (std::holds_alternative<FillEvent>(event.data) ||
-         std::holds_alternative<AckFillEvent>(event.data) ||
-         std::holds_alternative<QueryEvent>(event.data));
+    const bool late_report = terminal && fill_like;
     if (!terminal || !late_report) {
       return qft::core::Result<void>(bad_transition(order.status, event_type_name(event.data)));
     }
@@ -212,12 +222,23 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
     }
     if (cumulative > order.filled.v) {
       const std::int64_t increment = cumulative - order.filled.v;
-      // notional_raw = price_raw × qty（价格是 1e-8 定点，qty 是整数手数，
-      // 不是定点数）——不能用 mul_fixed8，那会再除一次 1e8 把单位吃掉。
+      // Price 是 1e-8 定点、Qty 是整数手数：price_raw × 手数仍是 1e-8 定点金额，
+      // 统一走 core 的饱和乘；mul_fixed8 会再除一次 1e8 把单位吃掉。
       const std::int64_t notional = qft::core::saturated_mul(fill_price.v.raw(), increment);
       const std::int64_t old_notional =
           qft::core::saturated_mul(order.avg_fill_price.raw(), order.filled.v);
-      order.avg_fill_price = Decimal::from_raw((old_notional + notional) / cumulative);
+      // 两次饱和乘的积相加仍可能越过 int64：加法同样必须饱和并置粘性溢出标志，
+      // 否则 signed overflow 是未定义行为（P2）。覆盖正负两侧。
+      const std::int64_t total_notional = qft::core::saturated_add(old_notional, notional);
+      if (qft::core::mul_overflows(fill_price.v.raw(), increment) ||
+          qft::core::mul_overflows(order.avg_fill_price.raw(), order.filled.v) ||
+          (notional > 0 &&
+           old_notional > std::numeric_limits<std::int64_t>::max() - notional) ||
+          (notional < 0 &&
+           old_notional < std::numeric_limits<std::int64_t>::min() - notional)) {
+        qft::core::set_arithmetic_overflow();
+      }
+      order.avg_fill_price = Decimal::from_raw(total_notional / cumulative);
       order.filled = Qty{cumulative};
     }
   }

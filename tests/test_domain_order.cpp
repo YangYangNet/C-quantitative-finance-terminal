@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -169,9 +170,9 @@ TEST(DomainOrder, TransitionReturnsNulloptForIllegal) {
   EXPECT_FALSE(transition(OrderStatus::Rejected, FillEvent{Qty{1}, Price{}, "t", 1}).has_value());
 }
 
-TEST(DomainOrder, RejectedOrderRejectsLateFill) {
-  // 拒单从未在柜台成交：迟到成交必须被拒，否则 filled>0 是脏数据。
-  // Filled/Canceled/Expired 的迟到回报仍可更新统计（白名单未误伤）。
+TEST(DomainOrder, RejectedOrderCountsLateFillAndIgnores) {
+  // 决策见 ADR-026：拒单后迟到成交是脏数据，domain 层计数并忽略，
+  // 不返回 5003，否则一条脏事件就能中断整场对账回放。
   Order o = base_order();
   ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
   ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
@@ -180,9 +181,46 @@ TEST(DomainOrder, RejectedOrderRejectsLateFill) {
 
   auto late = apply_event(o, event(4, o.id, FillEvent{Qty{5}, Price{Decimal::from_raw(100'000'000LL)},
                                                      "late", 1}));
-  EXPECT_FALSE(late.has_value());
+  ASSERT_TRUE(late.has_value()) << late.error().message;
+  EXPECT_EQ(o.inconsistent_late_fill, 1U);
   EXPECT_EQ(o.filled.v, 0);
   EXPECT_EQ(o.status, OrderStatus::Rejected);
+
+  // 同一 seq 重投不重复计数；换 seq 的脏事件各自计一次。
+  ASSERT_TRUE(apply_event(o, event(4, o.id, FillEvent{Qty{5}, Price{}, "late", 1})).has_value());
+  EXPECT_EQ(o.inconsistent_late_fill, 1U);
+  ASSERT_TRUE(apply_event(o, event(5, o.id, AckFillEvent{Qty{5}, Price{}, 1})).has_value());
+  EXPECT_EQ(o.inconsistent_late_fill, 2U);
+
+  // 重放相同事件序列得到同一计数与终态（验收 C 的领域层前提）。
+  std::vector<OrderEvent> events{
+      event(3, o.id, RejectEvent{"无权限"}),
+      event(5, o.id, AckFillEvent{Qty{5}, Price{}, 1}),
+      event(1, o.id, SubmitEvent{}),
+      event(4, o.id, FillEvent{Qty{5}, Price{}, "late", 1}),
+      event(2, o.id, SentEvent{}),
+  };
+  auto replayed = replay_events(base_order(), events);
+  ASSERT_TRUE(replayed.has_value()) << replayed.error().message;
+  EXPECT_EQ(replayed.value().inconsistent_late_fill, o.inconsistent_late_fill);
+  EXPECT_EQ(replayed.value().status, o.status);
+}
+
+TEST(DomainOrder, NotionalOverflowSaturatesWithoutUndefinedBehavior) {
+  // P2：old_notional + notional 曾直接相加，int64 溢出是 UB。
+  // 现在走 saturated_add 并置粘性标志，均价是有限的饱和值。
+  qft::core::clear_arithmetic_overflow();
+  Order o = base_order(2, Qty{2});
+  ASSERT_TRUE(apply_event(o, event(1, o.id, SubmitEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(2, o.id, SentEvent{})).has_value());
+  ASSERT_TRUE(apply_event(o, event(3, o.id, AckEvent{})).has_value());
+  const Price huge{Decimal::from_raw(std::numeric_limits<std::int64_t>::max())};
+  ASSERT_TRUE(apply_event(o, event(4, o.id, FillEvent{Qty{1}, huge, "big-1", 1})).has_value());
+  ASSERT_TRUE(apply_event(o, event(5, o.id, FillEvent{Qty{2}, huge, "big-2", 1})).has_value());
+  EXPECT_TRUE(qft::core::arithmetic_overflow());
+  EXPECT_EQ(o.filled.v, 2);
+  EXPECT_EQ(o.status, OrderStatus::Filled);
+  qft::core::clear_arithmetic_overflow();
 }
 
 TEST(DomainOrder, FillDedupKeyPrefersBrokerTradeId) {

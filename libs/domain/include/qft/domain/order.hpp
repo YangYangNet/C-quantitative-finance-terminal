@@ -65,6 +65,10 @@ struct Order {
   // 按 event_seq 排序重放时与在线收敛到同一终态（验收 C）。
   std::vector<EventSeq> applied_seqs{};
 
+  // 已忽略的脏事件数（目前仅"Rejected 后迟到成交"）：计数而不报错，
+  // 让单条脏回报不会让整场对账回放中断（ADR-026）。随 applied_seqs 一起回放。
+  std::uint64_t inconsistent_late_fill{0};
+
   [[nodiscard]] bool is_terminal() const noexcept { return qft::domain::is_terminal(status); }
   [[nodiscard]] bool has_seq(EventSeq seq) const noexcept;
 };
