@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 
 #include <qft/trade_ctp_sdk/trader_sdk_adapter.hpp>
+#include <qft/trade_ctp/ctp_fields.hpp>
 #include <qft/trade_ctp/report_translator.hpp>
 
 // 厂商头是 GBK 编码，工程按 /utf-8 编译时中文注释会报 C4819/C4828；/WX 下需局部关闭。
@@ -14,11 +15,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -32,6 +38,9 @@ using qft::trade_ctp::CtpOrderField;
 using qft::trade_ctp::CtpTradeField;
 using qft::domain::OrderEventData;
 
+constexpr int kSessionRequestTimeoutMs = 5000;
+constexpr std::size_t kMaxRejectKeys = 4096;
+
 void copy_field(char* dst, std::size_t capacity, std::string_view src) noexcept {
   if (capacity == 0) return;
   const std::size_t n = std::min(src.size(), capacity - 1);
@@ -42,6 +51,16 @@ void copy_field(char* dst, std::size_t capacity, std::string_view src) noexcept 
 // CTP 单字符枚举 typedef 是 char（不是 char[1]），必须单独赋值。
 void set_char(char& dst, std::string_view src) noexcept {
   dst = src.empty() ? '\0' : src.front();
+}
+
+std::string field_string(const char* text) {
+  if (text == nullptr) return {};
+  return std::string{text};
+}
+
+// 6.7.11 的单字符枚举是 char 而不是 char[1]，不能用 field_string。
+std::string char_field(char value) noexcept {
+  return value == '\0' ? std::string{} : std::string(1, value);
 }
 
 // CTP 的 char[] 全部是 GBK；进核心翻译层前统一转 UTF-8。
@@ -73,22 +92,70 @@ bool rsp_failed(const CThostFtdcRspInfoField* info) noexcept {
   return info != nullptr && info->ErrorID != 0;
 }
 
+std::int64_t steady_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+// CThostFtdcOrderField::OrderStatus -> domain 终态候选。价格传 0：查询只确认
+// "状态与累计量"，成交均价仍以 OnRtnTrade/ReqQryTrade 的权威成交价为准。
+qft::domain::OrderStatus confirmed_status(const CThostFtdcOrderField& field) noexcept {
+  const std::string status = char_field(field.OrderStatus);
+  if (status == qft::trade_ctp::order_status::kAllTraded) {
+    return qft::domain::OrderStatus::Filled;
+  }
+  if (status == qft::trade_ctp::order_status::kPartTradedQueueing ||
+      status == qft::trade_ctp::order_status::kPartTradedNotQueueing) {
+    return qft::domain::OrderStatus::PartiallyFilled;
+  }
+  if (status == qft::trade_ctp::order_status::kCanceled) {
+    return qft::domain::OrderStatus::Canceled;
+  }
+  if (status == qft::trade_ctp::order_status::kUnknown) {
+    return qft::domain::OrderStatus::Unknown;
+  }
+  return qft::domain::OrderStatus::Accepted;
+}
+
 }  // namespace
 
-struct TraderSdkAdapter::Impl final : public CThostFtdcTraderSpi {
-  Impl(TraderConfig cfg, qft::trade_ctp::OrderBinding& binding, ReportSink sink)
-      : config(std::move(cfg)), binding(binding), sink(std::move(sink)), translator(binding) {
+const char* session_state_name(SessionState state) noexcept {
+  switch (state) {
+    case SessionState::Disconnected: return "Disconnected";
+    case SessionState::Connecting: return "Connecting";
+    case SessionState::Authenticating: return "Authenticating";
+    case SessionState::LoggingIn: return "LoggingIn";
+    case SessionState::Confirming: return "Confirming";
+    case SessionState::Ready: return "Ready";
+    case SessionState::Failed: return "Failed";
+  }
+  return "Unknown";
+}
+
+struct TraderSdkAdapter::Impl final {
+  Impl(TraderConfig cfg, qft::trade_ctp::OrderBinding& order_binding, ReportSink report_sink,
+       StatusSink status)
+      : config(std::move(cfg)),
+        binding(order_binding),
+        sink(std::move(report_sink)),
+        status_sink(std::move(status)),
+        translator(binding),
+        backoff_ms_(config.reconnect_base_ms > 0 ? config.reconnect_base_ms : 500) {
     api_ = CThostFtdcTraderApi::CreateFtdcTraderApi(config.flow_path.c_str());
     if (api_ == nullptr) return;
     front_ = config.front_address;
-    api_->RegisterSpi(this);
+    api_->RegisterSpi(&spi);
     api_->RegisterFront(front_.data());  // RegisterFront 要求可写 char*
     api_->SubscribePrivateTopic(THOST_TERT_QUICK);
     api_->SubscribePublicTopic(THOST_TERT_QUICK);
-    api_->Init();
+    // 注意：Init() 只在 start() 里调用。未连接就 ReqUserLogin 必被柜台拒绝。
   }
 
-  ~Impl() {  // CTP SPI 的析构不是 virtual：本类只按具体类型销毁，不做多态删除。
+  ~Impl() {
+    stopping_.store(true, std::memory_order_release);
+    cv_.notify_all();
+    if (worker_.joinable()) worker_.join();
     if (api_ != nullptr) {
       // 与行情侧同一条生命周期铁律：先摘 SPI 再 Release，Release 后不能 Join。
       api_->RegisterSpi(nullptr);
@@ -97,77 +164,307 @@ struct TraderSdkAdapter::Impl final : public CThostFtdcTraderSpi {
     }
   }
 
-  void OnRspUserLogin(CThostFtdcRspUserLoginField* login, CThostFtdcRspInfoField* info, int,
-                      bool) override {
-    if (rsp_failed(info) || login == nullptr) return;
-    trading_day_ = login->TradingDay;
-    logged_in_.store(true, std::memory_order_release);
+  // ---- 工作线程：所有 API 请求都在这里发起，绝不在 SPI 回调里重入 ----
+  void session_loop() noexcept {
+    while (!stopping_.load(std::memory_order_acquire)) {
+      std::unique_lock<std::mutex> lock(mu_);
+      cv_.wait_for(lock, std::chrono::milliseconds(20),
+                   [this] { return stopping_.load(std::memory_order_acquire); });
+      lock.unlock();
+
+      if (!front_connected_.load(std::memory_order_acquire)) continue;
+      const std::int64_t now = steady_ms();
+      if (now < retry_at_ms_.load(std::memory_order_acquire)) continue;
+      if (ready_.load(std::memory_order_acquire)) continue;
+
+      const bool pending = need_auth_.load(std::memory_order_acquire) ||
+                           need_login_.load(std::memory_order_acquire) ||
+                           need_settle_.load(std::memory_order_acquire);
+      const std::int64_t deadline = stage_deadline_ms_.load(std::memory_order_acquire);
+      // deadline==0 表示尚未发出请求（无期限），不能当成"已超时"。
+      if (pending && deadline != 0 && now > deadline) {
+        publish(SessionState::Failed, "会话请求超时，重走认证链", 0);
+        reset_session_chain();
+        schedule_backoff();
+        continue;
+      }
+      if (need_auth_.exchange(false)) {
+        send_authenticate();
+      } else if (need_login_.exchange(false)) {
+        send_login();
+      } else if (need_settle_.exchange(false)) {
+        send_settlement_confirm();
+      }
+    }
   }
 
-  void OnRspOrderInsert(CThostFtdcInputOrderField* input, CThostFtdcRspInfoField* info, int,
-                        bool) override {
-    if (input == nullptr || !rsp_failed(info)) return;
-    emit_insert_reject(input->OrderRef, info->ErrorID,
-                       gbk_to_utf8(info->ErrorMsg));
+  void send_authenticate() noexcept {
+    if (config.app_id.empty() || config.auth_code.empty()) {
+      publish(SessionState::Failed, "SimNow/实盘需要先认证：缺少 --app-id 或 --auth-code", 0);
+      return;  // 配置错误不重试，否则每 500ms 打一次柜台
+    }
+    CThostFtdcReqAuthenticateField req{};
+    copy_field(req.BrokerID, sizeof(req.BrokerID), config.broker_id);
+    copy_field(req.UserID, sizeof(req.UserID), config.investor_id);
+    copy_field(req.UserProductInfo, sizeof(req.UserProductInfo), config.app_id);
+    copy_field(req.AuthCode, sizeof(req.AuthCode), config.auth_code);
+    copy_field(req.AppID, sizeof(req.AppID), config.app_id);
+    const int id = next_request_id();
+    auth_req_id_.store(id, std::memory_order_release);
+    stage_deadline_ms_.store(steady_ms() + kSessionRequestTimeoutMs, std::memory_order_release);
+    publish(SessionState::Authenticating, "客户端认证已发送", 0);
+    if (api_->ReqAuthenticate(&req, id) != 0) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      need_auth_.store(true, std::memory_order_release);
+      schedule_backoff();
+    }
   }
 
-  void OnErrRtnOrderInsert(CThostFtdcInputOrderField* input, CThostFtdcRspInfoField* info) override {
-    if (input == nullptr) return;
-    emit_insert_reject(input->OrderRef, info == nullptr ? -1 : info->ErrorID,
-                       info == nullptr ? std::string{"报单被柜台拒绝"}
-                                       : gbk_to_utf8(info->ErrorMsg));
+  void send_login() noexcept {
+    CThostFtdcReqUserLoginField req{};
+    copy_field(req.BrokerID, sizeof(req.BrokerID), config.broker_id);
+    copy_field(req.UserID, sizeof(req.UserID), config.investor_id);
+    copy_field(req.Password, sizeof(req.Password), config.password);
+    copy_field(req.UserProductInfo, sizeof(req.UserProductInfo), config.app_id);
+    copy_field(req.InterfaceProductInfo, sizeof(req.InterfaceProductInfo), config.app_id);
+    // 6.7.11 的认证码走 ReqAuthenticate，绝不能再塞进 ProtocolInfo。
+    const int id = next_request_id();
+    login_req_id_.store(id, std::memory_order_release);
+    stage_deadline_ms_.store(steady_ms() + kSessionRequestTimeoutMs, std::memory_order_release);
+    publish(SessionState::LoggingIn, "用户登录已发送", 0);
+    if (api_->ReqUserLogin(&req, id) != 0) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      need_login_.store(true, std::memory_order_release);
+      schedule_backoff();
+    }
   }
 
-  void OnRtnOrder(CThostFtdcOrderField* field) override {
+  void send_settlement_confirm() noexcept {
+    CThostFtdcSettlementInfoConfirmField req{};
+    copy_field(req.BrokerID, sizeof(req.BrokerID), config.broker_id);
+    copy_field(req.InvestorID, sizeof(req.InvestorID), config.investor_id);
+    std::string trading_day;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      trading_day = trading_day_;
+    }
+    copy_field(req.ConfirmDate, sizeof(req.ConfirmDate), trading_day);
+    const int id = next_request_id();
+    settle_req_id_.store(id, std::memory_order_release);
+    stage_deadline_ms_.store(steady_ms() + kSessionRequestTimeoutMs, std::memory_order_release);
+    publish(SessionState::Confirming, "结算单确认已发送", 0);
+    if (api_->ReqSettlementInfoConfirm(&req, id) != 0) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      need_settle_.store(true, std::memory_order_release);
+      schedule_backoff();
+    }
+  }
+
+  void reset_session_chain() noexcept {
+    need_auth_.store(true, std::memory_order_release);
+    need_login_.store(false, std::memory_order_release);
+    need_settle_.store(false, std::memory_order_release);
+    ready_.store(false, std::memory_order_release);
+    stage_deadline_ms_.store(0, std::memory_order_release);
+  }
+
+  void schedule_backoff() noexcept {
+    reconnect_attempts_.fetch_add(1, std::memory_order_relaxed);
+    const int current = backoff_ms_.load(std::memory_order_relaxed);
+    const int next = std::min(config.reconnect_max_ms > current ? config.reconnect_max_ms : current,
+                              current * 2);
+    backoff_ms_.store(next, std::memory_order_relaxed);
+    retry_at_ms_.store(steady_ms() + current, std::memory_order_release);
+    cv_.notify_all();
+  }
+
+  [[nodiscard]] int next_request_id() noexcept { return request_id_.fetch_add(1); }
+
+  // ---- SPI 回调：只置标志/翻译回报，不调用任何 API 请求 ----
+  void on_front_connected() noexcept {
+    backoff_ms_.store(config.reconnect_base_ms > 0 ? config.reconnect_base_ms : 500,
+                      std::memory_order_relaxed);
+    front_connected_.store(true, std::memory_order_release);
+    retry_at_ms_.store(0, std::memory_order_release);
+    reset_session_chain();
+    publish(SessionState::Connecting, "交易前置已连接，开始认证", 0);
+    cv_.notify_all();
+  }
+
+  void on_front_disconnected(int reason) noexcept {
+    // CTP 6.7.x 前置由 SDK 自动重连（固定间隔），这里只撤销会话有效状态，
+    // 不再二次 Init 或自建连接线程；重连后的认证/登录由状态机接手。
+    front_connected_.store(false, std::memory_order_release);
+    reset_session_chain();
+    reconnect_attempts_.fetch_add(1, std::memory_order_relaxed);
+    publish(SessionState::Disconnected, "交易前置断开，等待 SDK 重连", reason);
+    cv_.notify_all();
+  }
+
+  void on_authenticate(bool success, std::string_view message, int request_id) noexcept {
+    if (request_id != auth_req_id_.load(std::memory_order_acquire)) return;  // 旧会话迟到应答
+    if (!success) {
+      reset_session_chain();
+      schedule_backoff();
+      publish(SessionState::Failed, "客户端认证失败：" + std::string{message}, 0);
+      return;
+    }
+    stage_deadline_ms_.store(steady_ms() + kSessionRequestTimeoutMs, std::memory_order_release);
+    need_login_.store(true, std::memory_order_release);
+    publish(SessionState::LoggingIn, "客户端认证成功", 0);
+    cv_.notify_all();
+  }
+
+  void on_login(bool success, std::string_view message, const CThostFtdcRspUserLoginField* login,
+                int request_id) noexcept {
+    if (request_id != login_req_id_.load(std::memory_order_acquire)) return;
+    if (!success || login == nullptr) {
+      reset_session_chain();
+      schedule_backoff();
+      publish(SessionState::Failed, "用户登录失败：" + std::string{message}, 0);
+      return;
+    }
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      trading_day_ = field_string(login->TradingDay);
+      max_order_ref_.store(static_cast<std::uint64_t>(
+                               std::strtoull(field_string(login->MaxOrderRef).c_str(), nullptr, 10)),
+                           std::memory_order_release);
+    }
+    stage_deadline_ms_.store(steady_ms() + kSessionRequestTimeoutMs, std::memory_order_release);
+    need_settle_.store(true, std::memory_order_release);
+    publish(SessionState::Confirming, "登录成功，确认结算单", 0);
+    cv_.notify_all();
+  }
+
+  void on_settlement_confirm(bool success, std::string_view message, int request_id) noexcept {
+    if (request_id != settle_req_id_.load(std::memory_order_acquire)) return;
+    if (!success) {
+      reset_session_chain();
+      schedule_backoff();
+      publish(SessionState::Failed, "结算单确认失败：" + std::string{message}, 0);
+      return;
+    }
+    ready_.store(true, std::memory_order_release);
+    stage_deadline_ms_.store(0, std::memory_order_release);
+    publish(SessionState::Ready, "会话就绪", 0);
+    cv_.notify_all();
+  }
+
+  void on_order(CThostFtdcOrderField* field) noexcept {
     if (field == nullptr) return;
-    CtpOrderField out;
-    out.order_ref = field->OrderRef;
-    out.order_sys_id = field->OrderSysID;
-    out.instrument = field->InstrumentID;
-    out.exchange_id = field->ExchangeID;
-    out.direction = field->Direction;
-    out.offset_flag = field->CombOffsetFlag;
-    out.hedge_flag = field->CombHedgeFlag;
-    out.order_status = field->OrderStatus;
-    out.order_submit_status = field->OrderSubmitStatus;
-    out.volume_total_original = field->VolumeTotalOriginal;
-    out.volume_traded = field->VolumeTraded;  // 累计量，不是增量
-    out.volume_total = field->VolumeTotal;
-    out.limit_price = field->LimitPrice;
-    out.status_msg = gbk_to_utf8(field->StatusMsg);
-    out.trading_day = field->TradingDay;
-    out.front_id = field->FrontID;
-    out.session_id = field->SessionID;
-
+    CtpOrderField out = to_order_field(*field);
     auto event = translator.translate_order(out);
     if (event) emit(out.order_ref, std::move(*event));
-    // 重绑定让后续成交回报能按 OrderRef 找到本地订单。
     (void)binding.rebind_from_report(out.order_ref, out.order_sys_id, out.front_id,
                                      out.session_id);
   }
 
-  void OnRtnTrade(CThostFtdcTradeField* field) override {
+  void on_trade(CThostFtdcTradeField* field) noexcept {
     if (field == nullptr) return;
     CtpTradeField out;
-    out.order_ref = field->OrderRef;
-    out.order_sys_id = field->OrderSysID;
-    out.trade_id = field->TradeID;
-    out.instrument = field->InstrumentID;
-    out.exchange_id = field->ExchangeID;
-    out.direction = field->Direction;
-    out.offset_flag = field->OffsetFlag;
-    out.hedge_flag = field->HedgeFlag;
+    out.order_ref = field_string(field->OrderRef);
+    out.order_sys_id = field_string(field->OrderSysID);
+    out.trade_id = field_string(field->TradeID);
+    out.instrument = field_string(field->InstrumentID);
+    out.exchange_id = field_string(field->ExchangeID);
+    out.direction = char_field(field->Direction);
+    out.offset_flag = char_field(field->OffsetFlag);
+    out.hedge_flag = char_field(field->HedgeFlag);
     out.price = field->Price;
     out.volume = field->Volume;  // 增量成交，TradeID 去重
-    out.trading_day = field->TradingDay;
-    out.trade_time = field->TradeTime;
+    out.trading_day = field_string(field->TradingDay);
+    out.trade_time = field_string(field->TradeTime);
     out.sequence_no = field->SequenceNo;
-
     auto event = translator.translate_trade(out);
     if (event) emit(out.order_ref, std::move(*event));
   }
 
+  void on_query_order(CThostFtdcOrderField* field, CThostFtdcRspInfoField* info, int request_id,
+                      bool is_last) noexcept {
+    if (request_id != orders_query_id_.load(std::memory_order_acquire)) return;
+    if (rsp_failed(info)) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      publish_log("查单失败：" + gbk_to_utf8(info->ErrorMsg));
+    }
+    if (field != nullptr) {
+      CtpOrderField out = to_order_field(*field);
+      (void)binding.rebind_from_report(out.order_ref, out.order_sys_id, out.front_id,
+                                       out.session_id);
+      qft::domain::QueryEvent query;
+      query.confirmed = confirmed_status(*field);
+      query.cumulative_qty = qft::domain::Qty{field->VolumeTraded};
+      // 不把委托价当成交价，避免污染均价。
+      query.price = qft::domain::Price{};
+      emit(out.order_ref, std::move(query));
+    }
+    if (is_last) {
+      pending_queries_.fetch_sub(1, std::memory_order_release);
+      cv_.notify_all();
+    }
+  }
+
+  void on_query_trade(CThostFtdcTradeField* field, CThostFtdcRspInfoField* info, int request_id,
+                      bool is_last) noexcept {
+    if (request_id != trades_query_id_.load(std::memory_order_acquire)) return;
+    if (rsp_failed(info)) {
+      request_errors_.fetch_add(1, std::memory_order_relaxed);
+      publish_log("查成交失败：" + gbk_to_utf8(info->ErrorMsg));
+    }
+    if (field != nullptr) {
+      CtpTradeField fake{};
+      fake.order_ref = field_string(field->OrderRef);
+      fake.order_sys_id = field_string(field->OrderSysID);
+      fake.trade_id = field_string(field->TradeID);
+      fake.instrument = field_string(field->InstrumentID);
+      fake.exchange_id = field_string(field->ExchangeID);
+      fake.direction = char_field(field->Direction);
+      fake.offset_flag = char_field(field->OffsetFlag);
+      fake.hedge_flag = char_field(field->HedgeFlag);
+      fake.price = field->Price;
+      fake.volume = field->Volume;
+      fake.trading_day = field_string(field->TradingDay);
+      fake.trade_time = field_string(field->TradeTime);
+      fake.sequence_no = field->SequenceNo;
+      auto event = translator.translate_trade(fake);
+      if (event) emit(fake.order_ref, std::move(*event));
+    }
+    if (is_last) {
+      pending_queries_.fetch_sub(1, std::memory_order_release);
+      cv_.notify_all();
+    }
+  }
+
+  void on_order_action_reject(std::string_view order_ref, std::string_view message) noexcept {
+    cancel_rejects_.fetch_add(1, std::memory_order_relaxed);
+    publish_log("撤单被拒 order_ref=" + std::string{order_ref} + " " + std::string{message});
+  }
+
+  CtpOrderField to_order_field(const CThostFtdcOrderField& field) const {
+    CtpOrderField out;
+    out.order_ref = field_string(field.OrderRef);
+    out.order_sys_id = field_string(field.OrderSysID);
+    out.instrument = field_string(field.InstrumentID);
+    out.exchange_id = field_string(field.ExchangeID);
+    out.direction = char_field(field.Direction);
+    out.offset_flag = field_string(field.CombOffsetFlag);
+    out.hedge_flag = field_string(field.CombHedgeFlag);
+    out.order_status = char_field(field.OrderStatus);
+    out.order_submit_status = char_field(field.OrderSubmitStatus);
+    out.volume_total_original = field.VolumeTotalOriginal;
+    out.volume_traded = field.VolumeTraded;  // 累计量，不是增量
+    out.volume_total = field.VolumeTotal;
+    out.limit_price = field.LimitPrice;
+    out.status_msg = gbk_to_utf8(field.StatusMsg);
+    out.trading_day = field_string(field.TradingDay);
+    out.front_id = field.FrontID;
+    out.session_id = field.SessionID;
+    return out;
+  }
+
   void emit(const std::string& order_ref, OrderEventData data) {
+    // 回报可能来自多个 SDK 线程；串行化 sink 调用，上层分配 event_seq 才不会撞号。
+    std::lock_guard<std::mutex> lock(report_mu_);
     const auto* entry = binding.find_by_ref(order_ref);
     if (entry == nullptr || !sink) return;  // 未绑定的回报不进 OMS
     sink(Report{entry->local_id, std::move(data)});
@@ -176,59 +473,196 @@ struct TraderSdkAdapter::Impl final : public CThostFtdcTraderSpi {
   void emit_insert_reject(const char* order_ref, int error_id, std::string message) {
     const std::string ref = order_ref == nullptr ? std::string{} : std::string{order_ref};
     const std::string key = ref + "|" + std::to_string(error_id);
+    std::lock_guard<std::mutex> lock(report_mu_);
     if (!seen_insert_rejects_.insert(key).second) return;  // 同错误重复回显不重复拒单
+    // 有界去重：长期运行不能让脏回显无限增长。
+    if (seen_insert_rejects_.size() > kMaxRejectKeys) {
+      seen_insert_rejects_.erase(reject_keys_.front());
+      reject_keys_.pop_front();
+    }
+    reject_keys_.push_back(key);
     if (message.empty()) message = "CTP 报单错误 " + std::to_string(error_id);
-    emit(ref, OrderEventData{qft::domain::RejectEvent{std::move(message)}});
+    const auto* entry = binding.find_by_ref(ref);
+    if (entry == nullptr || !sink) return;
+    sink(Report{entry->local_id, OrderEventData{qft::domain::RejectEvent{std::move(message)}}});
   }
+
+  struct StatusSnapshot {
+    SessionState state{SessionState::Disconnected};
+    std::string message;
+    int reason{0};
+    std::uint64_t attempt{0};
+    StatusSink sink;
+  };
+
+  void publish(SessionState state, std::string message, int reason) noexcept {
+    StatusSnapshot snapshot;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      state_.store(state, std::memory_order_release);
+      snapshot.state = state;
+      snapshot.message = std::move(message);
+      snapshot.reason = reason;
+      snapshot.attempt = reconnect_attempts_.load(std::memory_order_relaxed);
+      snapshot.sink = status_sink;
+    }
+    deliver(std::move(snapshot));
+  }
+
+  // 查询/撤单失败只告警，不改变会话状态（Ready 仍然成立）。
+  void publish_log(std::string message) noexcept {
+    StatusSnapshot snapshot;
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      snapshot.state = state_.load(std::memory_order_acquire);
+      snapshot.message = std::move(message);
+      snapshot.attempt = reconnect_attempts_.load(std::memory_order_relaxed);
+      snapshot.sink = status_sink;
+    }
+    deliver(std::move(snapshot));
+  }
+
+  static void deliver(StatusSnapshot snapshot) noexcept {
+    if (snapshot.sink) {
+      snapshot.sink(SessionStatus{snapshot.state, snapshot.message, snapshot.reason,
+                                  snapshot.attempt});
+    }
+  }
+
+  class Spi final : public CThostFtdcTraderSpi {
+   public:
+    explicit Spi(Impl& owner) noexcept : owner_(owner) {}
+
+    void OnFrontConnected() override { owner_.on_front_connected(); }
+    void OnFrontDisconnected(int reason) override { owner_.on_front_disconnected(reason); }
+
+    void OnRspAuthenticate(CThostFtdcRspAuthenticateField*, CThostFtdcRspInfoField* info, int id,
+                           bool) override {
+      const std::string message = rsp_failed(info) ? gbk_to_utf8(info->ErrorMsg) : std::string{};
+      owner_.on_authenticate(!rsp_failed(info), message, id);
+    }
+
+    void OnRspUserLogin(CThostFtdcRspUserLoginField* login, CThostFtdcRspInfoField* info, int id,
+                        bool) override {
+      const std::string message = rsp_failed(info) ? gbk_to_utf8(info->ErrorMsg) : std::string{};
+      owner_.on_login(!rsp_failed(info), message, login, id);
+    }
+
+    void OnRspSettlementInfoConfirm(CThostFtdcSettlementInfoConfirmField*,
+                                    CThostFtdcRspInfoField* info, int id, bool) override {
+      const std::string message = rsp_failed(info) ? gbk_to_utf8(info->ErrorMsg) : std::string{};
+      owner_.on_settlement_confirm(!rsp_failed(info), message, id);
+    }
+
+    void OnRspOrderInsert(CThostFtdcInputOrderField* input, CThostFtdcRspInfoField* info, int,
+                          bool) override {
+      if (input == nullptr || !rsp_failed(info)) return;
+      owner_.emit_insert_reject(input->OrderRef, info->ErrorID, gbk_to_utf8(info->ErrorMsg));
+    }
+
+    void OnErrRtnOrderInsert(CThostFtdcInputOrderField* input, CThostFtdcRspInfoField* info) override {
+      if (input == nullptr) return;
+      owner_.emit_insert_reject(input->OrderRef, info == nullptr ? -1 : info->ErrorID,
+                                info == nullptr ? std::string{"报单被柜台拒绝"}
+                                                : gbk_to_utf8(info->ErrorMsg));
+    }
+
+    void OnRtnOrder(CThostFtdcOrderField* field) override { owner_.on_order(field); }
+    void OnRtnTrade(CThostFtdcTradeField* field) override { owner_.on_trade(field); }
+
+    void OnRspQryOrder(CThostFtdcOrderField* field, CThostFtdcRspInfoField* info, int id,
+                       bool is_last) override {
+      owner_.on_query_order(field, info, id, is_last);
+    }
+
+    void OnRspQryTrade(CThostFtdcTradeField* field, CThostFtdcRspInfoField* info, int id,
+                       bool is_last) override {
+      owner_.on_query_trade(field, info, id, is_last);
+    }
+
+    void OnRspOrderAction(CThostFtdcInputOrderActionField* action, CThostFtdcRspInfoField* info,
+                          int, bool) override {
+      if (!rsp_failed(info)) return;
+      owner_.on_order_action_reject(action == nullptr ? "" : field_string(action->OrderRef),
+                                    gbk_to_utf8(info->ErrorMsg));
+    }
+
+    void OnErrRtnOrderAction(CThostFtdcOrderActionField* action, CThostFtdcRspInfoField* info) override {
+      owner_.on_order_action_reject(action == nullptr ? "" : field_string(action->OrderRef),
+                                    info == nullptr ? "撤单失败" : gbk_to_utf8(info->ErrorMsg));
+    }
+
+    void OnRspError(CThostFtdcRspInfoField* info, int, bool) override {
+      if (rsp_failed(info)) {
+        owner_.request_errors_.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+
+   private:
+    Impl& owner_;
+  };
 
   TraderConfig config;
   qft::trade_ctp::OrderBinding& binding;
   ReportSink sink;
+  StatusSink status_sink;
   qft::trade_ctp::ReportTranslator translator;
-
-  std::atomic<bool> logged_in_{false};
-  std::string trading_day_;
-  std::atomic<int> request_id_{0};
-  std::set<std::string> seen_insert_rejects_;
+  Spi spi{*this};
   CThostFtdcTraderApi* api_{nullptr};
   std::string front_;
+
+  std::atomic<SessionState> state_{SessionState::Disconnected};
+  std::atomic<bool> front_connected_{false};
+  std::atomic<bool> ready_{false};
+  std::atomic<bool> stopping_{false};
+  std::atomic<bool> started_{false};
+  std::atomic<bool> need_auth_{false};
+  std::atomic<bool> need_login_{false};
+  std::atomic<bool> need_settle_{false};
+  std::atomic<int> auth_req_id_{-1};
+  std::atomic<int> login_req_id_{-1};
+  std::atomic<int> settle_req_id_{-1};
+  std::atomic<int> request_id_{1};
+  std::atomic<std::int64_t> stage_deadline_ms_{0};
+  std::atomic<std::int64_t> retry_at_ms_{0};
+  std::atomic<int> backoff_ms_{500};
+  std::atomic<std::uint64_t> reconnect_attempts_{0};
+  std::atomic<std::uint64_t> request_errors_{0};
+  std::atomic<std::uint64_t> cancel_rejects_{0};
+  std::atomic<int> pending_queries_{0};
+  std::atomic<int> orders_query_id_{-1};
+  std::atomic<int> trades_query_id_{-1};
+
+  std::mutex mu_;
+  std::mutex report_mu_;
+  std::condition_variable cv_;
+  std::thread worker_;
+  std::string trading_day_;
+  std::atomic<std::uint64_t> max_order_ref_{0};
+  std::set<std::string> seen_insert_rejects_;
+  std::deque<std::string> reject_keys_;
 };
 
 TraderSdkAdapter::TraderSdkAdapter(TraderConfig config, qft::trade_ctp::OrderBinding& binding,
-                                   ReportSink sink)
-    : impl_(std::make_unique<Impl>(std::move(config), binding, std::move(sink))) {}
+                                   ReportSink sink, StatusSink status_sink)
+    : impl_(std::make_unique<Impl>(std::move(config), binding, std::move(sink),
+                                   std::move(status_sink))) {}
 
 TraderSdkAdapter::~TraderSdkAdapter() = default;
 
 bool TraderSdkAdapter::start(int timeout_ms) {
-  if (impl_ == nullptr || impl_->api_ == nullptr) return false;
-  CThostFtdcReqUserLoginField login{};
-  copy_field(login.BrokerID, sizeof(login.BrokerID), impl_->config.broker_id);
-  copy_field(login.UserID, sizeof(login.UserID), impl_->config.investor_id);
-  copy_field(login.Password, sizeof(login.Password), impl_->config.password);
-  copy_field(login.UserProductInfo, sizeof(login.UserProductInfo), impl_->config.app_id);
-  copy_field(login.InterfaceProductInfo, sizeof(login.InterfaceProductInfo), impl_->config.app_id);
-  // 6.7.11 的认证码走 ProtocolInfo（该版本没有 AuthInfo 字段）。
-  copy_field(login.ProtocolInfo, sizeof(login.ProtocolInfo), impl_->config.auth_code);
-  if (impl_->api_->ReqUserLogin(&login, ++impl_->request_id_) != 0) return false;
-
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (impl_->logged_in_.load(std::memory_order_acquire)) {
-      CThostFtdcSettlementInfoConfirmField confirm{};
-      copy_field(confirm.BrokerID, sizeof(confirm.BrokerID), impl_->config.broker_id);
-      copy_field(confirm.InvestorID, sizeof(confirm.InvestorID), impl_->config.investor_id);
-      copy_field(confirm.ConfirmDate, sizeof(confirm.ConfirmDate), impl_->trading_day_);
-      impl_->api_->ReqSettlementInfoConfirm(&confirm, ++impl_->request_id_);
-      return true;
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return false;
+  if (impl_ == nullptr || impl_->api_ == nullptr || impl_->started_.exchange(true)) return false;
+  impl_->publish(SessionState::Connecting, "交易 API 已 Init，等待前置连接", 0);
+  impl_->worker_ = std::thread([this] { impl_->session_loop(); });
+  impl_->api_->Init();
+  return wait_until_ready(timeout_ms);
 }
 
 int TraderSdkAdapter::submit(const CtpInputOrder& input) {
-  if (impl_ == nullptr || impl_->api_ == nullptr || input.order_ref.empty()) return -1;
+  if (impl_ == nullptr || impl_->api_ == nullptr || input.order_ref.empty() ||
+      !impl_->ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
   CThostFtdcInputOrderField field{};
   copy_field(field.BrokerID, sizeof(field.BrokerID), input.broker_id);
   copy_field(field.InvestorID, sizeof(field.InvestorID), input.investor_id);
@@ -250,16 +684,120 @@ int TraderSdkAdapter::submit(const CtpInputOrder& input) {
   field.MinVolume = input.min_volume;
   field.IsAutoSuspend = input.is_auto_suspend ? 1 : 0;
   field.UserForceClose = input.user_force_close ? 1 : 0;
-  const int request_id = ++impl_->request_id_;
-  return impl_->api_->ReqOrderInsert(&field, request_id) == 0 ? request_id : -1;
+  const int request_id = impl_->next_request_id();
+  if (impl_->api_->ReqOrderInsert(&field, request_id) != 0) {
+    impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  return request_id;
+}
+
+int TraderSdkAdapter::cancel(const CancelRequest& request) {
+  if (impl_ == nullptr || impl_->api_ == nullptr || request.order_ref.empty() ||
+      !impl_->ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  CThostFtdcInputOrderActionField field{};
+  copy_field(field.BrokerID, sizeof(field.BrokerID), impl_->config.broker_id);
+  copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
+  copy_field(field.UserID, sizeof(field.UserID),
+             request.user_id.empty() ? impl_->config.investor_id : request.user_id);
+  copy_field(field.OrderRef, sizeof(field.OrderRef), request.order_ref);
+  copy_field(field.OrderSysID, sizeof(field.OrderSysID), request.order_sys_id);
+  copy_field(field.ExchangeID, sizeof(field.ExchangeID), request.exchange_id);
+  copy_field(field.InstrumentID, sizeof(field.InstrumentID), request.instrument);
+  field.FrontID = static_cast<TThostFtdcFrontIDType>(request.front_id);
+  field.SessionID = static_cast<TThostFtdcSessionIDType>(request.session_id);
+  set_char(field.ActionFlag, qft::trade_ctp::ctp_const::kActionDelete);
+  const int request_id = impl_->next_request_id();
+  if (impl_->api_->ReqOrderAction(&field, request_id) != 0) {
+    impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  return request_id;
+}
+
+int TraderSdkAdapter::query_orders() {
+  if (impl_ == nullptr || impl_->api_ == nullptr ||
+      !impl_->ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  CThostFtdcQryOrderField field{};
+  copy_field(field.BrokerID, sizeof(field.BrokerID), impl_->config.broker_id);
+  copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
+  const int id = impl_->next_request_id();
+  impl_->orders_query_id_.store(id, std::memory_order_release);
+  impl_->pending_queries_.fetch_add(1, std::memory_order_release);
+  if (impl_->api_->ReqQryOrder(&field, id) != 0) {
+    impl_->pending_queries_.fetch_sub(1, std::memory_order_release);
+    impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  return id;
+}
+
+int TraderSdkAdapter::query_trades() {
+  if (impl_ == nullptr || impl_->api_ == nullptr ||
+      !impl_->ready_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  CThostFtdcQryTradeField field{};
+  copy_field(field.BrokerID, sizeof(field.BrokerID), impl_->config.broker_id);
+  copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
+  const int id = impl_->next_request_id();
+  impl_->trades_query_id_.store(id, std::memory_order_release);
+  impl_->pending_queries_.fetch_add(1, std::memory_order_release);
+  if (impl_->api_->ReqQryTrade(&field, id) != 0) {
+    impl_->pending_queries_.fetch_sub(1, std::memory_order_release);
+    impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
+    return -1;
+  }
+  return id;
+}
+
+bool TraderSdkAdapter::wait_queries_done(int timeout_ms) {
+  if (impl_ == nullptr) return false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::unique_lock<std::mutex> lock(impl_->mu_);
+  return impl_->cv_.wait_until(lock, deadline, [this] {
+    return impl_->pending_queries_.load(std::memory_order_acquire) == 0;
+  });
+}
+
+bool TraderSdkAdapter::wait_until_ready(int timeout_ms) {
+  if (impl_ == nullptr) return false;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::unique_lock<std::mutex> lock(impl_->mu_);
+  return impl_->cv_.wait_until(lock, deadline, [this] {
+    return impl_->ready_.load(std::memory_order_acquire);
+  });
 }
 
 bool TraderSdkAdapter::logged_in() const noexcept {
-  return impl_ != nullptr && impl_->logged_in_.load(std::memory_order_acquire);
+  return impl_ != nullptr && impl_->ready_.load(std::memory_order_acquire);
+}
+
+SessionState TraderSdkAdapter::state() const noexcept {
+  return impl_ == nullptr ? SessionState::Disconnected
+                          : impl_->state_.load(std::memory_order_acquire);
 }
 
 std::string TraderSdkAdapter::trading_day() const {
-  return impl_ == nullptr ? std::string{} : impl_->trading_day_;
+  if (impl_ == nullptr) return {};
+  std::lock_guard<std::mutex> lock(impl_->mu_);
+  return impl_->trading_day_;
+}
+
+std::uint64_t TraderSdkAdapter::max_order_ref() const noexcept {
+  return impl_ == nullptr ? 0 : impl_->max_order_ref_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t TraderSdkAdapter::reconnect_attempts() const noexcept {
+  return impl_ == nullptr ? 0 : impl_->reconnect_attempts_.load(std::memory_order_relaxed);
+}
+
+std::uint64_t TraderSdkAdapter::request_errors() const noexcept {
+  return impl_ == nullptr ? 0 : impl_->request_errors_.load(std::memory_order_relaxed);
 }
 
 }  // namespace qft::trade_ctp_sdk
