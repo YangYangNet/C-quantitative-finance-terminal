@@ -27,6 +27,7 @@ param(
     [string]$AppId = 'simnow_client_test',
     [string]$AuthCode = '0000000000000000',
     [string]$Instrument = 'rb2601',
+    [string]$Exchange = 'SHFE',
     [int]$Price = 3500,
     [int]$Qty = 1,
     [int]$Multiplier = 10,
@@ -64,7 +65,8 @@ function Invoke-Step {
         '--flow', (Join-Path $dataDir 'ctp_flow'),
         '--front', $Front, '--broker', $Broker, '--investor', $Investor,
         '--password', $Password, '--app-id', $AppId, '--auth-code', $AuthCode,
-        '--instrument', $Instrument, '--price', "$Price", '--qty', "$Qty",
+        '--instrument', $Instrument, '--exchange', $Exchange,
+        '--price', "$Price", '--qty', "$Qty",
         '--multiplier', "$Multiplier", '--last-price', "$LastPrice",
         '--wait-ms', "$Wait"
     )

@@ -14,6 +14,15 @@ void set_insert_scenario(InsertScenario scenario) noexcept;
 // 注入柜台拒绝登录（模拟密码错/账号不活跃）。用于验证 SDK 不会自动重试，
 // 否则一次运行会耗光柜台的"连续输错 N 次锁定"余额。
 void set_login_fail(bool fail) noexcept;
+// 撤单行为注入：延迟终态/成功应答，或直接回指定 ErrorID 拒绝。
+void set_cancel_delay_ms(int delay_ms) noexcept;
+void set_cancel_reject(int error_id) noexcept;
+[[nodiscard]] int cancel_attempt_count() noexcept;
+// 账户/持仓查询失败注入：验证刷新失败必须让快照 invalid，风控拒单。
+void set_account_query_fail(bool fail) noexcept;
+void set_position_query_fail(bool fail) noexcept;
+// 查单时故意不回某笔单：验证"本地在途但柜台查无此单"的反向告警。
+void set_query_order_omit(bool omit) noexcept;
 void reset() noexcept;
 
 }  // namespace qft::ctp_stub

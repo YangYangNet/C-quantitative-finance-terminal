@@ -1,6 +1,7 @@
 // 交易侧命令行入口：`--feed sim` 完全离线跑通「下单 → 回报 → 审计落库 → 重启恢复」。
 // `--feed ctp` 在编译了 SDK/桩后走同一套 OMS 投影：风控 → 报单 → 回报落库 →
 // 等终态 → 查单对账；没等到终态一律非零退出，不虚报闭环。
+#include <qft/core/decimal.hpp>
 #include <qft/core/result.hpp>
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
@@ -19,7 +20,9 @@
 #include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <stdexcept>
@@ -89,6 +92,44 @@ bool required_int(int argc, char** argv, std::string_view name, std::int64_t& ou
     std::cerr << name << " 不是整数: " << value << "\n";
     return false;
   }
+}
+
+int optional_int(int argc, char** argv, std::string_view name, int fallback, int min_value) {
+  const std::string value = option(argc, argv, name);
+  if (value.empty()) return fallback;
+  try {
+    std::size_t used = 0;
+    const long long parsed = std::stoll(value, &used);
+    if (used != value.size() || parsed < min_value || parsed > std::numeric_limits<int>::max()) {
+      throw std::invalid_argument{"range"};
+    }
+    return static_cast<int>(parsed);
+  } catch (const std::exception&) {
+    std::cerr << name << " 必须是 >= " << min_value << " 的整数: " << value << "\n";
+    return -1;
+  }
+}
+
+// 委托价与最新价都必须走与领域层相同的 1e-8 定点解析：
+// stoll("3100.5") 会在尾随字符处失败，不能让 CLI 和领域层对同一字符串有不同解释。
+bool required_fixed_point_price(int argc, char** argv, std::string_view name,
+                                std::int64_t& raw) {
+  const std::string value = option(argc, argv, name);
+  if (value.empty()) {
+    std::cerr << "实盘模式必须显式提供 " << name << "：价格不能用默认值代替行情\n";
+    return false;
+  }
+  auto parsed = qft::core::Decimal::parse(value);
+  if (!parsed || parsed->raw() <= 0) {
+    std::cerr << name << " 不是合法定点价格: " << value << "\n";
+    return false;
+  }
+  raw = parsed->raw();
+  return true;
+}
+
+bool required_price(int argc, char** argv, std::int64_t& raw) {
+  return required_fixed_point_price(argc, argv, "--price", raw);
 }
 
 Scenario demo_scenario() {
@@ -221,6 +262,7 @@ struct CtpOms {
   OrderStore& store;
   std::map<OrderId, Order> orders;
   qft::domain::EventSeq next_seq{1};
+  std::function<void()> request_account_refresh{};
   std::mutex mu;
   std::condition_variable cv;
   bool terminal{false};
@@ -249,6 +291,14 @@ struct CtpOms {
         }
       }
       append_locked(order, std::move(data));
+      // 成交/撤单/拒单改变了可用资金与持仓：请求一次节流刷新。
+      // 只置 SDK 的原子标志，不在回报回调里直接重入 CTP 查询。
+      const bool account_dirty =
+          order.status == qft::domain::OrderStatus::Filled ||
+          order.status == qft::domain::OrderStatus::PartiallyFilled ||
+          order.status == qft::domain::OrderStatus::Canceled ||
+          order.status == qft::domain::OrderStatus::Rejected;
+      if (account_dirty && request_account_refresh) request_account_refresh();
       if (order.is_terminal()) terminal = true;
       cv.notify_all();
     }
@@ -259,6 +309,14 @@ struct CtpOms {
     return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms),
                        [this] { return terminal || failed; }) &&
            terminal && !failed;
+  }
+
+  bool wait_canceled(int timeout_ms) {
+    std::unique_lock<std::mutex> lock(mu);
+    return cv.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] {
+      if (failed || orders.empty()) return false;
+      return orders.begin()->second.status == qft::domain::OrderStatus::Canceled;
+    });
   }
 
  private:
@@ -314,11 +372,15 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     config.account_refresh_ms = std::stoi(value);
   }
   const std::string instrument = option(argc, argv, "--instrument");
+  const std::string exchange = option(argc, argv, "--exchange");
   const std::string client_tag = option(argc, argv, "--client-tag", "trade-ctp-1");
-  // 不提供过期合约/价格的假默认值：实盘必须显式指定交易标的与报价。
+  // 不提供过期合约/价格的假默认值：实盘必须显式指定交易标的、交易所与报价。
+  // --exchange 不能默认 SHFE：rb 是 SHFE、i 是 DCE、IF 是 CFFEX，猜错会被柜台拒单。
   if (config.front_address.empty() || config.broker_id.empty() || config.investor_id.empty() ||
-      config.app_id.empty() || config.auth_code.empty() || instrument.empty()) {
-    std::cerr << "ctp 模式需要 --front --broker --investor --app-id --auth-code --instrument\n";
+      config.app_id.empty() || config.auth_code.empty() || instrument.empty() ||
+      exchange.empty()) {
+    std::cerr << "ctp 模式需要 --front --broker --investor --app-id --auth-code --instrument "
+                 "--exchange\n";
     return 2;
   }
 
@@ -327,25 +389,26 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   std::int64_t multiplier = 0;
   std::int64_t equity = 0;
   std::int64_t available = 0;
-  std::int64_t last_price = 0;
+  std::int64_t last_price_raw = 0;
   std::int64_t wait_ms = 30000;
   std::int64_t cancel_after_ms = 0;
+  int cancel_timeout_ms = 3000;
   // --equity/--available 是 sim 模式的假账户参数；ctp 模式必须从柜台查询真快照，
   // 手填参数不得进入实盘风控（否则保证金/持仓/价格三条检查形同虚设）。
   if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {
     std::cerr << "ctp 模式不接受 --equity/--available：权益与可用资金必须来自柜台查询\n";
     return 2;
   }
-  if (!required_int(argc, argv, "--price", price_raw, "不能用默认价格冒充当前行情") ||
+  if (!required_price(argc, argv, price_raw) ||
       !required_int(argc, argv, "--qty", qty, "必须指定手数") ||
       !required_int(argc, argv, "--multiplier", multiplier, "合约乘数来自合约表") ||
-      !required_int(argc, argv, "--last-price", last_price, "风控需要最新价做价格保护")) {
+      !required_fixed_point_price(argc, argv, "--last-price", last_price_raw)) {
     return 2;
   }
   // 最新价不属于交易 API 的回报字段（它是行情侧职责），ctp 模式仍由调用方显式
   // 提供，但必须注明来源；不提供则拒单，不用委托价冒充最新价。
-  if (last_price <= 0) {
-    std::cerr << "ctp 模式 --last-price 必须为正数（来自行情快照）：" << last_price << "\n";
+  if (last_price_raw <= 0) {
+    std::cerr << "ctp 模式 --last-price 必须为正数（来自行情快照）：" << last_price_raw << "\n";
     return 2;
   }
   (void)equity;
@@ -354,12 +417,14 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   if (const std::string value = option(argc, argv, "--cancel-after-ms"); !value.empty()) {
     cancel_after_ms = std::stoll(value);
   }
+  cancel_timeout_ms = optional_int(argc, argv, "--cancel-timeout-ms", 3000, 1);
+  if (cancel_timeout_ms < 0) return 2;
 
   const OrderId ref = 1;
   Order seed = qft::domain::make_order(
       ref, qft::domain::ClientOrderId{client_tag}, qft::domain::InstrumentId{1},
       qft::domain::Side::Buy, qft::domain::Offset::Open, qft::domain::OrderType::Limit,
-      qft::domain::Qty{qty}, qft::domain::Price{qft::domain::Decimal::from_raw(price_raw * kScale)},
+      qft::domain::Qty{qty}, qft::domain::Price{qft::domain::Decimal::from_raw(price_raw)},
       demo_ts());  // 种子时间必须跨重启稳定，否则回放与快照的 updated_ts 不符
   const auto seed_factory = [&seed, &client_tag, &instrument](OrderId id, std::string_view tag,
                                                               std::string_view ins)
@@ -395,6 +460,12 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     oms.next_seq = std::max(oms.next_seq, static_cast<qft::domain::EventSeq>(event.seq + 1));
   }
   if (oms.orders.empty()) oms.orders.emplace(ref, seed);
+  int cancel_unconfirmed = 0;
+  const auto print_cancel_summary = [&] {
+    if (cancel_after_ms > 0) {
+      std::cerr << "撤单未确认数=" << cancel_unconfirmed << "\n";
+    }
+  };
 
   tc::OrderBinding binding;
   sdk::TraderSdkAdapter adapter{
@@ -404,6 +475,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
         std::cerr << "[ctp-session] " << sdk::session_state_name(status.state) << " "
                   << status.message << "\n";
       }};
+  oms.request_account_refresh = [&adapter] { adapter.request_account_refresh(); };
   if (!adapter.start(10000)) {
     std::cerr << "CTP 认证/登录/结算确认未完成或超时，当前状态="
               << sdk::session_state_name(adapter.state()) << "\n";
@@ -455,7 +527,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     account.margin_used =
         qft::domain::Money{qft::domain::Decimal::from_raw(snap.margin_used_raw)};
     account.last_price =
-        qft::domain::Price{qft::domain::Decimal::from_raw(last_price * kScale)};
+        qft::domain::Price{qft::domain::Decimal::from_raw(last_price_raw)};
     // 持仓以交易所合约代码为键；本 CLI 只交易 --instrument 一个标的，
     // 其余合约的持仓不映射到内部 InstrumentId，避免把别的品种当成 rb 的持仓。
     for (const auto& [ins, position_qty] : snap.positions) {
@@ -482,6 +554,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
       oms.project(ref, qft::domain::RejectEvent{input.error().message});
       return 2;
     }
+    input->exchange_id = exchange;  // 交易所必须显式提供，不能默认 SHFE。
     // 命令侧事件由调用方写：风控过后 Submit/Sent，柜台回报才可能 Ack/AckFill。
     oms.project(ref, qft::domain::SubmitEvent{});
     oms.project(ref, qft::domain::SentEvent{});
@@ -497,7 +570,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
       std::this_thread::sleep_for(std::chrono::milliseconds(cancel_after_ms));
       sdk::CancelRequest cancel;
       cancel.order_ref = order_ref;
-      cancel.exchange_id = option(argc, argv, "--exchange", "SHFE");
+      cancel.exchange_id = exchange;
       cancel.instrument = instrument;
       const auto entry = binding.find_by_ref(order_ref);
       if (entry) {
@@ -505,31 +578,77 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
         cancel.front_id = entry->front_id;
         cancel.session_id = entry->session_id;
       }
-      if (adapter.cancel(cancel) < 0) {
-        std::cerr << "撤单请求未提交\n";
-        return 2;
-      }
-      // 撤单命令事件由 OMS 落审计；柜台的 CanceledEvent 才会推进到终态。
+      // 撤单命令事件只落一次；重试是同一个撤单意图，不能重复推进状态机。
       oms.project(ref, qft::domain::CancelEvent{});
+      bool confirmed = false;
+      for (int attempt = 1; attempt <= 3 && !confirmed; ++attempt) {
+        if (adapter.cancel(cancel) < 0) {
+          std::cerr << "撤单请求未提交 attempt=" << attempt << "\n";
+          break;
+        }
+        const sdk::CancelAckResult ack = adapter.wait_cancel_ack(cancel_timeout_ms);
+        confirmed = ack == sdk::CancelAckResult::Accepted || oms.wait_canceled(0);
+        if (!confirmed && attempt < 3) {
+          std::cerr << "撤单未确认 attempt=" << attempt << "，重试\n";
+        }
+      }
+      if (!confirmed) ++cancel_unconfirmed;
     }
     if (!oms.wait_terminal(static_cast<int>(wait_ms))) {
       std::cerr << "未在 " << wait_ms << "ms 内等到终态，不宣称闭环\n";
+      print_cancel_summary();
       return 2;
     }
+    print_cancel_summary();
   }
 
   // 启动/重启都查单对账：查成交补历史成交价，QueryEvent 交给 OMS 核对终态。
   if (adapter.query_orders() < 0 || adapter.query_trades() < 0 || !adapter.wait_queries_done(5000)) {
     std::cerr << "查单/查成交未完成，不能认定对账通过\n";
+    print_cancel_summary();
     return 2;
   }
+  const auto counter_orders = adapter.queried_orders();
   {
     std::lock_guard<std::mutex> lock(oms.mu);
-    if (oms.failed) return 2;
+    if (oms.failed) {
+      print_cancel_summary();
+      return 2;
+    }
+    // 反向告警：本地认为还在途，但柜台查单里没有对应 OrderRef，不能被 QueryEvent 静默放过。
+    for (const auto& [id, order] : oms.orders) {
+      if (order.is_terminal()) continue;
+      const auto entry = binding.find_by_local(id);
+      if (!entry) continue;
+      const bool found = std::any_of(
+          counter_orders.begin(), counter_orders.end(),
+          [&](const tc::CtpOrderField& counter) { return counter.order_ref == entry->order_ref; });
+      if (!found) {
+        std::cerr << "[recon-warn] 本地在途但柜台查无此单 ref=" << entry->order_ref
+                  << " status=" << status_text(order) << "\n";
+      }
+    }
+    // 终态 Expired 与柜台仍挂单互斥：这不是"告警"，必须拒绝宣称对账通过。
+    const Order& local = oms.orders.begin()->second;
+    if (local.status == qft::domain::OrderStatus::Expired) {
+      const auto entry = binding.find_by_local(ref);
+      if (entry) {
+        for (const auto& counter : counter_orders) {
+          if (counter.order_ref != entry->order_ref ||
+              !tc::is_open_order_status(counter.order_status)) {
+            continue;
+          }
+          std::cerr << "本地终态 Expired 但柜台仍查到挂单 ref=" << counter.order_ref
+                    << " status=" << counter.order_status << "\n";
+          print_cancel_summary();
+          return 2;
+        }
+      }
+    }
     std::cout << "审计落库 " << oms.persisted_events << " 条事件；最终状态 "
-              << status_text(oms.orders.begin()->second) << " filled="
-              << oms.orders.begin()->second.filled.v << " avg="
-              << oms.orders.begin()->second.avg_fill_price.raw() << "\n";
+              << status_text(local) << " filled=" << local.filled.v << " avg="
+              << local.avg_fill_price.raw() << " cancel_unconfirmed=" << cancel_unconfirmed
+              << "\n";
   }
   return 0;
 #endif
@@ -540,9 +659,11 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
 int main(int argc, char** argv) {
   if (has_flag(argc, argv, "--help")) {
     std::cout << "用法: qft-trade [--feed sim|ctp] [--db <path>] [--front ... --broker ... "
-                 "--investor ... --app-id ... --auth-code ... --instrument ... --price ... "
-                 "--qty ... --multiplier ... --last-price ...] [--account-refresh-ms <n>]\n"
-                 "  ctp 模式的权益/可用/保证金/持仓从柜台查询；--equity/--available 仅 sim 模式可用\n";
+                 "--investor ... --app-id ... --auth-code ... --instrument ... --exchange ... "
+                 "--price ... --qty ... --multiplier ... --last-price ...] "
+                 "[--account-refresh-ms <n>] [--cancel-after-ms <n>] [--cancel-timeout-ms <n>]\n"
+                 "  ctp 模式的权益/可用/保证金/持仓从柜台查询；--equity/--available 仅 sim 模式可用\n"
+                 "  --price/--last-price 都用定点解析（支持 3100.5）；--exchange 必填，不再默认 SHFE\n";
     return 0;
   }
   const std::string feed = option(argc, argv, "--feed", "sim");

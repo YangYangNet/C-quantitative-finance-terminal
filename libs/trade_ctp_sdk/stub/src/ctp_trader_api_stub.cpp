@@ -16,6 +16,13 @@ std::atomic<bool> g_auto_fill{false};
 std::atomic<int> g_disconnect_after_ready_ms{0};
 std::atomic<int> g_insert_scenario{0};  // InsertScenario
 std::atomic<bool> g_login_fail{false};
+std::atomic<int> g_cancel_delay_ms{0};
+std::atomic<int> g_cancel_reject{0};
+std::atomic<int> g_cancel_attempts{0};
+std::atomic<bool> g_account_query_fail{false};
+std::atomic<bool> g_position_query_fail{false};
+std::atomic<bool> g_query_order_omit{false};
+std::atomic<int> g_filled_qty{0};
 
 // 桩按官方 6.7.11 的回调顺序与字段语义校验请求：常量抄反（例如撤单
 // ActionFlag 写成 '3'）或跳过认证直接登录，都会收到非零错误应答。
@@ -35,6 +42,12 @@ CThostFtdcRspInfoField error_info(int id, const char* message) {
   info.ErrorID = id;
   copy_text(info.ErrorMsg, sizeof(info.ErrorMsg), message);
   return info;
+}
+
+std::int64_t now_ms() noexcept {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
 }
 
 class StubTraderApi final : public CThostFtdcTraderApi {
@@ -58,6 +71,21 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         g_insert_scenario.store(static_cast<int>(qft::ctp_stub::InsertScenario::PartialFill),
                                 std::memory_order_relaxed);
       }
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_CANCEL_DELAY_MS")) {
+      g_cancel_delay_ms.store(std::atoi(value), std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_CANCEL_REJECT")) {
+      g_cancel_reject.store(std::atoi(value), std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_ACCOUNT_FAIL")) {
+      g_account_query_fail.store(std::strcmp(value, "1") == 0, std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_POSITION_FAIL")) {
+      g_position_query_fail.store(std::strcmp(value, "1") == 0, std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_QUERY_ORDER_OMIT")) {
+      g_query_order_omit.store(std::strcmp(value, "1") == 0, std::memory_order_relaxed);
     }
   }
 
@@ -167,9 +195,22 @@ class StubTraderApi final : public CThostFtdcTraderApi {
       });
       return 0;
     }
+    g_cancel_attempts.fetch_add(1, std::memory_order_relaxed);
+    const int reject_id = g_cancel_reject.load(std::memory_order_relaxed);
+    if (reject_id != 0) {
+      auto info = error_info(reject_id, "stub cancel rejected");
+      CThostFtdcOrderActionField rejected{};
+      copy_text(rejected.OrderRef, sizeof(rejected.OrderRef), req->OrderRef);
+      deliver([&](CThostFtdcTraderSpi* spi) {
+        spi->OnRspOrderAction(req, &info, id, true);
+        spi->OnErrRtnOrderAction(&rejected, &info);
+      });
+      return 0;
+    }
     std::lock_guard<std::mutex> lock(mu_);
     action_ = *req;
     action_id_ = id;
+    action_not_before_ms_ = now_ms() + g_cancel_delay_ms.load(std::memory_order_relaxed);
     action_requested_ = true;
     cv_.notify_all();
     return 0;
@@ -319,6 +360,7 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     const int total = order.VolumeTotalOriginal;
     const int first_volume = partial ? std::max(1, total / 2) : total;
     const double first_price = order.LimitPrice + 10.0;  // 与限价不同，验证均价取成交价
+    g_filled_qty.fetch_add(first_volume, std::memory_order_relaxed);
     auto first_trade = make_trade(accepted, "stub-trade-1", first_price, first_volume);
     deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRtnTrade(&first_trade); });
 
@@ -350,6 +392,7 @@ class StubTraderApi final : public CThostFtdcTraderApi {
 
     const int rest = total - first_volume;
     if (rest > 0) {
+      g_filled_qty.fetch_add(rest, std::memory_order_relaxed);
       auto rest_trade = make_trade(accepted, "stub-trade-2", first_price, rest);
       deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRtnTrade(&rest_trade); });
       CThostFtdcOrderField all = filled;
@@ -461,13 +504,20 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         handle_insert(order);
       }
 
-      if (action_requested_.exchange(false)) {
+      if (action_requested_.load(std::memory_order_acquire) &&
+          now_ms() >= action_not_before_ms_ &&
+          action_requested_.exchange(false)) {
         CThostFtdcInputOrderActionField action;
+        int action_id = 0;
         {
           std::lock_guard<std::mutex> lock(mu_);
           action = action_;
+          action_id = action_id_;
         }
-        (void)action;
+        CThostFtdcRspInfoField ack{};  // ErrorID=0：柜台已接受撤单请求
+        deliver([&](CThostFtdcTraderSpi* spi) {
+          spi->OnRspOrderAction(&action, &ack, action_id, true);
+        });
         CThostFtdcOrderField canceled{};
         bool send_canceled = false;
         {
@@ -497,7 +547,7 @@ class StubTraderApi final : public CThostFtdcTraderApi {
             have_local = true;
           }
         }
-        if (have_local) {
+        if (have_local && !g_query_order_omit.load(std::memory_order_relaxed)) {
           deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryOrder(&order, &info, id, false); });
         }
         deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryOrder(nullptr, &info, id, true); });
@@ -525,12 +575,17 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         const int id = qry_account_id_;
         CThostFtdcRspInfoField info{};
         CThostFtdcTradingAccountField account{};
-        // 桩给一份固定但非零的账户快照：权益 1,000,000 / 可用 800,000 / 保证金 100,000。
-        // 风控读真快照路径必须能在桩上跑通，不能再靠手填参数蒙混。
-        account.Balance = 1000000.0;
-        account.Available = 800000.0;
-        account.CurrMargin = 100000.0;
-        copy_text(account.TradingDay, sizeof(account.TradingDay), "20261207");
+        if (g_account_query_fail.load(std::memory_order_relaxed)) {
+          info = error_info(1503, "stub account query failed");
+        } else {
+          // 桩给一份固定但非零的账户快照：成交后可用/保证金随成交量变化。
+          // 风控读真快照路径必须能在桩上跑通，不能再靠手填参数蒙混。
+          const int filled = g_filled_qty.load(std::memory_order_relaxed);
+          account.Balance = 1000000.0;
+          account.Available = 800000.0 - 1000.0 * filled;
+          account.CurrMargin = 100000.0 + 1000.0 * filled;
+          copy_text(account.TradingDay, sizeof(account.TradingDay), "20261207");
+        }
         deliver([&](CThostFtdcTraderSpi* spi) {
           spi->OnRspQryTradingAccount(&account, &info, id, false);
         });
@@ -543,10 +598,15 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         const int id = qry_position_id_;
         CThostFtdcRspInfoField info{};
         CThostFtdcInvestorPositionField pos{};
-        // 桩回一笔所请求合约的多头 2 手，验证 SDK 净持仓解析（不是从手填参数读）。
-        copy_text(pos.InstrumentID, sizeof(pos.InstrumentID), qry_position_instrument_.c_str());
-        pos.PosiDirection = '2';
-        pos.Position = 2;
+        if (g_position_query_fail.load(std::memory_order_relaxed)) {
+          info = error_info(1504, "stub position query failed");
+        } else {
+          // 桩回一笔所请求合约的多头持仓：基准 2 手 + 本进程成交量。
+          // 成交后快照必须变，才能证明事件驱动刷新不是"重回旧数据"。
+          copy_text(pos.InstrumentID, sizeof(pos.InstrumentID), qry_position_instrument_.c_str());
+          pos.PosiDirection = '2';
+          pos.Position = 2 + g_filled_qty.load(std::memory_order_relaxed);
+        }
         deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryInvestorPosition(&pos, &info, id, false); });
         deliver([&](CThostFtdcTraderSpi* spi) {
           spi->OnRspQryInvestorPosition(nullptr, &info, id, true);
@@ -580,6 +640,7 @@ class StubTraderApi final : public CThostFtdcTraderApi {
   int settle_id_{0};
   int insert_id_{0};
   int action_id_{0};
+  std::int64_t action_not_before_ms_{0};
   int qry_order_id_{0};
   int qry_trade_id_{0};
   int qry_account_id_{0};
@@ -623,11 +684,42 @@ void set_login_fail(bool fail) noexcept {
   g_login_fail.store(fail, std::memory_order_relaxed);
 }
 
+void set_cancel_delay_ms(int delay_ms) noexcept {
+  g_cancel_delay_ms.store(std::max(0, delay_ms), std::memory_order_relaxed);
+}
+
+void set_cancel_reject(int error_id) noexcept {
+  g_cancel_reject.store(error_id, std::memory_order_relaxed);
+}
+
+int cancel_attempt_count() noexcept {
+  return g_cancel_attempts.load(std::memory_order_relaxed);
+}
+
+void set_account_query_fail(bool fail) noexcept {
+  g_account_query_fail.store(fail, std::memory_order_relaxed);
+}
+
+void set_position_query_fail(bool fail) noexcept {
+  g_position_query_fail.store(fail, std::memory_order_relaxed);
+}
+
+void set_query_order_omit(bool omit) noexcept {
+  g_query_order_omit.store(omit, std::memory_order_relaxed);
+}
+
 void reset() noexcept {
   g_auto_fill.store(false, std::memory_order_relaxed);
   g_disconnect_after_ready_ms.store(0, std::memory_order_relaxed);
   g_insert_scenario.store(static_cast<int>(InsertScenario::Normal), std::memory_order_relaxed);
   g_login_fail.store(false, std::memory_order_relaxed);
+  g_cancel_delay_ms.store(0, std::memory_order_relaxed);
+  g_cancel_reject.store(0, std::memory_order_relaxed);
+  g_cancel_attempts.store(0, std::memory_order_relaxed);
+  g_account_query_fail.store(false, std::memory_order_relaxed);
+  g_position_query_fail.store(false, std::memory_order_relaxed);
+  g_query_order_omit.store(false, std::memory_order_relaxed);
+  g_filled_qty.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace qft::ctp_stub

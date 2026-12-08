@@ -2,9 +2,20 @@ find_package(GTest CONFIG REQUIRED)
 
 include(GoogleTest)
 
+# gtest_discover_tests 默认只给 5 秒探测超时。探测阶段只是跑一次
+# `--gtest_list_tests` 列出用例名，不是正确性门禁；但它要装载 DuckDB/Qt 的
+# DLL 并做静态初始化，机器负载高时（本机并行两条全量构建、CI 共享 runner、
+# 刚写完的 DLL 正被杀毒软件扫描）5 秒会被打爆，表现为"链接成功但 build 失败"。
+# 放宽到 60s：真挂死的 exe 仍然会失败，只是不会因瞬时争抢误报。
+set(QFT_GTEST_DISCOVERY_TIMEOUT 60 CACHE STRING "gtest 探测超时（秒）")
+
+function(qft_gtest_discover target)
+  gtest_discover_tests(${target} DISCOVERY_TIMEOUT ${QFT_GTEST_DISCOVERY_TIMEOUT})
+endfunction()
+
 add_executable(qft_smoke_tests smoke_test.cpp)
 target_link_libraries(qft_smoke_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_smoke_tests)
+qft_gtest_discover(qft_smoke_tests)
 
 add_executable(qft_core_tests
     test_result.cpp
@@ -15,14 +26,14 @@ add_executable(qft_core_tests
     test_log.cpp
 )
 target_link_libraries(qft_core_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_core_tests)
+qft_gtest_discover(qft_core_tests)
 
 add_executable(qft_domain_tests
     test_domain_order.cpp
     test_risk_gate.cpp
 )
 target_link_libraries(qft_domain_tests PRIVATE qft_domain GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_domain_tests)
+qft_gtest_discover(qft_domain_tests)
 
 # M5 验收 A/B/C + B'：400 笔固定种子剧本 + SQLite 审计恢复。
 # simtrade 本身仍不依赖 SQLite；这里是测试作为存储层的消费者。
@@ -31,7 +42,7 @@ target_link_libraries(qft_simtrade_tests PRIVATE qft_simtrade qft_domain qft_sto
                       GTest::gtest GTest::gtest_main)
 include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
 qft_deploy_linked_runtime(qft_simtrade_tests unofficial::sqlite3::sqlite3 duckdb)
-gtest_discover_tests(qft_simtrade_tests)
+qft_gtest_discover(qft_simtrade_tests)
 
 # 交易 CTP 适配器核心：纯翻译/重绑定/去重，不链接厂商 SDK。
 add_executable(qft_trade_ctp_tests test_trade_ctp.cpp)
@@ -105,7 +116,7 @@ if(QFT_CTP_HEADER_DIR AND EXISTS "${_ctp_header}")
 else()
   message(STATUS "未提供 QFT_CTP_HEADER_DIR：仅使用仓库内逐条 golden，不做厂商头交叉校验")
 endif()
-gtest_discover_tests(qft_trade_ctp_tests)
+qft_gtest_discover(qft_trade_ctp_tests)
 
 # 会话层测试直接操作 qft::ctp_stub 的行为开关，只在桩构建里有意义；
 # 真实 SDK 构建只产出 qft-trade，联调走 SimNow 四步，不在这里跑桩断言。
@@ -117,7 +128,7 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
     endif()
     target_link_libraries(qft_trade_ctp_sdk_tests PRIVATE qft_trade_ctp_sdk GTest::gtest
                           GTest::gtest_main)
-    gtest_discover_tests(qft_trade_ctp_sdk_tests)
+    qft_gtest_discover(qft_trade_ctp_sdk_tests)
 
     # 端到端：桩柜台自动成交 → 回报落 SQLite → 重启查单对账。
     if(TARGET qft_trade)
@@ -128,7 +139,7 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
         add_test(NAME TradeCtp.CliStubClosedLoop
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cli_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
-                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
                 --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 5000)
         set_tests_properties(TradeCtp.CliStubClosedLoop PROPERTIES
             FIXTURES_REQUIRED ctp_cli_db
@@ -143,14 +154,14 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
         add_test(NAME TradeCtp.CliStubCancel
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
-                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
                 --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 5000
                 --cancel-after-ms 200)
         set_tests_properties(TradeCtp.CliStubCancel PROPERTIES FIXTURES_REQUIRED ctp_cancel_db)
         add_test(NAME TradeCtp.CliStubCancelRestart
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
-                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
                 --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 5000)
         set_tests_properties(TradeCtp.CliStubCancelRestart PROPERTIES
             FIXTURES_REQUIRED ctp_cancel_db
@@ -161,10 +172,66 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
             COMMAND "${CMAKE_COMMAND}" -E env
                 "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cli_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user
-                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
                 --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 100
                 --equity 999999999 --available 999999999)
         set_tests_properties(TradeCtp.CliRejectsHandInputAccount PROPERTIES
+            WILL_FAIL TRUE)
+
+        # --price 必须走定点解析：旧 stoll("3100.5") 会在尾随字符处失败。
+        set(_ctp_decimal_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_decimal_orders.db")
+        add_test(NAME TradeCtp.CliFractionalPriceDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_decimal_db}")
+        set_tests_properties(TradeCtp.CliFractionalPriceDbClean PROPERTIES
+            FIXTURES_SETUP ctp_decimal_db)
+        add_test(NAME TradeCtp.CliFractionalPrice
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_decimal_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
+                --price 3100.5 --qty 1 --multiplier 10 --last-price 3100.5 --wait-ms 5000)
+        set_tests_properties(TradeCtp.CliFractionalPrice PROPERTIES
+            FIXTURES_REQUIRED ctp_decimal_db
+            ENVIRONMENT "QFT_CTP_STUB_FILL=1")
+
+        add_test(NAME TradeCtp.CliRequiresExchange
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_decimal_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 100)
+        set_tests_properties(TradeCtp.CliRequiresExchange PROPERTIES WILL_FAIL TRUE)
+
+        # 撤单三次都失败：非零退出，摘要里 cancel_unconfirmed 必须为 1。
+        set(_ctp_cancel_fail_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_cancel_fail_orders.db")
+        add_test(NAME TradeCtp.CliCancelRetriesExhaustedDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_cancel_fail_db}")
+        set_tests_properties(TradeCtp.CliCancelRetriesExhaustedDbClean PROPERTIES
+            FIXTURES_SETUP ctp_cancel_fail_db)
+        add_test(NAME TradeCtp.CliCancelRetriesExhausted
+            COMMAND "${CMAKE_COMMAND}" -E env "QFT_CTP_STUB_CANCEL_REJECT=1505"
+                "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_cancel_fail_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 300
+                --cancel-after-ms 20 --cancel-timeout-ms 20)
+        set_tests_properties(TradeCtp.CliCancelRetriesExhausted PROPERTIES
+            FIXTURES_REQUIRED ctp_cancel_fail_db
+            WILL_FAIL TRUE)
+
+        # 资金查询失败：事件刷新后快照无效，风控必须拒单而不是用旧值下单。
+        set(_ctp_acct_fail_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_acct_fail_orders.db")
+        add_test(NAME TradeCtp.CliAccountRefreshFailureDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_acct_fail_db}")
+        set_tests_properties(TradeCtp.CliAccountRefreshFailureDbClean PROPERTIES
+            FIXTURES_SETUP ctp_acct_fail_db)
+        add_test(NAME TradeCtp.CliAccountRefreshFailure
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "QFT_CTP_STUB_FILL=1" "QFT_CTP_STUB_ACCOUNT_FAIL=1"
+                "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_acct_fail_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 500)
+        set_tests_properties(TradeCtp.CliAccountRefreshFailure PROPERTIES
+            FIXTURES_REQUIRED ctp_acct_fail_db
             WILL_FAIL TRUE)
     endif()
 endif()
@@ -178,20 +245,20 @@ add_test(NAME Domain.DependencyBoundary
 add_executable(qft_chart_math_tests test_chart_math.cpp)
 target_include_directories(qft_chart_math_tests PRIVATE "${CMAKE_SOURCE_DIR}/apps/desktop")
 target_link_libraries(qft_chart_math_tests PRIVATE GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_chart_math_tests)
+qft_gtest_discover(qft_chart_math_tests)
 
 add_executable(qft_indicators_tests test_indicators.cpp)
 target_link_libraries(qft_indicators_tests PRIVATE qft_indicators GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_indicators_tests)
+qft_gtest_discover(qft_indicators_tests)
 
 add_executable(qft_engine_tests test_engine.cpp)
 target_link_libraries(qft_engine_tests PRIVATE qft_engine GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_engine_tests)
+qft_gtest_discover(qft_engine_tests)
 
 add_executable(qft_optimize_tests test_optimize.cpp)
 target_include_directories(qft_optimize_tests PRIVATE "${CMAKE_SOURCE_DIR}/apps/cli")
 target_link_libraries(qft_optimize_tests PRIVATE qft_engine GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_optimize_tests)
+qft_gtest_discover(qft_optimize_tests)
 
 add_executable(qft_market_tests test_market.cpp)
 target_link_libraries(qft_market_tests PRIVATE qft_market GTest::gtest GTest::gtest_main)
@@ -208,7 +275,7 @@ if(WIN32 AND TARGET duckdb)
                 "$<TARGET_FILE:duckdb>" "$<TARGET_FILE_DIR:qft_market_tests>")
     endif()
 endif()
-gtest_discover_tests(qft_market_tests)
+qft_gtest_discover(qft_market_tests)
 
 # kline 字段映射往返测试：设置 QFT_KLINE_RECONCILE_ROOT 后用官方 1m 做 3 日往返，
 # 未设置则跳过。它只验证 JSON→KlineRow 映射，不是实时数据的对账。
@@ -227,12 +294,12 @@ if(WIN32 AND TARGET duckdb)
                 "$<TARGET_FILE:duckdb>" "$<TARGET_FILE_DIR:qft_kline_parse_tests>")
     endif()
 endif()
-gtest_discover_tests(qft_kline_parse_tests)
+qft_gtest_discover(qft_kline_parse_tests)
 
 # aggTrade ↔ kline 交叉流对拍（离线 fixture，不依赖外网）。
 add_executable(qft_kline_crossflow_tests test_kline_crossflow.cpp)
 target_link_libraries(qft_kline_crossflow_tests PRIVATE qft_market GTest::gtest GTest::gtest_main)
-gtest_discover_tests(qft_kline_crossflow_tests)
+qft_gtest_discover(qft_kline_crossflow_tests)
 
 # 需要 Qt 的重连测试单独成目标；core-only 预设不会构建它。
 if(TARGET qft_market_ws)
@@ -242,7 +309,7 @@ if(TARGET qft_market_ws)
                           Qt6::Network GTest::gtest)
     include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
     qft_deploy_qt_runtime(qft_market_reconnect_tests Core Network)
-    gtest_discover_tests(qft_market_reconnect_tests)
+    qft_gtest_discover(qft_market_reconnect_tests)
 endif()
 
 # 桌面桥接层的离线测试：假端口驱动 tick/状态切换，不连真 WS。
@@ -258,7 +325,7 @@ if(TARGET qft_market_ws)
                           GTest::gtest_main)
     include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
     qft_deploy_qt_runtime(qft_live_bridge_tests Core)
-    gtest_discover_tests(qft_live_bridge_tests)
+    qft_gtest_discover(qft_live_bridge_tests)
 endif()
 
 add_executable(qft_storage_tests test_storage.cpp)
@@ -279,4 +346,4 @@ if(WIN32 AND TARGET duckdb)
                 "$<TARGET_FILE:duckdb>" "$<TARGET_FILE_DIR:qft_storage_tests>")
     endif()
 endif()
-gtest_discover_tests(qft_storage_tests)
+qft_gtest_discover(qft_storage_tests)

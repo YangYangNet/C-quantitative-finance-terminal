@@ -45,6 +45,7 @@ class OrderBinding {
                                         std::int64_t front_id, std::int64_t session_id);
 
   [[nodiscard]] std::optional<BindingEntry> find_by_ref(std::string_view order_ref) const;
+  [[nodiscard]] std::optional<BindingEntry> find_by_local(qft::domain::OrderId local_id) const;
   [[nodiscard]] std::optional<BindingEntry> find_by_sys_id(std::string_view order_sys_id) const;
 
   // 记录一笔增量成交；返回累计成交量。重复 trade_id 返回 nullopt（不改累计）。

@@ -6,6 +6,8 @@
 #include <qft/core/result.hpp>
 #include <qft/domain/order_event.hpp>
 
+#include <cstddef>
+#include <deque>
 #include <optional>
 #include <set>
 #include <string>
@@ -48,7 +50,10 @@ class ReportTranslator {
  private:
   OrderBinding& binding_;
   // 已翻译过的报单状态回显键：order_ref|status|volume|submit_status。
+  // 长期运行必须有界：只保留最近 4096 条，最老键淘汰后同内容再推会重新翻译，
+  // 好过让 set 无限增长把进程拖垮。
   std::set<std::string> seen_order_reports_;
+  std::deque<std::string> seen_order_report_keys_;
 };
 
 }  // namespace qft::trade_ctp

@@ -27,6 +27,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -44,6 +45,15 @@ constexpr int kSessionRequestTimeoutMs = 5000;
 constexpr std::size_t kMaxRejectKeys = 4096;
 // 与 core::Decimal::kScale 一致：CTP 金额是 double，转成 1e-8 定点 raw 再做风控。
 constexpr double kMoneyScale = 100000000.0;
+
+// 会改变资金/持仓的终态回报。SDK 自己在这里置刷新标志，CLI 的 CtpOms hook
+// 只是显式补充；两者走同一个 200ms 合并窗口，不会重复查询。
+bool changes_account(const OrderEventData& data) noexcept {
+  return std::holds_alternative<qft::domain::AckFillEvent>(data) ||
+         std::holds_alternative<qft::domain::FillEvent>(data) ||
+         std::holds_alternative<qft::domain::CanceledEvent>(data) ||
+         std::holds_alternative<qft::domain::RejectEvent>(data);
+}
 
 // CTP double 金额 -> 1e-8 定点 raw。非有限值/越界一律判为无效（0 且由调用侧拒单），
 // 不能靠 static_cast 的 UB 把脏快照变成"看起来合法"的 0 权益。
@@ -194,40 +204,60 @@ struct TraderSdkAdapter::Impl final {
       if (auth_fatal_.load(std::memory_order_acquire)) continue;
       const std::int64_t now = steady_ms();
       if (now < retry_at_ms_.load(std::memory_order_acquire)) continue;
-      if (ready_.load(std::memory_order_acquire)) continue;
 
-      const bool pending = need_auth_.load(std::memory_order_acquire) ||
-                           need_login_.load(std::memory_order_acquire) ||
-                           need_settle_.load(std::memory_order_acquire);
-      const std::int64_t deadline = stage_deadline_ms_.load(std::memory_order_acquire);
-      // deadline==0 表示尚未发出请求（无期限），不能当成"已超时"。
-      if (pending && deadline != 0 && now > deadline) {
-        publish(SessionState::Failed, "会话请求超时，重走认证链", 0);
-        reset_session_chain();
-        schedule_backoff();
+      if (!ready_.load(std::memory_order_acquire)) {
+        const bool pending = need_auth_.load(std::memory_order_acquire) ||
+                             need_login_.load(std::memory_order_acquire) ||
+                             need_settle_.load(std::memory_order_acquire);
+        const std::int64_t deadline = stage_deadline_ms_.load(std::memory_order_acquire);
+        // deadline==0 表示尚未发出请求（无期限），不能当成"已超时"。
+        if (pending && deadline != 0 && now > deadline) {
+          publish(SessionState::Failed, "会话请求超时，重走认证链", 0);
+          reset_session_chain();
+          schedule_backoff();
+          continue;
+        }
+        if (need_auth_.exchange(false)) {
+          send_authenticate();
+        } else if (need_login_.exchange(false)) {
+          send_login();
+        } else if (need_settle_.exchange(false)) {
+          send_settlement_confirm();
+        }
         continue;
       }
-      if (need_auth_.exchange(false)) {
-        send_authenticate();
-      } else if (need_login_.exchange(false)) {
-        send_login();
-      } else if (need_settle_.exchange(false)) {
-        send_settlement_confirm();
-      } else if (ready_.load(std::memory_order_acquire) && config.account_refresh_ms > 0 &&
-                 account_refresh_due_.exchange(false, std::memory_order_acq_rel)) {
-        // 周期刷新：只在工作线程发查询，绝不在 SPI 回调里重入 API。
-        send_account_query();
-        send_positions_query();
-        next_account_refresh_ms_.store(steady_ms() + config.account_refresh_ms,
-                                       std::memory_order_release);
-      }
-      // ready 后到点置刷新标志；in-flight 时不重入（用独立的 in-flight 计数保护）。
-      if (ready_.load(std::memory_order_acquire) && config.account_refresh_ms > 0 &&
-          account_queries_inflight_.load(std::memory_order_acquire) == 0) {
-        const std::int64_t next = next_account_refresh_ms_.load(std::memory_order_acquire);
-        if (next == 0 || now >= next) account_refresh_due_.store(true, std::memory_order_release);
-      }
+
+      // ready 之后：周期刷新与事件刷新都只在工作线程发查询，绝不在 SPI 回调里重入。
+      // in-flight 时不重入；事件在窗口内合并，只查一次。
+      if (account_queries_inflight_.load(std::memory_order_acquire) != 0) continue;
+      const std::int64_t next = next_account_refresh_ms_.load(std::memory_order_acquire);
+      const bool periodic_due =
+          config.account_refresh_ms > 0 && (next == 0 || now >= next);
+      if (!account_refresh_due_.load(std::memory_order_acquire) && !periodic_due) continue;
+      if (now < next) continue;  // 节流窗口未到；下一次循环再看
+      account_refresh_due_.store(false, std::memory_order_release);
+      send_account_query();
+      send_positions_query();
+      next_account_refresh_ms_.store(
+          now + std::max(1, config.account_refresh_ms > 0 ? config.account_refresh_ms : 1),
+          std::memory_order_release);
     }
+  }
+
+  void request_account_refresh() noexcept {
+    const std::int64_t throttle =
+        std::max<std::int64_t>(1, config.account_refresh_throttle_ms > 0
+                                      ? config.account_refresh_throttle_ms
+                                      : 1);
+    const std::int64_t desired = steady_ms() + throttle;
+    std::int64_t current = next_account_refresh_ms_.load(std::memory_order_acquire);
+    // 多次事件合并：只把下一次查询时间提前，不把已经安排好的更早查询推后。
+    while (current > desired &&
+           !next_account_refresh_ms_.compare_exchange_weak(
+               current, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
+    }
+    account_refresh_due_.store(true, std::memory_order_release);
+    cv_.notify_all();
   }
 
   void send_authenticate() noexcept {
@@ -404,6 +434,9 @@ struct TraderSdkAdapter::Impl final {
     }
     set_ready(true);
     stage_deadline_ms_.store(0, std::memory_order_release);
+    next_account_refresh_ms_.store(
+        config.account_refresh_ms > 0 ? steady_ms() + config.account_refresh_ms : 0,
+        std::memory_order_release);
     publish(SessionState::Ready, "会话就绪", 0);
   }
 
@@ -445,6 +478,10 @@ struct TraderSdkAdapter::Impl final {
     }
     if (field != nullptr) {
       CtpOrderField out = to_order_field(*field);
+      {
+        std::lock_guard<std::mutex> lock(query_mu_);
+        queried_orders_.push_back(out);
+      }
       (void)binding.rebind_from_report(out.order_ref, out.order_sys_id, out.front_id,
                                        out.session_id);
       qft::domain::QueryEvent query;
@@ -587,9 +624,31 @@ struct TraderSdkAdapter::Impl final {
     finish_query();
   }
 
-  void on_order_action_reject(std::string_view order_ref, std::string_view message) noexcept {
-    cancel_rejects_.fetch_add(1, std::memory_order_relaxed);
+  void on_order_action_reject(std::string_view order_ref, std::string_view message,
+                              int request_id) noexcept {
+    // 同一个撤销请求可能同时收到 OnRspOrderAction 错误与 OnErrRtnOrderAction。
+    // 按 request_id 去重：一次柜台拒绝只记一次，重试的新 request_id 才另记一次。
+    int counted = last_counted_cancel_reject_id_.load(std::memory_order_relaxed);
+    if (request_id >= 0 && request_id > counted &&
+        last_counted_cancel_reject_id_.compare_exchange_strong(
+            counted, request_id, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+      cancel_rejects_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (request_id >= 0 && request_id == cancel_req_id_.load(std::memory_order_acquire)) {
+      cancel_ack_result_.store(0, std::memory_order_release);  // false = 被拒
+      cancel_ack_seen_.store(true, std::memory_order_release);
+      std::lock_guard<std::mutex> lock(mu_);
+      cv_.notify_all();
+    }
     publish_log("撤单被拒 order_ref=" + std::string{order_ref} + " " + std::string{message});
+  }
+
+  void on_order_action_ack(int request_id) noexcept {
+    if (request_id < 0 || request_id != cancel_req_id_.load(std::memory_order_acquire)) return;
+    cancel_ack_result_.store(1, std::memory_order_release);  // true = 柜台接受
+    cancel_ack_seen_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> lock(mu_);
+    cv_.notify_all();
   }
 
   CtpOrderField to_order_field(const CThostFtdcOrderField& field) const {
@@ -619,6 +678,7 @@ struct TraderSdkAdapter::Impl final {
     std::lock_guard<std::mutex> lock(report_mu_);
     const auto entry = binding.find_by_ref(order_ref);
     if (!entry || !sink) return;  // 未绑定的回报不进 OMS
+    if (changes_account(data)) request_account_refresh();
     sink(Report{entry->local_id, std::move(data)});
   }
 
@@ -636,6 +696,7 @@ struct TraderSdkAdapter::Impl final {
     if (message.empty()) message = "CTP 报单错误 " + std::to_string(error_id);
     const auto entry = binding.find_by_ref(ref);
     if (!entry || !sink) return;
+    request_account_refresh();  // 拒单也是终态，风控下一次读到的必须是刷新后的快照
     sink(Report{entry->local_id, OrderEventData{qft::domain::RejectEvent{std::move(message)}}});
   }
 
@@ -744,15 +805,19 @@ struct TraderSdkAdapter::Impl final {
     }
 
     void OnRspOrderAction(CThostFtdcInputOrderActionField* action, CThostFtdcRspInfoField* info,
-                          int, bool) override {
-      if (!rsp_failed(info)) return;
+                          int id, bool) override {
+      if (!rsp_failed(info)) {
+        owner_.on_order_action_ack(id);
+        return;
+      }
       owner_.on_order_action_reject(action == nullptr ? "" : field_string(action->OrderRef),
-                                    gbk_to_utf8(info->ErrorMsg));
+                                    gbk_to_utf8(info->ErrorMsg), id);
     }
 
     void OnErrRtnOrderAction(CThostFtdcOrderActionField* action, CThostFtdcRspInfoField* info) override {
       owner_.on_order_action_reject(action == nullptr ? "" : field_string(action->OrderRef),
-                                    info == nullptr ? "撤单失败" : gbk_to_utf8(info->ErrorMsg));
+                                    info == nullptr ? "撤单失败" : gbk_to_utf8(info->ErrorMsg),
+                                    owner_.cancel_req_id_.load(std::memory_order_acquire));
     }
 
     void OnRspError(CThostFtdcRspInfoField* info, int, bool) override {
@@ -790,9 +855,13 @@ struct TraderSdkAdapter::Impl final {
   std::atomic<std::int64_t> stage_deadline_ms_{0};
   std::atomic<std::int64_t> retry_at_ms_{0};
   std::atomic<int> backoff_ms_{500};
+  std::atomic<int> cancel_req_id_{-1};
+  std::atomic<int> cancel_ack_result_{0};
+  std::atomic<bool> cancel_ack_seen_{false};
   std::atomic<std::uint64_t> reconnect_attempts_{0};
   std::atomic<std::uint64_t> request_errors_{0};
   std::atomic<std::uint64_t> cancel_rejects_{0};
+  std::atomic<int> last_counted_cancel_reject_id_{-1};
   std::atomic<int> pending_queries_{0};
   std::atomic<int> orders_query_id_{-1};
   std::atomic<int> trades_query_id_{-1};
@@ -805,6 +874,7 @@ struct TraderSdkAdapter::Impl final {
   std::mutex mu_;
   std::mutex report_mu_;
   std::mutex account_mu_;
+  std::mutex query_mu_;
   // 已经为哪一轮持仓查询做过整表清空；由 account_mu_ 保护。
   std::int64_t positions_accumulated_for_id_{-1};
   std::condition_variable cv_;
@@ -813,6 +883,7 @@ struct TraderSdkAdapter::Impl final {
   std::atomic<std::uint64_t> max_order_ref_{0};
   std::set<std::string> seen_insert_rejects_;
   std::deque<std::string> reject_keys_;
+  std::vector<CtpOrderField> queried_orders_;
   AccountSnapshotData account_snap_;
 };
 
@@ -883,6 +954,9 @@ int TraderSdkAdapter::cancel(const CancelRequest& request) {
   field.SessionID = static_cast<TThostFtdcSessionIDType>(request.session_id);
   set_char(field.ActionFlag, qft::trade_ctp::ctp_const::kActionDelete);
   const int request_id = impl_->next_request_id();
+  impl_->cancel_req_id_.store(request_id, std::memory_order_release);
+  impl_->cancel_ack_result_.store(0, std::memory_order_release);
+  impl_->cancel_ack_seen_.store(false, std::memory_order_release);
   if (impl_->api_->ReqOrderAction(&field, request_id) != 0) {
     impl_->request_errors_.fetch_add(1, std::memory_order_relaxed);
     return -1;
@@ -900,6 +974,10 @@ int TraderSdkAdapter::query_orders() {
   copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
   const int id = impl_->next_request_id();
   impl_->orders_query_id_.store(id, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(impl_->query_mu_);
+    impl_->queried_orders_.clear();
+  }
   impl_->begin_query();
   if (impl_->api_->ReqQryOrder(&field, id) != 0) {
     impl_->finish_query();
@@ -966,10 +1044,38 @@ int TraderSdkAdapter::query_positions() {
   return id;
 }
 
+void TraderSdkAdapter::request_account_refresh() noexcept {
+  if (impl_ != nullptr) impl_->request_account_refresh();
+}
+
 AccountSnapshotData TraderSdkAdapter::account_snapshot() const {
   if (impl_ == nullptr) return {};
   std::lock_guard<std::mutex> lock(impl_->account_mu_);
   return impl_->account_snap_;
+}
+
+CancelAckResult TraderSdkAdapter::wait_cancel_ack(int timeout_ms) {
+  if (impl_ == nullptr) return CancelAckResult::Timeout;
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  std::unique_lock<std::mutex> lock(impl_->mu_);
+  if (!impl_->cv_.wait_until(lock, deadline, [this] {
+        return impl_->cancel_ack_seen_.load(std::memory_order_acquire);
+      })) {
+    return CancelAckResult::Timeout;
+  }
+  return impl_->cancel_ack_result_.load(std::memory_order_acquire) != 0
+             ? CancelAckResult::Accepted
+             : CancelAckResult::Rejected;
+}
+
+std::vector<qft::trade_ctp::CtpOrderField> TraderSdkAdapter::queried_orders() const {
+  if (impl_ == nullptr) return {};
+  std::lock_guard<std::mutex> lock(impl_->query_mu_);
+  return impl_->queried_orders_;
+}
+
+std::uint64_t TraderSdkAdapter::cancel_rejects() const noexcept {
+  return impl_ == nullptr ? 0 : impl_->cancel_rejects_.load(std::memory_order_relaxed);
 }
 
 bool TraderSdkAdapter::wait_queries_done(int timeout_ms) {

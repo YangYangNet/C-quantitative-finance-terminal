@@ -7,6 +7,7 @@
 
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
+#include <qft/domain/risk_gate.hpp>
 
 #include <gtest/gtest.h>
 
@@ -192,6 +193,21 @@ std::string input_for(tc::OrderBinding& binding, sdk::TraderSdkAdapter& adapter,
   EXPECT_TRUE(binding.bind(ref, 1, ClientOrderId{"stub-order"}));
   EXPECT_GE(adapter.submit(*input), 0);
   return ref;
+}
+
+sdk::CancelRequest cancel_request_for(tc::OrderBinding& binding, const std::string& ref,
+                                      const std::string& instrument) {
+  sdk::CancelRequest cancel;
+  cancel.order_ref = ref;
+  cancel.exchange_id = "SHFE";
+  cancel.instrument = instrument;
+  const auto entry = binding.find_by_ref(ref);
+  if (entry) {
+    cancel.order_sys_id = entry->order_sys_id;
+    cancel.front_id = entry->front_id;
+    cancel.session_id = entry->session_id;
+  }
+  return cancel;
 }
 
 }  // namespace
@@ -483,4 +499,166 @@ TEST(TradeCtpSdkSession, PartialFillThenTradePricesAverage) {
   EXPECT_EQ(order.avg_fill_price.raw(), 3500 * kScale)
       << "先零价 AckFill、再 OnRtnTrade 时均价不能是 0";
   qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpSdkSession, AccountRefreshAfterFill) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_auto_fill(true);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderConfig cfg = config();
+  cfg.account_refresh_ms = 0;  // 只靠事件触发，不许周期刷新替它兜底
+  cfg.account_refresh_throttle_ms = 20;
+  sdk::TraderSdkAdapter adapter{cfg, binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  ASSERT_GE(adapter.query_account(), 0);
+  ASSERT_GE(adapter.query_positions(), 0);
+  ASSERT_TRUE(adapter.wait_queries_done(3000));
+  const auto before = adapter.account_snapshot();
+  ASSERT_TRUE(before.valid());
+  EXPECT_EQ(before.available_raw, 800000 * kScale);
+
+  const std::string ref = std::to_string(adapter.max_order_ref() + 1);
+  input_for(binding, adapter, ref, 2);
+  ASSERT_TRUE(rec.wait([&] {
+    const auto snap = adapter.account_snapshot();
+    return snap.valid() && snap.available_raw == 798000 * kScale;
+  })) << "成交后事件刷新没有回柜台读新的可用资金";
+
+  const auto after = adapter.account_snapshot();
+  const auto pos = after.positions.find("rb2610");
+  ASSERT_NE(pos, after.positions.end());
+  EXPECT_EQ(pos->second, 4) << "成交 2 手后持仓应从基准 2 手变成 4 手";
+
+  qft::domain::risk_gate::RiskRequest risk;
+  risk.live = true;
+  risk.client_id = ClientOrderId{"next-order"};
+  risk.instrument = qft::domain::InstrumentId{1};
+  risk.side = Side::Buy;
+  risk.offset = Offset::Open;
+  risk.type = qft::domain::OrderType::Limit;
+  risk.qty = Qty{1};
+  risk.qty_multiplier = 10;
+  risk.price = Price{Decimal::from_raw(3500 * kScale)};
+
+  qft::domain::risk_gate::AccountSnapshot account;
+  account.equity = qft::domain::Money{Decimal::from_raw(after.equity_raw)};
+  account.available = qft::domain::Money{Decimal::from_raw(after.available_raw)};
+  account.margin_used = qft::domain::Money{Decimal::from_raw(after.margin_used_raw)};
+  account.last_price = Price{Decimal::from_raw(3500 * kScale)};
+  account.live_trading_enabled = true;
+  for (const auto& [ins, qty] : after.positions) {
+    if (ins == "rb2610") account.positions[risk.instrument] = Qty{qty};
+  }
+  qft::domain::risk_gate::RiskLimits limits;
+  limits.max_position_qty = Qty{3};
+  const auto decision = qft::domain::risk_gate::check(risk, account, limits);
+  const auto* reject = qft::domain::risk_gate::rejected(decision);
+  ASSERT_NE(reject, nullptr) << "刷新后持仓 4 手，超限单必须被拒";
+  EXPECT_EQ(reject->rule, qft::domain::risk_gate::RiskRule::PositionLimitExceeded);
+  qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpSdkSession, AccountRefreshFailureMarksSnapshotInvalid) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_auto_fill(true);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderConfig cfg = config();
+  cfg.account_refresh_throttle_ms = 20;
+  sdk::TraderSdkAdapter adapter{cfg, binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  ASSERT_GE(adapter.query_account(), 0);
+  ASSERT_GE(adapter.query_positions(), 0);
+  ASSERT_TRUE(adapter.wait_queries_done(3000));
+  ASSERT_TRUE(adapter.account_snapshot().valid());
+
+  qft::ctp_stub::set_account_query_fail(true);
+  const std::string ref = std::to_string(adapter.max_order_ref() + 1);
+  input_for(binding, adapter, ref, 2);
+  ASSERT_TRUE(rec.wait([&] { return !adapter.account_snapshot().valid(); }))
+      << "成交触发的刷新失败必须把快照标为无效，风控才能拒单";
+  EXPECT_NE(adapter.account_snapshot().account_error, 0);
+  EXPECT_EQ(adapter.account_snapshot().positions_valid, true)
+      << "资金查询失败不应误伤持仓查询结果";
+  qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpSdkSession, CancelRetrySucceedsAfterTimeout) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_cancel_delay_ms(60);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+  const std::string ref = std::to_string(adapter.max_order_ref() + 1);
+  input_for(binding, adapter, ref);
+  ASSERT_TRUE(rec.wait([&] { return !rec.reports.empty(); }));
+  const auto cancel = cancel_request_for(binding, ref, "rb2610");
+
+  ASSERT_GE(adapter.cancel(cancel), 0);
+  EXPECT_EQ(adapter.wait_cancel_ack(20), sdk::CancelAckResult::Timeout)
+      << "柜台延迟应答时不能把超时误判为成功";
+  ASSERT_GE(adapter.cancel(cancel), 0);
+  EXPECT_EQ(adapter.wait_cancel_ack(500), sdk::CancelAckResult::Accepted);
+  EXPECT_EQ(qft::ctp_stub::cancel_attempt_count(), 2);
+  qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpSdkSession, CancelRejectIsReportedAndCanBeRetried) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_cancel_reject(1505);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+  const std::string ref = std::to_string(adapter.max_order_ref() + 1);
+  input_for(binding, adapter, ref);
+  ASSERT_TRUE(rec.wait([&] { return !rec.reports.empty(); }));
+  const auto cancel = cancel_request_for(binding, ref, "rb2610");
+
+  ASSERT_GE(adapter.cancel(cancel), 0);
+  EXPECT_EQ(adapter.wait_cancel_ack(500), sdk::CancelAckResult::Rejected);
+  ASSERT_GE(adapter.cancel(cancel), 0);
+  EXPECT_EQ(adapter.wait_cancel_ack(500), sdk::CancelAckResult::Rejected);
+  EXPECT_EQ(adapter.cancel_rejects(), 2U);
+  EXPECT_EQ(qft::ctp_stub::cancel_attempt_count(), 2);
+  qft::ctp_stub::reset();
+}
+
+TEST(TradeCtpTranslator, SeenOrderReportsAreBounded) {
+  qft::ctp_stub::reset();
+  tc::OrderBinding binding;
+  tc::ReportTranslator translator{binding};
+  const std::string first_ref = "900000";
+  ASSERT_TRUE(binding.bind(first_ref, 1, ClientOrderId{"bounded"}));
+  tc::CtpOrderField first{};
+  first.order_ref = first_ref;
+  first.order_status = tc::ctp_const::kNoTradeQueueing;
+  first.order_submit_status = tc::ctp_const::kAccepted;
+  ASSERT_TRUE(translator.translate_order(first).has_value());
+  EXPECT_FALSE(translator.translate_order(first).has_value())
+      << "窗口内的重复状态回显必须被去重";
+
+  for (int i = 0; i < 4098; ++i) {
+    const std::string ref = std::to_string(910000 + i);
+    ASSERT_TRUE(binding.bind(ref, static_cast<qft::domain::OrderId>(i + 2),
+                             ClientOrderId{"bounded-filler"}));
+    tc::CtpOrderField field{};
+    field.order_ref = ref;
+    field.order_status = tc::ctp_const::kNoTradeQueueing;
+    field.order_submit_status = tc::ctp_const::kAccepted;
+    ASSERT_TRUE(translator.translate_order(field).has_value());
+  }
+  EXPECT_TRUE(translator.translate_order(first).has_value())
+      << "超出 4096 条后最老键应被淘汰，不能让去重集合无界增长";
+}
+
+TEST(TradeCtpTranslator, ExpiredCannotCoexistWithOpenCounterStatus) {
+  EXPECT_TRUE(tc::is_open_order_status(tc::ctp_const::kNoTradeQueueing));
+  EXPECT_TRUE(tc::is_open_order_status(tc::ctp_const::kPartTradedQueueing));
+  EXPECT_FALSE(tc::is_open_order_status(tc::ctp_const::kAllTraded));
+  EXPECT_FALSE(tc::is_open_order_status(tc::ctp_const::kCanceled));
 }

@@ -38,6 +38,15 @@ std::optional<BindingEntry> OrderBinding::find_by_ref(std::string_view order_ref
   return it->second;  // 快照副本：调用方不能拿着指针跨线程读
 }
 
+std::optional<BindingEntry> OrderBinding::find_by_local(qft::domain::OrderId local_id) const {
+  std::lock_guard<std::mutex> lock(mu_);
+  for (const auto& [ref, entry] : entries_) {
+    (void)ref;
+    if (entry.local_id == local_id) return entry;
+  }
+  return std::nullopt;
+}
+
 std::optional<BindingEntry> OrderBinding::find_by_sys_id(std::string_view order_sys_id) const {
   if (order_sys_id.empty()) return std::nullopt;
   std::lock_guard<std::mutex> lock(mu_);

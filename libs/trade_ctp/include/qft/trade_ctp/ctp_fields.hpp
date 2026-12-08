@@ -153,6 +153,14 @@ using ctp_const::kTouched;
 using ctp_const::kUnknown;
 }  // namespace order_status
 
+// 查询对账用：这些状态都表示柜台仍有活单；本地 Expired 时不能与之共存。
+[[nodiscard]] inline bool is_open_order_status(std::string_view status) noexcept {
+  return status == ctp_const::kPartTradedQueueing ||
+         status == ctp_const::kPartTradedNotQueueing ||
+         status == ctp_const::kNoTradeQueueing || status == ctp_const::kNoTradeNotQueueing ||
+         status == ctp_const::kNotTouched || status == ctp_const::kTouched;
+}
+
 namespace submit_status {
 using ctp_const::kAccepted;
 using ctp_const::kCancelRejected;

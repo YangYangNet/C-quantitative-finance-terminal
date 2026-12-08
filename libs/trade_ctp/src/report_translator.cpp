@@ -14,6 +14,8 @@ namespace {
 
 using qft::domain::OrderEventData;
 
+constexpr std::size_t kMaxSeenOrderReports = 4096;
+
 bool is_rejected(const CtpOrderField& field) noexcept {
   // 官方 OrderSubmitStatus：'4' 报单拒、'5' 撤单拒、'6' 改单拒。
   // 上一版把 '2'(ModifySubmitted) 写成 InsertRejected，真拒单 '4' 识别不到。
@@ -124,6 +126,11 @@ std::optional<OrderEventData> ReportTranslator::translate_trade(const CtpTradeFi
 std::optional<OrderEventData> ReportTranslator::translate_order(const CtpOrderField& field) {
   const std::string key = order_report_key(field);
   if (!seen_order_reports_.insert(key).second) return std::nullopt;
+  if (seen_order_reports_.size() > kMaxSeenOrderReports) {
+    seen_order_reports_.erase(seen_order_report_keys_.front());
+    seen_order_report_keys_.pop_front();
+  }
+  seen_order_report_keys_.push_back(key);
 
   // 柜台拒单是权威信号，优先于状态字段；reason 带 status_msg 入审计表。
   if (is_rejected(field)) {
