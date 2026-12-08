@@ -109,9 +109,9 @@ audit = true
 
 ```powershell
 # 构建
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
+cmake --preset release
+cmake --build --preset release
+ctest --preset release
 
 # 数据
 qft-cli import csv --file bars.csv --tf 1m --symbol rb2601 --exchange SHFE

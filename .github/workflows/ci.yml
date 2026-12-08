@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    # feat/** 也跑一遍：debug-ctp 桩任务需要在合 main 之前就能验证，
+    # feat/** 也跑一遍：release-ctp 桩任务需要在合 main 之前就能验证，
     # 否则协议/桩改动只有 PR 或合并后才进 CI，发现问题太晚。
     branches: [main, 'feat/**']
   pull_request:
@@ -115,13 +115,13 @@ jobs:
         with:
           arch: x64
 
-      - name: Configure / Build / Test (debug)
+      - name: Configure / Build / Test (release)
         shell: pwsh
         run: |
-          cmake --preset debug "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
+          cmake --preset release "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
           if ($LASTEXITCODE -ne 0) {
             # 把关键错误行以 ::error:: 输出到 annotation，便于在无日志下载权限时诊断。
-            $log = 'build/debug/vcpkg-manifest-install.log'
+            $log = 'build/release/vcpkg-manifest-install.log'
             if (Test-Path $log) {
               Get-Content $log | Where-Object {
                 $_ -match 'error|Error|failed|Failed|CMake Error|not found|suitable version|Could not'
@@ -129,24 +129,25 @@ jobs:
             }
             throw 'configure failed'
           }
-          cmake --build --preset debug
+          cmake --build --preset release
           if ($LASTEXITCODE -ne 0) { throw 'build failed' }
-          ctest --preset debug --output-on-failure
+          ctest --preset release --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw 'test failed' }
 
       - name: Smoke test qft-cli
         shell: pwsh
         run: |
-          & ./build/debug/apps/cli/qft-cli.exe --version
+          & ./build/release/apps/cli/qft-cli.exe --version
           if ($LASTEXITCODE -ne 0) { throw 'qft-cli --version failed' }
 
       # 部署后的 exe 必须能独立运行：清空 PATH 后经本地假 WS 收数，
       # 同时断言 tls 插件已随 DLL 一起部署（漏拷时 wss 会静默失败）。
       - name: Smoke test deployed qft-live
         shell: pwsh
-        run: ./scripts/smoke_live.ps1 -Exe ./build/debug/apps/live/qft-live.exe -DurationSec 4
+        run: ./scripts/smoke_live.ps1 -Exe ./build/release/apps/live/qft-live.exe -DurationSec 4
 
       # 无 Qt 链路：保证 core + cli + 测试在不装 Qt 的机器上也能构建。
+      # core-only 继承 release，与主任务同一配置（ADR-035：只编 Release）。
       - name: Configure / Build / Test (core-only, no Qt)
         shell: pwsh
         run: |
@@ -160,12 +161,12 @@ jobs:
 
       # 交易 SDK 之前完全没进 CI：用仓库内桩头/桩库编译会话层与 --feed ctp，
       # 覆盖认证链、断线重登录、撤单/查单和端到端审计闭环（桩≠实盘联调）。
-      - name: Configure / Build / Test (debug-ctp, stub trader SDK)
+      - name: Configure / Build / Test (release-ctp, stub trader SDK)
         shell: pwsh
         run: |
-          cmake --preset debug-ctp "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
-          if ($LASTEXITCODE -ne 0) { throw 'debug-ctp configure failed' }
-          cmake --build --preset debug-ctp
-          if ($LASTEXITCODE -ne 0) { throw 'debug-ctp build failed' }
-          ctest --preset debug-ctp --output-on-failure
-          if ($LASTEXITCODE -ne 0) { throw 'debug-ctp test failed' }
+          cmake --preset release-ctp "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'release-ctp configure failed' }
+          cmake --build --preset release-ctp
+          if ($LASTEXITCODE -ne 0) { throw 'release-ctp build failed' }
+          ctest --preset release-ctp --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'release-ctp test failed' }

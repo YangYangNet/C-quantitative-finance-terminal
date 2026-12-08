@@ -21,7 +21,7 @@
 | 柜台错误 | 含义 | 处理 |
 |---|---|---|
 | `CTP:用户不活跃` | InvestorID 不对/未激活 | 确认用的是 6 位投资者代码，不是手机号 |
-| `CTP:不合法的登录` | 交易密码不对 | 走 §3 重置密码 |
+| `CTP:不合法的登录` | CTP 密码不对，或账号状态/环境不匹配；SimNow 没有单独下发的隐藏「交易密码」 | 确认注册/重置后的密码与目标环境一致，必要时走 §3 重置；不要连续盲试 |
 | `CTP:结算结果未确认` | 结算单未确认 | 确认 `ReqSettlementInfoConfirm` 已成功；会话状态应到 `Ready` |
 | `ActionFlag 必须是删除('0')` | 撤单常量写反 | `'3'` 是改单；见 `ctp_fields.hpp::ctp_const` |
 
@@ -74,25 +74,34 @@ https://www.simnow.com.cn/static/resetPWDPage.action
 （`https://www.simnow.com.cn/download/KQ_V3_Option.zip`）登录后在客户端里改密。
 快期热线 400-820-7951。
 
-## 4. 构建：SDK 与两个 preset
+## 4. 构建：只编 Release，三个 preset
+
+本项目**只编 Release**（ADR-035）：`/WX` 写在顶层 `add_compile_options`，与配置无关，
+Release 同样对告警致命；仓库里没有运行期 `assert()`，Release 与 Debug 的行为差异只剩
+优化器。`debug` / `debug-ctp` preset 保留，仅供偶发复现，不进 CI、不做验收。
 
 真实 SDK 放 `D:/Tools/ctp-sdk-6.7.11`：
 `lib/thosttraderapi_se.lib`、`bin/thosttraderapi_se.dll`、`include/*.h`。
 下载源 `http://www.openctp.cn/download/CTPAPI/CTP/ctp_6.7.11.zip`；
 包内 `ThostFtdcUserApiDataType.h` 必须与本机金标 SHA-256 一致（6.7.11 官方头）。
 
-| preset | SDK | 用途 | 实测 |
+| preset | SDK | 用途 | 本机实测（2026-12-08） |
 |---|---|---|---|
-| `debug` | OFF | 领域/存储/回测，交付验收 | 184/184 |
-| `debug-ctp` | 仓库内严格桩 | CI 与离线闭环，官方头 golden 对拍 | 200/200 |
-| `debug-ctp-real` | 本机真 SDK | SimNow 联调；DLL 已 post-build 部署 | 185/185 |
+| `release` | OFF | 领域/存储/回测/桌面，交付验收 | 185 项 0 失败（1 项跳过） |
+| `release-ctp` | 仓库内严格桩 | 交易线桩 + 官方头 golden 对拍 | 216 项 0 失败（1 项跳过） |
+| `release-ctp-real` | 本机真 SDK | SimNow 联调；DLL 已 post-build 部署 | 185 项 0 失败（1 项跳过） |
 
-`debug-ctp-real` 路径走环境变量，不写死进仓库：
+CI 没有厂商头（`QFT_CTP_HEADER_DIR` 未设），因此 CI 的 `release` / `release-ctp`
+分别是 184 / 215 项——少的正是那一项厂商头 golden 对拍，属环境差异，不是门禁缺失。
+
+脚本自动探测厂商头目录（`D:/Tools/ctp-sdk-6.7.11/include`）并通过 preset 传给
+CMake，两条链的协议对拍口径因此一致；此前它只靠 CMakeCache 残留值生效，会出现
+"某个构建目录少一项 golden"的口径漂移。
 
 ```powershell
-$env:QFT_CTP_SDK_ROOT='D:/Tools/ctp-sdk-6.7.11'
-$env:QFT_CTP_HEADER_DIR='D:/Tools/ctp-sdk-6.7.11/include'
-& scripts/dev-build.ps1 -Preset debug-ctp-real
+& scripts/dev-build.ps1 -Preset release          # 主链
+& scripts/dev-build.ps1 -Preset release-ctp      # 交易线桩
+& scripts/dev-build.ps1 -Preset release-ctp-real # 真 SDK（需 QFT_CTP_SDK_ROOT）
 ```
 
 真 SDK 构建不包含桩专用测试（`tests/test_trade_ctp_sdk.cpp` 只在 `QFT_CTP_SDK_STUB=ON` 时编译）。
@@ -105,18 +114,26 @@ ctp 模式的 `equity / available / margin_used / positions` **一律来自柜�
 `--equity/--available` 仅 sim 模式可用，ctp 模式传了直接退出码 2。
 
 `--last-price` 仍需显式提供：CTP 交易 API 没有「最新价」回报字段（那是行情侧职责），
-不提供则拒单，不用委托价冒充。
+不提供则拒单，不用委托价冒充。`--price` 与 `--last-price` 都走 `Decimal::parse`
+的 1e-8 定点解析，支持 `3100.5`；CLI 与领域层对同一字符串必须得到同一个 raw 值。
 
 持仓映射：SDK 返回交易所合约代码，CLI 只把与 `--instrument` 相同的那个映射进内部
 InstrumentId，避免把别的品种当成当前标的持仓。
+
+`--exchange` 必填，不能默认 SHFE：rb 是 SHFE、i 是 DCE、IF 是 CFFEX，猜错会被柜台拒单。
+SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷新标志，CLI 的 OMS hook
+是显式补充；工作线程 200ms 合并节流。刷新失败仍按"快照无效就拒单"处理，不回退到旧值。
+`--cancel-timeout-ms` 默认 3000，撤单最多发 3 次（初次 + 2 次重试），仍未确认则在
+退出摘要里记 `cancel_unconfirmed`。同一个撤销请求的 `OnRspOrderAction` 错误与
+`OnErrRtnOrderAction` 只计一次 `cancel_rejects`，重试的新 request_id 才另计一次。
 
 ## 6. 四步验收：一条命令
 
 ```powershell
 & scripts/simnow_smoke.ps1 `
-    -Exe build/debug-ctp-real/apps/live/qft-trade.exe `
+    -Exe build/release-ctp-real/apps/live/qft-trade.exe `
     -Investor 283483 -Password '<交易密码>' `
-    -Front tcp://182.254.243.31:40001
+    -Exchange SHFE -Front tcp://182.254.243.31:40001
 ```
 
 脚本步骤与判定：
@@ -130,7 +147,7 @@ InstrumentId，避免把别的品种当成当前标的持仓。
 先用桩验证脚本本身（不联网、不需账号）：
 
 ```powershell
-& scripts/simnow_smoke.ps1 -Stub -Exe build/debug-ctp/apps/live/qft-trade.exe
+& scripts/simnow_smoke.ps1 -Stub -Exe build/release-ctp/apps/live/qft-trade.exe
 ```
 
 桩的 `MaxOrderRef` 固定，第 4 步递增断言在桩模式自动跳过——**这条只能由真实 SimNow 证明**。
@@ -139,7 +156,7 @@ InstrumentId，避免把别的品种当成当前标的持仓。
 
 合并 main / 打 `v0.5-ctp` 与 `v0.5-trade` 两个 tag 的放行条件（三条全满足）：
 
-1. CI 绿（含 `debug-ctp` 桩步骤与官方头 golden 对拍）；
+1. CI 绿（含 `release-ctp` 桩步骤与官方头 golden 对拍）；
 2. 四步联调全过；
 3. 风控接真实账户快照（已实现并经桩验证）。
 

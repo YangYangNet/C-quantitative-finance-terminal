@@ -346,7 +346,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   (void)argc;
   (void)argv;
   (void)db_path;
-  std::cerr << "--feed ctp 需要 QFT_BUILD_TRADE_CTP_SDK=ON（本机 SDK 或 debug-ctp 桩 preset）；"
+  std::cerr << "--feed ctp 需要 QFT_BUILD_TRADE_CTP_SDK=ON（本机 SDK 或 release-ctp 桩 preset）；"
                "当前未启用。真实 SimNow 联调尚未完成。\n";
   return 2;
 #else

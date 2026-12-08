@@ -12,11 +12,11 @@
   Step 4: 连续两次新 DB 开仓，检查 OrderRef 继续递增（跨 session 单调）。
 
 .EXAMPLE
-  .\scripts\simnow_smoke.ps1 -Exe build\debug-ctp-real\apps\live\qft-trade.exe `
+  .\scripts\simnow_smoke.ps1 -Exe build\release-ctp-real\apps\live\qft-trade.exe `
       -Investor 283483 -Password '<交易密码>' -Front tcp://182.254.243.31:40001
 
 .EXAMPLE
-  .\scripts\simnow_smoke.ps1 -Stub -Exe build\debug-ctp\apps\live\qft-trade.exe
+  .\scripts\simnow_smoke.ps1 -Stub -Exe build\release-ctp\apps\live\qft-trade.exe
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Exe,

@@ -93,12 +93,15 @@ qfterm/
 日常：
 
 ```powershell
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
+cmake --preset release
+cmake --build --preset release
+ctest --preset release
 ```
 
-交易 SDK（可选）单独用 `debug-ctp` preset：`QFT_BUILD_TRADE_CTP_SDK=ON` +
+本项目只编 Release（ADR-035）：Debug 不是验收基线，`/WX` 是全局
+`add_compile_options`，Release 同样对告警致命。
+
+交易 SDK（可选）单独用 `release-ctp` preset：`QFT_BUILD_TRADE_CTP_SDK=ON` +
 `QFT_CTP_SDK_STUB=ON`，用仓库内桩头/桩库把会话层与 `qft-trade --feed ctp` 编进 CI。
 桩不是厂商 SDK，桩测试通过不等于实盘联调通过。
 若本机有 CTP 6.7.11 官方头，可在配置时设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）

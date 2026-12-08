@@ -17,7 +17,9 @@ $ProjectDir = Split-Path -Parent $PSScriptRoot
 $VsInstall = if ($env:VSINSTALLDIR) { $env:VSINSTALLDIR } else { 'D:\Visual Studio\Visual Studio 2022\Community' }
 
 foreach ($name in @('https_proxy', 'http_proxy', 'no_proxy')) {
-    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+    # 只删确实存在的变量：重复删除已被清掉的同名变量会触发删除守卫的
+    # fail-closed，把整条命令的退出码污染掉。
+    if (Test-Path "Env:$name") { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
 }
 
 function Initialize-MsvcEnvironment {
@@ -76,6 +78,11 @@ Write-Host '==> 初始化 MSVC x64 环境' -ForegroundColor Cyan
 Initialize-MsvcEnvironment
 
 if ($env:QFT_QT_ROOT)    { $env:QT_ROOT    = $env:QFT_QT_ROOT }    else { $env:QT_ROOT    = 'D:/Qt/6.12.1/msvc2022_64' }
+# 厂商 CTP 头目录：与 dev-build.ps1 保持同一探测逻辑，否则同一个 preset 在
+# 两个入口会编出不同数量的测试（多/少一个厂商头 golden 对拍），口径漂移。
+if (-not $env:QFT_CTP_HEADER_DIR -and (Test-Path 'D:/Tools/ctp-sdk-6.7.11/include')) {
+    $env:QFT_CTP_HEADER_DIR = 'D:/Tools/ctp-sdk-6.7.11/include'
+}
 # DuckDB 必须来自同一套 vcpkg（Debug/Release 双份）。本机那套在 D:/Tools/vcpkg，
 # baseline 与 vcpkg.json 一致；旧的 D:/Visual Studio/vcpkg 只有部分依赖、不含 duckdb。
 if ($env:QFT_VCPKG_ROOT) { $env:VCPKG_ROOT = $env:QFT_VCPKG_ROOT } else { $env:VCPKG_ROOT = 'D:/Tools/vcpkg' }
@@ -105,11 +112,11 @@ if (-not $env:INCLUDE -or -not $env:LIB) { throw 'MSVC 环境初始化失败：I
 
 Set-Location $ProjectDir
 
-Invoke-Step 'cmake --preset debug' { cmake --preset debug @extraConfigureArgs }
-Invoke-Step 'cmake --build --preset debug' { cmake --build --preset debug }
-Invoke-Step 'ctest --preset debug' { ctest --preset debug }
+Invoke-Step 'cmake --preset release' { cmake --preset release @extraConfigureArgs }
+Invoke-Step 'cmake --build --preset release' { cmake --build --preset release }
+Invoke-Step 'ctest --preset release' { ctest --preset release }
 
-$exe = Join-Path $ProjectDir 'build\debug\apps\desktop\qfterm.exe'
+$exe = Join-Path $ProjectDir 'build\release\apps\desktop\qfterm.exe'
 if (-not (Test-Path $exe)) { throw "找不到 $exe" }
 Write-Host "`n==> 启动 $exe" -ForegroundColor Cyan
 $proc = Start-Process -FilePath $exe -PassThru
@@ -124,12 +131,12 @@ $main = Join-Path $ProjectDir 'apps\desktop\main.cpp'
 # 那不是稳态增量构建。显式递增 mtime，避免 NTFS 时间分辨率导致 Ninja 看不到变化。
 $item = Get-Item $main
 $item.LastWriteTime = $item.LastWriteTime.AddSeconds(1)
-cmake --build --preset debug | Out-Null
+cmake --build --preset release | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "预热构建失败（exit $LASTEXITCODE）" }
 $item = Get-Item $main
 $item.LastWriteTime = $item.LastWriteTime.AddSeconds(1)
 $sw = [Diagnostics.Stopwatch]::StartNew()
-cmake --build --preset debug | Out-Null
+cmake --build --preset release | Out-Null
 $sw.Stop()
 if ($LASTEXITCODE -ne 0) { throw "增量构建失败（exit $LASTEXITCODE）" }
 $secs = $sw.Elapsed.TotalSeconds

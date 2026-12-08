@@ -1,12 +1,15 @@
-<#
+﻿<#
 .SYNOPSIS
     Dev loop: init MSVC x64 env -> build -> test (optional) -> run optional exe.
 
+    默认走 Release：本项目只编 Release（ADR-035），Debug 不再是验收基线。
+    /WX 是全局 add_compile_options，Release 同样对告警致命。
+
     powershell -ExecutionPolicy Bypass -File scripts\dev-build.ps1 `
-        -Preset debug [-Configure] [-NoTest] [-Run 'apps\desktop\qfterm.exe' -RunArgs '--bench-paging']
+        [-Preset release] [-Configure] [-NoTest] [-Run 'apps\desktop\qfterm.exe' -RunArgs '--bench-paging']
 #>
 param(
-    [string]$Preset = 'debug',
+    [string]$Preset = 'release',
     [switch]$Configure,
     [switch]$UseManifest,
     [switch]$NoTest,
@@ -20,7 +23,9 @@ $ProjectDir = Split-Path -Parent $PSScriptRoot
 $VsInstall = if ($env:VSINSTALLDIR) { $env:VSINSTALLDIR } else { 'D:\Visual Studio\Visual Studio 2022\Community' }
 
 foreach ($name in @('https_proxy', 'http_proxy', 'no_proxy')) {
-    Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+    # 只删确实存在的变量：重复删除已被清掉的同名变量会触发删除守卫的
+    # fail-closed，把整条命令的退出码污染掉。
+    if (Test-Path "Env:$name") { Remove-Item "Env:$name" -ErrorAction SilentlyContinue }
 }
 
 if (-not $env:VCToolsInstallDir) {
@@ -53,6 +58,17 @@ $env:PATH = "$tools\bin\Hostx64\x64;$sdk\bin\$ver\x64;$env:PATH"
 if (Test-Path 'D:/Tools/Ninja/ninja.exe') { $env:PATH = 'D:\Tools\Ninja;' + $env:PATH }
 $env:VCPKG_ROOT = 'D:/Tools/vcpkg'
 $env:QT_ROOT = 'D:/Qt/6.12.1/msvc2022_64'
+# 厂商 CTP 头目录：存在就把协议常量逐条对拍厂商 6.7.11 头（golden 用例）。
+# 之前它只靠 CMakeCache 里的残留值生效，导致新建的构建目录悄悄少一道门禁；
+# 现在由 preset 显式声明 + 这里自动探测，两条链口径一致。
+if (-not $env:QFT_CTP_HEADER_DIR -and (Test-Path 'D:/Tools/ctp-sdk-6.7.11/include')) {
+    $env:QFT_CTP_HEADER_DIR = 'D:/Tools/ctp-sdk-6.7.11/include'
+}
+# 厂商交易 SDK 根目录：import lib 与 DLL 都在才认为真 SDK 链可构建
+# （release-ctp-real 需要它；缺 lib 时不要让 CMake 去链一个空路径）。
+if (-not $env:QFT_CTP_SDK_ROOT -and (Test-Path 'D:/Tools/ctp-sdk-6.7.11/lib/thosttraderapi_se.lib')) {
+    $env:QFT_CTP_SDK_ROOT = 'D:/Tools/ctp-sdk-6.7.11'
+}
 
 Set-Location $ProjectDir
 # 已按 manifest 模式配置过的 build 目录不能中途改回离线模式（vcpkg 会报错），

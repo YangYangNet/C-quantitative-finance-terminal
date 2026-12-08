@@ -621,6 +621,16 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-035：验收基线收敛到只编 Release
+
+**背景**：本项目此前以 `debug` preset 作为唯一验收基线（`scripts/dev-build.ps1 -Preset debug`），理由是曾用 release preset 顶替而漏掉 `/WX` 的 C4702 不可达代码告警；`debug-ctp` 随之成为交易线的唯一桩测试入口。同时每轮验收要跑 Debug + Debug-ctp 两套全量构建与 ctest。实际使用者不参与本地调试，全部测试与验收由维护方负责，Debug 已经不是交付配置，继续把 Debug 当基线等于为不发布的配置支付双倍验证成本。
+
+**决策**：只编 Release，验收命令统一为 `scripts/dev-build.ps1 -Preset release` 与 `-Preset release-ctp`。依据有三条，均已逐项核对而非默认成立：① `/W4 /permissive- /utf-8 /WX` 写在顶层 `CMakeLists.txt` 的全局 `add_compile_options`，与 `CMAKE_BUILD_TYPE` 无关，Release 同样对告警致命，C4702 类漏检不会重现；② 全仓库没有运行期 `assert()`（只有 `static_assert`，编译期常量，不受 `NDEBUG` 影响），也没有 `#ifdef _DEBUG` 分支（仅有一个运行期环境变量 `QFT_LIVE_DEBUG`），Release 与 Debug 的行为差异只剩优化器；③ DuckDB 的 `/MD`↔`/MDd` ABI 守卫在 Release 下天然匹配官方预编译 DLL，不再需要为 Debug 单独准备一套依赖。配套改动：新增 `release-ctp`（仓库内桩）与 `release-ctp-real`（本机厂商 SDK）preset；`core-only` 改继承 `release`；`scripts/dev-build.ps1` 默认 preset 改为 `release`；`scripts/verify-m0.ps1` 与 `.github/workflows/ci.yml` 同步切到 `release` / `core-only` / `release-ctp`；`debug` 与 `debug-ctp` preset 保留，仅供偶发的 Debug 复现，不再是验收基线。文档与 README 中的"实测"数字必须用 Release 实测重填，不得沿用 Debug 的旧值。
+
+**后果**：CI 与本地只验证实际交付的配置，验收耗时下降，且不再有"Debug 能编、Release 编不过"这类只在发布前才暴露的差异。代价是 Debug 配置不再被持续编译，Debug 专属的编译器/运行库差异（例如迭代器调试级别相关问题）不会被自动发现；若将来需要对照排查，显式指定 `-Preset debug` / `-Preset debug-ctp` 仍可复现。验收口径同时由"Debug 全绿"改为"Release 全绿"，README、runbook、CI 步骤名与 preset 表中的测试数均以 Release 实测为准。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -659,6 +669,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 032 | 交易会话完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp` | Accepted |
 | 033 | 协议常量对官方头交叉校验，严格桩抓协议错，未定价成交量与线程安全 | Accepted |
 | 034 | 定价进度改为显式单调量，回放旧成交不重算均价 | Accepted |
+| 035 | 验收基线收敛到只编 Release | Accepted |
 
 ---
 
