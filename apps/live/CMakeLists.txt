@@ -1,10 +1,13 @@
 set(CMAKE_AUTOMOC ON)
 
-add_executable(qft_live main.cpp)
+add_executable(qft_live main.cpp ctp_main.cpp)
 set_target_properties(qft_live PROPERTIES OUTPUT_NAME qft-live)
 # CLI 自己用 QCoreApplication/QTimer，Qt 头文件路径要显式声明。
-target_link_libraries(qft_live PRIVATE qft_market_ws qft_market qft_core qft_storage Qt6::Core
-                      Qt6::Network)
+target_link_libraries(qft_live PRIVATE qft_market_ws qft_market qft_market_ctp qft_core
+                      qft_storage Qt6::Core Qt6::Network)
+if(TARGET qft_market_ctp_sdk)
+    target_link_libraries(qft_live PRIVATE qft_market_ctp_sdk)
+endif()
 
 # DLL 放到 exe 旁边，避免启动时找不到 DuckDB / Qt Network。
 if(WIN32 AND TARGET duckdb)

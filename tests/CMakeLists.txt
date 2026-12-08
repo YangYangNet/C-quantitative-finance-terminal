@@ -76,6 +76,14 @@ add_executable(qft_kline_crossflow_tests test_kline_crossflow.cpp)
 target_link_libraries(qft_kline_crossflow_tests PRIVATE qft_market GTest::gtest GTest::gtest_main)
 gtest_discover_tests(qft_kline_crossflow_tests)
 
+# CTP 采集层离线测试：假适配器驱动回调，不需要厂商 SDK 或真实柜台。
+if(TARGET qft_market_ctp)
+    add_executable(qft_market_ctp_tests test_market_ctp.cpp)
+    target_link_libraries(qft_market_ctp_tests PRIVATE qft_market_ctp GTest::gtest
+                          GTest::gtest_main)
+    gtest_discover_tests(qft_market_ctp_tests)
+endif()
+
 # 需要 Qt 的重连测试单独成目标；core-only 预设不会构建它。
 if(TARGET qft_market_ws)
     add_executable(qft_market_reconnect_tests test_market_reconnect.cpp)

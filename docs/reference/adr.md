@@ -450,6 +450,15 @@ TCP 半开静默约 17 分钟没有数据，`socketError`/`disconnected` 均不�
 跨市场混用数据仍不成立。桌面面板仍用 bookTicker 中点做展示，不能与写湖的
 kline bar 混为一谈。
 
+**turnover 口径（M5 必读）**：`BarRow.turnover` 在两个数据源里语义不同——
+Binance kline 写入的是 `q`（quote volume，计价币数量，如 BTCUSDT 的 USDT），
+CTP 写入的是人民币元成交额：真实行情 API 用
+`ΔCThostFtdcDepthMarketDataField::Turnover`（当日累计成交额差分），
+只有老柜台/桩头没有该字段时才回退到 `LastPrice × VolumeMultiple × ΔVolume`。
+真实 `CThostFtdcMdApi` 没有 `ReqQryInstrument`，不能靠行情会话查合约乘数。
+两者不可直接比较、相加或混用；做资金曲线、滑点/冲击成本统计前必须先按
+合约乘数和计价币统一到同一单位，否则跨市场结果对不上。
+
 ---
 
 ## ADR-024：用双流交叉验证替代往返测试作为实时数据对账
