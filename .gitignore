@@ -60,6 +60,8 @@ CMakeUserPresets.json
 *.log
 # 收口证据日志需要入库，避免以后重复跑长测
 !logs/m4-close-900.log
+# 交易日日报/对账产物是运行结果，不是文档：日报进 SQLite 与 logs/，不入库
+logs/*.md
 *.bak
 *.swp
 
