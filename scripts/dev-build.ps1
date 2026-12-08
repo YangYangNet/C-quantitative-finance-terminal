@@ -71,12 +71,17 @@ if (-not $env:QFT_CTP_SDK_ROOT -and (Test-Path 'D:/Tools/ctp-sdk-6.7.11/lib/thos
 }
 
 Set-Location $ProjectDir
-# 已按 manifest 模式配置过的 build 目录不能中途改回离线模式（vcpkg 会报错），
-# 复用这类目录时显式传 -UseManifest。
+# vcpkg 用共享的 installed 目录（与 CI 一致）：经典模式会把包装进各自的
+# build/<preset>/vcpkg_installed，各目录的包集合会随时间漂移——本机就出现过
+# build/core-only 目录缺 sqlite3/duckdb（合并后新增的测试要链接它们），
+# 于是"昨天能配的今天配不了"，且报错信息指向 vcpkg 内部看不出缺哪个包。
 $extra = @()
 if (-not $UseManifest) {
     $extra = @('-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_MANIFEST_INSTALL=OFF',
                '-DZ_VCPKG_CHECK_MANIFEST_MODE=OFF')
+}
+if ($env:VCPKG_ROOT -and (Test-Path (Join-Path $env:VCPKG_ROOT 'installed'))) {
+    $extra += "-DVCPKG_INSTALLED_DIR=$(Join-Path $env:VCPKG_ROOT 'installed')"
 }
 
 if ($Configure) {
