@@ -2,6 +2,7 @@
 // `--feed ctp` 在编译了 SDK/桩后走同一套 OMS 投影：风控 → 报单 → 回报落库 →
 // 等终态 → 查单对账；没等到终态一律非零退出，不虚报闭环。
 #include <qft/core/decimal.hpp>
+#include <qft/core/guard.hpp>
 #include <qft/core/result.hpp>
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
@@ -324,13 +325,15 @@ struct CtpOms {
     });
   }
 
-  // 撤单前必须先问一句：这笔单是不是已经到终态了。
-  // 已经成交/撤单/拒单的单再打撤单，领域层会判"非法状态迁移 Filled --cancel--> ?"，
-  // 整轮运行被判失败——把"已经结束"当成"需要结束"。
-  bool is_terminal(OrderId id) {
+  // 撤单前必须问一句状态机：现在该不该撤、该不该发、还是该等。
+  // 判定来自 domain 的 cancel_action_for（命令 × 状态表），不是这里手写的 if：
+  // 手写分支会漏格子——"已成交的单又被发撤单"就是这么来的，领域层会判
+  // "非法状态迁移 Filled --cancel--> ?"，整轮运行被判失败。
+  qft::domain::CancelAction cancel_action(OrderId id) {
     std::lock_guard<std::mutex> lock(mu);
     const auto it = orders.find(id);
-    return it != orders.end() && it->second.is_terminal();
+    if (it == orders.end()) return qft::domain::CancelAction::Skip;
+    return qft::domain::cancel_action_for(it->second.status);
   }
 
  private:
@@ -772,10 +775,16 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     std::cout << "报单请求号=" << request_id << "\n";
     if (cancel_after_ms > 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(cancel_after_ms));
-      if (oms.is_terminal(ref)) {
-        // 已经到终态的单不需要撤单：往终态单打撤单会让领域层判"非法状态迁移
-        // Filled --cancel--> ?"，整轮运行被判失败——把"已经结束"当成"需要结束"。
-        std::cerr << "撤单跳过：订单已到终态\n";
+      // 撤单决策查状态机的"命令 × 状态"表，不在这里手写 if。
+      // 三种动作：Send 真的撤；Skip 幂等 no-op（已终态/撤单已在途/还没报单）；
+      // Wait 表示还没到可撤状态（未受理或状态未知）——此时既不能撤也不该把
+      // 运行判失败，退回"没撤成"计数由上层决定。
+      const qft::domain::CancelAction action = oms.cancel_action(ref);
+      if (action == qft::domain::CancelAction::Skip) {
+        std::cerr << "撤单跳过：状态机判定当前状态无需撤单\n";
+      } else if (action == qft::domain::CancelAction::Wait) {
+        std::cerr << "撤单未发：状态机判定当前状态尚未可撤\n";
+        ++cancel_unconfirmed;
       } else {
         sdk::CancelRequest cancel;
         cancel.order_ref = order_ref;
@@ -891,8 +900,25 @@ int main(int argc, char** argv) {
   }
   const std::string feed = option(argc, argv, "--feed", "sim");
   const std::filesystem::path db_path = option(argc, argv, "--db", "data/orders.db");
-  if (feed == "sim") return run_sim(db_path);
-  if (feed == "ctp") return run_ctp(argc, argv, db_path);
-  std::cerr << "未知 --feed: " << feed << "\n";
-  return 2;
+  int code = 2;
+  if (feed == "sim") {
+    code = run_sim(db_path);
+  } else if (feed == "ctp") {
+    code = run_ctp(argc, argv, db_path);
+  } else {
+    std::cerr << "未知 --feed: " << feed << "\n";
+    return 2;
+  }
+  // 上层对守卫的决策：运行期守卫发现了不变量违规（不该给终态单打撤单、
+  // 状态先于 ready 发布、刷新间隔小于合并窗口……），就不能算"正常结束"。
+  // 守卫本身只记录不中断，停不停由这一层决定——这里选择：非零退出码 + 现场。
+  if (qft::core::guard_degraded()) {
+    std::cerr << "运行期守卫触发 " << qft::core::guard_violation_count() << " 次，运行降级\n";
+    for (const auto& violation : qft::core::guard_violations()) {
+      std::cerr << "  [guard] tag=" << violation.tag << " file=" << violation.file << ":"
+                << violation.line << " detail=" << violation.detail << "\n";
+    }
+    if (code == 0) code = 5;
+  }
+  return code;
 }

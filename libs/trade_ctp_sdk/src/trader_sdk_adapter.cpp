@@ -5,6 +5,8 @@
 #include <qft/trade_ctp/ctp_fields.hpp>
 #include <qft/trade_ctp/report_translator.hpp>
 
+#include <qft/core/guard.hpp>
+
 // 厂商头是 GBK 编码，工程按 /utf-8 编译时中文注释会报 C4819/C4828；/WX 下需局部关闭。
 #pragma warning(push)
 #pragma warning(disable : 4100 4819 4828)
@@ -123,6 +125,17 @@ std::int64_t steady_ms() noexcept {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
+}
+
+// 调度钩子：进程级全局。生产路径恒为空（一次原子读 + 分支）。
+std::atomic<ScheduleHook> g_schedule_hook{nullptr};
+std::atomic<void*> g_schedule_context{nullptr};
+
+// 在关键临界点触发钩子。point 用稳定字符串，测试据此决定要不要插手。
+void fire_schedule_hook(const char* point) noexcept {
+  const ScheduleHook hook = g_schedule_hook.load(std::memory_order_acquire);
+  if (hook == nullptr) return;
+  hook(point, g_schedule_context.load(std::memory_order_acquire));
 }
 
 // CThostFtdcOrderField::OrderStatus -> domain 终态候选。价格传 0：查询只确认
@@ -248,8 +261,14 @@ struct TraderSdkAdapter::Impl final {
   // 事件一来工作线程立刻发查询，"合并窗口"根本不存在——一笔成交会连发资金+持仓
   // 三组查询，撞上 CTP 约 1 次/秒的查询流控后快照被判无效，风控从此拒单。
   std::int64_t refresh_gap_ms() const noexcept {
-    return std::max<std::int64_t>({1, config.account_refresh_throttle_ms,
-                                   config.account_refresh_ms});
+    const std::int64_t gap =
+        std::max<std::int64_t>({1, config.account_refresh_throttle_ms, config.account_refresh_ms});
+    // 运行期守卫：两次查询的间隔不得小于合并窗口。间隔一小，事件一来就连发
+    // 资金+持仓查询，撞上 CTP 约 1 次/秒的流控后快照被判无效、风控从此拒单。
+    QFT_ENSURE_MSG(gap >= static_cast<std::int64_t>(std::max(1, config.account_refresh_throttle_ms)),
+                   "refresh_gap",
+                   std::string{"gap_ms="} + std::to_string(gap));
+    return gap;
   }
 
   void request_account_refresh() noexcept {
@@ -444,7 +463,17 @@ struct TraderSdkAdapter::Impl final {
     }
     // 先发布状态、再置 ready：wait_until_ready 被唤醒后立刻读 state()，
     // 反过来就可能读到还没发布的旧状态，"会话就绪"断言会偶发失败。
+    // 顺序有讲究，注释集中放在前面（语句连成一段，变异测试才能整段替换）：
+    //   1) 先发布状态、再置 ready：wait_until_ready 被唤醒后立刻读 state()，
+    //      反过来就可能读到还没发布的旧状态，"会话就绪"断言会偶发失败；
+    //   2) 运行期守卫：ready 必须先于状态发布被置位——这是"唤醒后读到的必须是
+    //      最新值"这条不变量的机器判据。顺序写反时线上能 grep 到 ready_publish_order；
+    //   3) 确定性调度点：状态已发布、ready 尚未置位。钩子可以在这里让等待线程
+    //      跑一次并读 state()——顺序写反时这一步必然读到旧状态，问题从偶发变必现。
     publish(SessionState::Ready, "会话就绪", 0);
+    QFT_ENSURE(state_.load(std::memory_order_acquire) == SessionState::Ready,
+               "ready_publish_order");
+    fire_schedule_hook("publish_before_ready");
     set_ready(true);
     stage_deadline_ms_.store(0, std::memory_order_release);
     next_account_refresh_ms_.store(
@@ -911,6 +940,12 @@ TraderSdkAdapter::TraderSdkAdapter(TraderConfig config, qft::trade_ctp::OrderBin
                                    std::move(status_sink))) {}
 
 TraderSdkAdapter::~TraderSdkAdapter() = default;
+
+void TraderSdkAdapter::set_schedule_hook(ScheduleHook hook, void* context) noexcept {
+  // 先发布 context 再发布 hook：钩子被看到时 context 一定已经就位。
+  g_schedule_context.store(context, std::memory_order_release);
+  g_schedule_hook.store(hook, std::memory_order_release);
+}
 
 bool TraderSdkAdapter::start(int timeout_ms) {
   if (impl_ == nullptr || impl_->api_ == nullptr || impl_->started_.exchange(true)) return false;

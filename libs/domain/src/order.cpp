@@ -2,6 +2,7 @@
 #include <qft/domain/order.hpp>
 #include <qft/domain/order_event.hpp>
 
+#include <qft/core/guard.hpp>
 #include <qft/core/overflow.hpp>
 
 #include <algorithm>
@@ -98,6 +99,48 @@ OrderStatus filled_status(const Order& order, Qty cumulative) noexcept {
   return cumulative.v >= order.qty.v ? OrderStatus::Filled : OrderStatus::PartiallyFilled;
 }
 
+// 查询确认只接受"仍在挂单"或终态这几档。把订单确认成更早的状态
+// （Created / PendingSubmit / Submitted / PendingCancel）等于让已经发出去的
+// 订单重新变得可提交——本地会再发一次，比对错状态严重得多。
+bool is_confirmation_target(OrderStatus confirmed) noexcept {
+  switch (confirmed) {
+    case OrderStatus::Unknown:
+    case OrderStatus::Accepted:
+    case OrderStatus::PartiallyFilled:
+    case OrderStatus::Filled:
+    case OrderStatus::Canceled:
+    case OrderStatus::Rejected:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// 查询确认后的状态：柜台的 OrderStatus 决定"是不是终态"，成交量决定
+// "成交到哪一步"。两者不自洽时以成交量为准——不制造"已成交但成交量不足"
+// 这种半新状态。
+//
+// 注意这里不能用 filled_status 一刀切：柜台说"仍在挂单、零成交"时，
+// 按累计量算会得到 PartiallyFilled（0 手成交的部分成交），本地凭空多出
+// 一个"部分成交"状态，后续对账与撤单判定都会跟着错。
+OrderStatus query_status(OrderStatus confirmed, const Order& order) noexcept {
+  switch (confirmed) {
+    case OrderStatus::Canceled:
+    case OrderStatus::Rejected:
+    case OrderStatus::Unknown:
+      return confirmed;  // 终态与"仍然未知"：柜台说了算
+    case OrderStatus::Filled:
+    case OrderStatus::PartiallyFilled:
+    case OrderStatus::Accepted:
+      break;
+    default:
+      return confirmed;  // is_confirmation_target 已挡掉，这里到不了
+  }
+  if (order.filled.v >= order.qty.v) return OrderStatus::Filled;
+  if (confirmed == OrderStatus::PartiallyFilled) return OrderStatus::PartiallyFilled;
+  return order.filled.v > 0 ? OrderStatus::PartiallyFilled : OrderStatus::Accepted;
+}
+
 }  // namespace
 
 std::optional<OrderStatus> transition(OrderStatus current,
@@ -159,11 +202,43 @@ std::optional<OrderStatus> transition(OrderStatus current,
             return OrderStatus::Expired;
           }
         } else if constexpr (std::is_same_v<T, QueryEvent>) {
-          if (current == OrderStatus::Unknown) return event.confirmed;
+          // 柜台确认只能落在"仍在挂单或终态"这几档。确认成更早的状态
+          // （Created/PendingSubmit/Submitted/PendingCancel）会让已发出的
+          // 订单重新可提交——本地会再发一次，这是重复下单的入口。
+          if (current == OrderStatus::Unknown && is_confirmation_target(event.confirmed)) {
+            return event.confirmed;
+          }
         }
         return std::nullopt;
       },
       data);
+}
+
+CancelAction cancel_action_for(OrderStatus status) noexcept {
+  // 终态：撤单没有意义，而且领域层会判非法迁移。幂等 no-op，不是错误。
+  if (is_terminal(status)) return CancelAction::Skip;
+  // 撤单已在途：重复发撤单是柜台拒单（撤单可撤），不是"再撤一次"。
+  if (status == OrderStatus::PendingCancel) return CancelAction::Skip;
+  // 还没报单出去：撤单无从谈起。
+  if (status == OrderStatus::Created) return CancelAction::Skip;
+  // 委托已发但未受理（PendingSubmit/Submitted）：等受理回报，别急着撤。
+  if (status == OrderStatus::PendingSubmit || status == OrderStatus::Submitted) {
+    return CancelAction::Wait;
+  }
+  // 状态未知：先查单确认，再决定撤不撤。
+  if (status == OrderStatus::Unknown) return CancelAction::Wait;
+  // Accepted / PartiallyFilled：这就是状态机认定的可撤状态。
+  if (transition(status, CancelEvent{}).has_value()) return CancelAction::Send;
+  return CancelAction::Wait;
+}
+
+std::string_view cancel_action_name(CancelAction action) noexcept {
+  switch (action) {
+    case CancelAction::Skip: return "skip";
+    case CancelAction::Send: return "send";
+    case CancelAction::Wait: return "wait";
+  }
+  return "unknown";
 }
 
 qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
@@ -192,6 +267,24 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
     // 终态下只允许"迟到的成交/确认回报"更新统计（不改状态）；
     // Cancel/Submit/Sent 这类命令必须拒绝，否则等于对已结束订单重复下单。
     if (!terminal || !late_report) {
+      // 运行期守卫：往终态单打命令（尤其撤单）是"把已经结束当成需要结束"，
+      // 调用方本该先查状态机。领域层拒绝它是对的，但拒绝本身不该悄无声息——
+      // 线上出现这种违规要能 grep 到（tag=cancel_on_terminal 等）。
+      //
+      // QFT_ENSURE 的语义与 assert 一致：条件为"假"即视为违规并记录。
+      // 条件必须是运行时值——写死 false 会被编译器当成不可达分支删掉，
+      // 守卫就永远不触发，等于没有守卫。
+      const bool cancel_to_terminal =
+          std::holds_alternative<CancelEvent>(event.data) && terminal;
+      const bool command_to_terminal =
+          !std::holds_alternative<CancelEvent>(event.data) && terminal;
+      QFT_ENSURE_MSG(!cancel_to_terminal, "cancel_on_terminal",
+                     std::string{"order="} + std::to_string(order.id) + " status=" +
+                         std::string{order_status_name(order.status)});
+      QFT_ENSURE_MSG(!command_to_terminal, "command_on_terminal",
+                     std::string{"order="} + std::to_string(order.id) + " status=" +
+                         std::string{order_status_name(order.status)} + " event=" +
+                         std::string{event_type_name(event.data)});
       return qft::core::Result<void>(bad_transition(order.status, event_type_name(event.data)));
     }
   }
@@ -216,6 +309,9 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
           fill_price = e.price;
           has_fill = true;
         } else if constexpr (std::is_same_v<T, QueryEvent>) {
+          // 只有柜台确认"仍在挂单/已成交"这几档才带成交量。确认 Canceled/Rejected
+          // 时柜台的累计量没有意义（那批量是撤单或拒单之前的历史），不能拿来推进
+          // filled——否则一次撤单确认就能把成交量推上去。
           if (e.confirmed == OrderStatus::Accepted || e.confirmed == OrderStatus::PartiallyFilled ||
               e.confirmed == OrderStatus::Filled) {
             cumulative = e.cumulative_qty.v;
@@ -290,7 +386,14 @@ qft::core::Result<void> apply_event(Order& order, const OrderEvent& event) {
   if (!terminal) {
     // 成交/确认成交后的精确状态由累计量决定（全成= Filled）。乱序旧成交的
     // cumulative 可能小于已累计 filled，必须按 order.filled 判，不能倒退状态。
-    order.status = has_fill ? filled_status(order, order.filled) : next.value();
+    //
+    // 查询确认不走这条路：柜台的 OrderStatus 是权威，"仍在挂单、零成交"
+    // 必须保持 Accepted，不能被当成 0 手成交的部分成交。
+    if (const auto* query = std::get_if<QueryEvent>(&event.data)) {
+      order.status = query_status(query->confirmed, order);
+    } else {
+      order.status = has_fill ? filled_status(order, order.filled) : next.value();
+    }
   }
   order.last_update_ts = effective_ts;
   order.applied_seqs.push_back(event.seq);

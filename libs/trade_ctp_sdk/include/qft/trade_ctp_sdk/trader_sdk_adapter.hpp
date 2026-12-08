@@ -91,6 +91,16 @@ struct CancelRequest {
 
 enum class CancelAckResult : std::uint8_t { Timeout, Accepted, Rejected };
 
+// 确定性调度注入点：只在测试里注册回调，用来把"谁先跑"从概率变成必然。
+//
+// 为什么需要它：像"先发布状态、再置 ready"这类顺序约束，靠"跑 500 次没挂"
+// 无法证明——"500 次不挂"在概率上区分不了"真修好了"和"窗口变窄了"。
+// 注册一个回调在临界窗口里让等待线程跑一次，问题就从偶发变成 100% 复现。
+//
+// 生产路径上这个指针恒为空，多一次原子读；不注册就没有任何行为变化。
+// 回调在适配器自己的工作线程上被调用，因此它必须短、且不得阻塞等待自己。
+using ScheduleHook = void (*)(const char* point, void* context);
+
 class TraderSdkAdapter final {
  public:
   TraderSdkAdapter(TraderConfig config, qft::trade_ctp::OrderBinding& binding, ReportSink sink,
@@ -98,6 +108,10 @@ class TraderSdkAdapter final {
   ~TraderSdkAdapter();
   TraderSdkAdapter(const TraderSdkAdapter&) = delete;
   TraderSdkAdapter& operator=(const TraderSdkAdapter&) = delete;
+
+  // 注册调度钩子；传 nullptr 取消注册。point 形如 "publish_before_ready"。
+  // 进程级全局（一个测试进程里通常只有一个适配器在跑）。
+  static void set_schedule_hook(ScheduleHook hook, void* context) noexcept;
 
   // 只调用 Init()：认证请求必须由 OnFrontConnected 之后的工作线程发起。
   // start 在 timeout_ms 内等待完整会话就绪，超时返回 false（不是"登录中"）。

@@ -24,12 +24,14 @@ add_executable(qft_core_tests
     test_time.cpp
     test_config.cpp
     test_log.cpp
+    test_guard.cpp
 )
 target_link_libraries(qft_core_tests PRIVATE qft_core GTest::gtest GTest::gtest_main)
 qft_gtest_discover(qft_core_tests)
 
 add_executable(qft_domain_tests
     test_domain_order.cpp
+    test_domain_order_matrix.cpp
     test_risk_gate.cpp
 )
 target_link_libraries(qft_domain_tests PRIVATE qft_domain GTest::gtest GTest::gtest_main)

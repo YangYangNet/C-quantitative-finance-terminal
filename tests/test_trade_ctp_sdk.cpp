@@ -239,7 +239,76 @@ bool wait_until(Pred pred, int timeout_ms = 3000) {
   return pred();
 }
 
+// 确定性调度点的上下文：钩子被触发时在这里记录观察到的状态。
+//
+// 关键：钩子里直接读 adapter.state()。钩子触发点正好落在"状态已发布、
+// ready 尚未置位"的窗口里——如果实现把 set_ready 写在 publish 之前，
+// 这里的 ready_ 已经是 true，等待方已经被唤醒，此时读到的状态可能还是旧的。
+// 于是"唤醒后读到的必须是最新值"这条约束从偶发变成必现的断言。
+struct ScheduleProbe {
+  sdk::TraderSdkAdapter* adapter{nullptr};
+  std::mutex mu;
+  std::condition_variable cv;
+  bool fired{false};
+  sdk::SessionState observed{sdk::SessionState::Disconnected};
+  bool logged_in{false};
+  std::string point;
+};
+
+// 钩子在适配器自己的工作线程上被调用；它不能阻塞等待自己，
+// 所以这里只做"读一次状态并记录"，读动作由等待方在钩子返回后断言。
+void schedule_hook(const char* point, void* context) {
+  auto* probe = static_cast<ScheduleProbe*>(context);
+  if (probe == nullptr) return;
+  std::lock_guard<std::mutex> lock(probe->mu);
+  probe->fired = true;
+  probe->point = point != nullptr ? point : "";
+  if (probe->adapter != nullptr) {
+    probe->observed = probe->adapter->state();
+    probe->logged_in = probe->adapter->logged_in();
+  }
+  probe->cv.notify_all();
+}
+
 }  // namespace
+
+// 顺序约束的确定性回归：状态必须先于 ready 发布。
+//
+// 以前这条只能靠"连跑 5 轮全绿"来间接验证——而"5 轮不挂"在概率上
+// 区分不了"真修好了"和"窗口变窄了"。现在用调度钩子在 publish 与
+// ready 之间插手，读一次 state()：顺序写反时这一步必然读到旧状态，
+// 问题从偶发变成 100% 复现。
+TEST(TradeCtpSdkSession, StateIsPublishedBeforeReadyBecomesVisible) {
+  qft::ctp_stub::reset();
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderSdkAdapter adapter{config(), binding, [&](const sdk::Report& r) { rec.report(r); }};
+
+  ScheduleProbe probe;
+  probe.adapter = &adapter;
+  sdk::TraderSdkAdapter::set_schedule_hook(&schedule_hook, &probe);
+  ASSERT_TRUE(adapter.start(3000));
+  sdk::TraderSdkAdapter::set_schedule_hook(nullptr, nullptr);
+
+  // 钩子确实被触发了——否则这条用例就是"什么都没验证"。
+  std::unique_lock<std::mutex> lock(probe.mu);
+  ASSERT_TRUE(probe.cv.wait_for(lock, std::chrono::milliseconds(3000),
+                                [&] { return probe.fired; }))
+      << "调度钩子未被触发：publish_before_ready 埋点丢失";
+  EXPECT_EQ(probe.point, "publish_before_ready");
+
+  // 窗口内读到的状态必须已经是 Ready：状态发布必须早于 ready 置位。
+  EXPECT_EQ(probe.observed, sdk::SessionState::Ready)
+      << "状态发布晚于 ready 置位：唤醒方会读到旧状态；"
+      << "observed=" << static_cast<int>(probe.observed)
+      << " logged_in=" << probe.logged_in
+      << " point=" << probe.point;
+
+  // 会话就绪后读到的状态必须是 Ready：ready 可见时状态已经发布。
+  EXPECT_EQ(adapter.state(), sdk::SessionState::Ready);
+  EXPECT_TRUE(adapter.logged_in());
+  lock.unlock();
+}
 
 TEST(TradeCtpSdkSession, AuthenticateLoginThenSettleBeforeReady) {
   qft::ctp_stub::reset();
@@ -621,7 +690,47 @@ TEST(TradeCtpSdkSession, AccountRefreshMergesEventBurstIntoSingleQuery) {
   std::this_thread::sleep_for(std::chrono::milliseconds(300));
   const int queries = qft::ctp_stub::account_query_count();
   EXPECT_GE(queries, 1) << "成交后必须真的查过柜台";
-  EXPECT_LE(queries, 2) << "5 笔成交的事件风暴必须被合并窗口压成 <= 2 次资金查询";
+  // 必须是恰好一次，不是"不超过两次"：上界 2 太松，合并窗口彻底失效时
+  // （第一次事件被立刻消费）查询次数恰好是 2，仍然落在上界内——
+  // 这种弱断言正是"改回去看用例有没有牙"抓不住的那一类。
+  EXPECT_EQ(queries, 1) << "5 笔成交的事件风暴必须被合并窗口压成 1 次资金查询";
+  qft::ctp_stub::reset();
+}
+
+// 刷新间隔的第二道防线：两次资金查询的间隔不得小于合并窗口。
+// 合并窗口（throttle）保证"事件风暴只查一次"，而查询后的下次排期
+// （gap）保证周期刷新也不会把查询打密——两者取大者。
+//
+// 这条与 AccountRefreshMergesEventBurstIntoSingleQuery 守的是不同的东西：
+// 那条守"事件触发的刷新被合并"，这条守"刷新之间的间隔"。
+// 缺了这条，第二道防线坏掉时没有任何用例会发现。
+TEST(TradeCtpSdkSession, AccountRefreshGapIsNotShorterThanThrottle) {
+  qft::ctp_stub::reset();
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderConfig cfg = config();
+  cfg.account_refresh_ms = 0;       // 不开周期刷新，只看事件触发的那一次
+  cfg.account_refresh_throttle_ms = 400;
+  sdk::TraderSdkAdapter adapter{cfg, binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  // 触发一次刷新，让适配器安排下一次查询的时间。
+  adapter.request_account_refresh();
+  ASSERT_TRUE(wait_until([&] { return qft::ctp_stub::account_query_count() >= 1; }, 3000))
+      << "首次资金查询未发出";
+  const int after_first = qft::ctp_stub::account_query_count();
+
+  // 合并窗口是 400ms：窗口内再触发一次刷新，也不该有第二次查询。
+  std::this_thread::sleep_for(std::chrono::milliseconds(100));
+  adapter.request_account_refresh();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(qft::ctp_stub::account_query_count(), after_first)
+      << "合并窗口内不得再发资金查询";
+
+  // 窗口过后再触发一次刷新，必须允许发出第二次查询——
+  // 间隔不得退化到 1ms，否则等于没有窗口。
+  ASSERT_TRUE(wait_until([&] { return qft::ctp_stub::account_query_count() > after_first; }, 3000))
+      << "合并窗口过后应允许下一次查询";
   qft::ctp_stub::reset();
 }
 

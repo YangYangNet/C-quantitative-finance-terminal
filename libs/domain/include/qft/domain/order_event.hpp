@@ -77,6 +77,20 @@ struct OrderEvent {
 [[nodiscard]] std::optional<OrderStatus> transition(OrderStatus current,
                                                     const OrderEventData& data) noexcept;
 
+// 外部命令（撤单）在各订单状态下的动作。
+//
+// 这张表是"命令 × 状态"的机器判据：调用方不再自己写 if 判断该不该撤。
+// 手写的分支一多就一定会漏格子——"已成交的单又被发撤单"就是这么来的：
+// 领域层会判"非法状态迁移 Filled --cancel--> ?"，整轮运行被判失败。
+// 状态机是唯一权威，命令语义就长在状态机旁边。
+enum class CancelAction {
+  Skip,  // 不该发撤单：已终态 / 尚未报单 / 撤单已在途。幂等 no-op。
+  Send,  // 现在就发撤单。
+  Wait,  // 还没到可撤状态：等回报或等查询确认后再决定。
+};
+[[nodiscard]] CancelAction cancel_action_for(OrderStatus status) noexcept;
+[[nodiscard]] std::string_view cancel_action_name(CancelAction action) noexcept;
+
 // 应用事件：合法则就地更新 order（成交量/均价/时间戳/状态），记录 seq；
 // 重复 seq（已存在）直接返回 ok 且不改动。
 // 违反不变量（如累计成交量倒退、非法命令）返回 5003，order 保持原样。
