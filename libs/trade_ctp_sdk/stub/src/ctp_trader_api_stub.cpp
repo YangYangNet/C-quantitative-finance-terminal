@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -23,6 +24,14 @@ std::atomic<bool> g_account_query_fail{false};
 std::atomic<bool> g_position_query_fail{false};
 std::atomic<bool> g_query_order_omit{false};
 std::atomic<int> g_filled_qty{0};
+// 资金查询次数与应答延迟：合并窗口/in-flight 不并发这两条断言要靠它们观察。
+std::atomic<int> g_account_query_count{0};
+std::atomic<int> g_account_query_delay_ms{0};
+// 成交编号：真实 CTP 的 TradeID 全局唯一，桩必须每笔给不同的 ID，
+// 否则后一笔成交会被去重吞掉，"连发多笔"根本表达不出来。
+std::atomic<int> g_trade_seq{0};
+// 成交延迟：把"成交发生在报单之后 N 毫秒"表达出来。
+std::atomic<int> g_fill_delay_ms{0};
 
 // 桩按官方 6.7.11 的回调顺序与字段语义校验请求：常量抄反（例如撤单
 // ActionFlag 写成 '3'）或跳过认证直接登录，都会收到非零错误应答。
@@ -77,6 +86,9 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     }
     if (const char* value = std::getenv("QFT_CTP_STUB_CANCEL_REJECT")) {
       g_cancel_reject.store(std::atoi(value), std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_FILL_DELAY_MS")) {
+      g_fill_delay_ms.store(std::atoi(value), std::memory_order_relaxed);
     }
     if (const char* value = std::getenv("QFT_CTP_STUB_ACCOUNT_FAIL")) {
       g_account_query_fail.store(std::strcmp(value, "1") == 0, std::memory_order_relaxed);
@@ -167,9 +179,9 @@ class StubTraderApi final : public CThostFtdcTraderApi {
       return 0;
     }
     std::lock_guard<std::mutex> lock(mu_);
-    insert_ = *req;
-    insert_id_ = id;
-    insert_requested_ = true;
+    // 队列而不是单个槽位：并发报单会互相覆盖，事件风暴（连发多笔）根本
+    // 表达不出来，合并窗口也就无从验证。
+    insert_queue_.push_back(*req);
     cv_.notify_all();
     return 0;
   }
@@ -249,8 +261,11 @@ class StubTraderApi final : public CThostFtdcTraderApi {
       return 0;
     }
     std::lock_guard<std::mutex> lock(mu_);
+    g_account_query_count.fetch_add(1, std::memory_order_relaxed);
     qry_account_id_ = id;
     qry_account_requested_ = true;
+    const int delay = g_account_query_delay_ms.load(std::memory_order_relaxed);
+    account_query_not_before_ms_ = delay > 0 ? now_ms() + delay : 0;
     cv_.notify_all();
     return 0;
   }
@@ -356,12 +371,26 @@ class StubTraderApi final : public CThostFtdcTraderApi {
       have_order_ = true;
     }
     if (!fill_all) return;
-
     const int total = order.VolumeTotalOriginal;
+    // 成交延迟：让"撤单时单还活着、之后才成交"这种时序能被表达。否则
+    // --strict 的"撤单未确认"路径永远造不出来，只能靠断言想象它对。
+    if (const int delay = g_fill_delay_ms.load(std::memory_order_relaxed); delay > 0) {
+      pending_fill_ = accepted;
+      pending_fill_total_ = total;
+      pending_fill_partial_ = partial;
+      pending_fill_not_before_ms_ = now_ms() + delay;
+      return;
+    }
+    deliver_fill(accepted, total, partial);
+  }
+
+  void deliver_fill(const CThostFtdcOrderField& accepted, int total, bool partial) {
     const int first_volume = partial ? std::max(1, total / 2) : total;
-    const double first_price = order.LimitPrice + 10.0;  // 与限价不同，验证均价取成交价
+    const double first_price = accepted.LimitPrice + 10.0;  // 与限价不同，验证均价取成交价
+    const std::string trade_id =
+        "stub-trade-" + std::to_string(g_trade_seq.fetch_add(1, std::memory_order_relaxed) + 1);
     g_filled_qty.fetch_add(first_volume, std::memory_order_relaxed);
-    auto first_trade = make_trade(accepted, "stub-trade-1", first_price, first_volume);
+    auto first_trade = make_trade(accepted, trade_id.c_str(), first_price, first_volume);
     deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRtnTrade(&first_trade); });
 
     CThostFtdcOrderField filled = accepted;
@@ -393,7 +422,7 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     const int rest = total - first_volume;
     if (rest > 0) {
       g_filled_qty.fetch_add(rest, std::memory_order_relaxed);
-      auto rest_trade = make_trade(accepted, "stub-trade-2", first_price, rest);
+      auto rest_trade = make_trade(accepted, (trade_id + "-b").c_str(), first_price, rest);
       deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRtnTrade(&rest_trade); });
       CThostFtdcOrderField all = filled;
       all.OrderStatus = '0';
@@ -495,13 +524,27 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     // 会话就绪后持续处理报单/撤单/查询请求。
     for (;;) {
       if (stop_.load(std::memory_order_acquire)) return;
-      if (insert_requested_.exchange(false)) {
-        CThostFtdcInputOrderField order;
-        {
-          std::lock_guard<std::mutex> lock(mu_);
-          order = insert_;
+      bool has_insert = false;
+      CThostFtdcInputOrderField insert_order;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!insert_queue_.empty()) {
+          insert_order = insert_queue_.front();
+          insert_queue_.pop_front();
+          has_insert = true;
         }
-        handle_insert(order);
+      }
+      if (has_insert) {
+        handle_insert(insert_order);
+      }
+
+      // 延迟成交：到期才推成交回报，让"撤单时还没成交"的时序能被构造。
+      if (pending_fill_not_before_ms_ > 0 && now_ms() >= pending_fill_not_before_ms_) {
+        const CThostFtdcOrderField accepted = pending_fill_;
+        const int total = pending_fill_total_;
+        const bool partial = pending_fill_partial_;
+        pending_fill_not_before_ms_ = 0;
+        deliver_fill(accepted, total, partial);
       }
 
       if (action_requested_.load(std::memory_order_acquire) &&
@@ -571,7 +614,9 @@ class StubTraderApi final : public CThostFtdcTraderApi {
         deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryTrade(nullptr, &info, id, true); });
       }
 
-      if (qry_account_requested_.exchange(false)) {
+      if (qry_account_requested_.load(std::memory_order_acquire) &&
+          now_ms() >= account_query_not_before_ms_ &&
+          qry_account_requested_.exchange(false)) {
         const int id = qry_account_id_;
         CThostFtdcRspInfoField info{};
         CThostFtdcTradingAccountField account{};
@@ -629,7 +674,6 @@ class StubTraderApi final : public CThostFtdcTraderApi {
   std::atomic<bool> auth_requested_{false};
   std::atomic<bool> login_requested_{false};
   std::atomic<bool> settle_requested_{false};
-  std::atomic<bool> insert_requested_{false};
   std::atomic<bool> action_requested_{false};
   std::atomic<bool> qry_order_requested_{false};
   std::atomic<bool> qry_trade_requested_{false};
@@ -638,15 +682,20 @@ class StubTraderApi final : public CThostFtdcTraderApi {
   int auth_id_{0};
   int login_id_{0};
   int settle_id_{0};
-  int insert_id_{0};
   int action_id_{0};
   std::int64_t action_not_before_ms_{0};
+  std::int64_t account_query_not_before_ms_{0};
+  std::int64_t pending_fill_not_before_ms_{0};
+  int pending_fill_total_{0};
+  bool pending_fill_partial_{false};
+  CThostFtdcOrderField pending_fill_{};
   int qry_order_id_{0};
   int qry_trade_id_{0};
   int qry_account_id_{0};
   int qry_position_id_{0};
   std::string qry_position_instrument_{"rb2610"};
-  CThostFtdcInputOrderField insert_{};
+  // 报单队列：并发报单不再互相覆盖，事件风暴能被真实表达。
+  std::deque<CThostFtdcInputOrderField> insert_queue_;
   CThostFtdcInputOrderActionField action_{};
   CThostFtdcOrderField last_order_{};
   CThostFtdcTradeField last_trade_{};
@@ -703,6 +752,15 @@ void set_account_query_fail(bool fail) noexcept {
 void set_position_query_fail(bool fail) noexcept {
   g_position_query_fail.store(fail, std::memory_order_relaxed);
 }
+void set_account_query_delay_ms(int delay_ms) noexcept {
+  g_account_query_delay_ms.store(delay_ms, std::memory_order_relaxed);
+}
+int account_query_count() noexcept {
+  return g_account_query_count.load(std::memory_order_relaxed);
+}
+void set_fill_delay_ms(int delay_ms) noexcept {
+  g_fill_delay_ms.store(delay_ms, std::memory_order_relaxed);
+}
 
 void set_query_order_omit(bool omit) noexcept {
   g_query_order_omit.store(omit, std::memory_order_relaxed);
@@ -720,6 +778,10 @@ void reset() noexcept {
   g_position_query_fail.store(false, std::memory_order_relaxed);
   g_query_order_omit.store(false, std::memory_order_relaxed);
   g_filled_qty.store(0, std::memory_order_relaxed);
+  g_account_query_count.store(0, std::memory_order_relaxed);
+  g_account_query_delay_ms.store(0, std::memory_order_relaxed);
+  g_trade_seq.store(0, std::memory_order_relaxed);
+  g_fill_delay_ms.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace qft::ctp_stub

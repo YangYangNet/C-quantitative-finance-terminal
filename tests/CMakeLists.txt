@@ -217,6 +217,24 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
             FIXTURES_REQUIRED ctp_cancel_fail_db
             WILL_FAIL TRUE)
 
+        # --strict：撤单未确认必须让进程以非零退出（退出码 3），不能只打一行日志。
+        # 场景：成交延迟 1200ms，撤单在 200ms 发出且被拒 → 撤单未确认；随后单成交
+        # 到终态，流程正常走完，最后由 --strict 判定失败。
+        set(_ctp_strict_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_strict_orders.db")
+        add_test(NAME TradeCtp.CliStrictCancelUnconfirmedDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_strict_db}")
+        set_tests_properties(TradeCtp.CliStrictCancelUnconfirmedDbClean PROPERTIES
+            FIXTURES_SETUP ctp_strict_db)
+        add_test(NAME TradeCtp.CliStrictCancelUnconfirmed
+            COMMAND "${CMAKE_COMMAND}"
+                "-DEXE=$<TARGET_FILE:qft_trade>"
+                "-DARGS=--feed;ctp;--db;${_ctp_strict_db};--front;tcp://stub:1;--broker;9999;--investor;stub-user;--app-id;stub_app;--auth-code;stub_code;--instrument;rb2610;--exchange;SHFE;--price;3490;--qty;1;--multiplier;10;--last-price;3490;--wait-ms;5000;--cancel-after-ms;200;--cancel-timeout-ms;50;--strict"
+                "-DEXPECT=3"
+                -P "${CMAKE_SOURCE_DIR}/tests/check_exit_code.cmake")
+        set_tests_properties(TradeCtp.CliStrictCancelUnconfirmed PROPERTIES
+            FIXTURES_REQUIRED ctp_strict_db
+            ENVIRONMENT "QFT_CTP_STUB_FILL=1;QFT_CTP_STUB_CANCEL_REJECT=1505;QFT_CTP_STUB_FILL_DELAY_MS=1200")
+
         # 资金查询失败：事件刷新后快照无效，风控必须拒单而不是用旧值下单。
         set(_ctp_acct_fail_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_acct_fail_orders.db")
         add_test(NAME TradeCtp.CliAccountRefreshFailureDbClean

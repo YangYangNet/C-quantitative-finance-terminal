@@ -47,10 +47,11 @@ constexpr std::size_t kMaxRejectKeys = 4096;
 constexpr double kMoneyScale = 100000000.0;
 
 // 会改变资金/持仓的终态回报。SDK 自己在这里置刷新标志，CLI 的 CtpOms hook
-// 只是显式补充；两者走同一个 200ms 合并窗口，不会重复查询。
+// 只是显式补充；两者走同一个合并窗口，不会重复查询。
+// 不认 AckFillEvent：OnRtnOrder 的受理/部分成交回显只是累计量回显，真正动钱的是
+// OnRtnTrade 对应的 FillEvent。认了它会让每张单多刷一次查询。
 bool changes_account(const OrderEventData& data) noexcept {
-  return std::holds_alternative<qft::domain::AckFillEvent>(data) ||
-         std::holds_alternative<qft::domain::FillEvent>(data) ||
+  return std::holds_alternative<qft::domain::FillEvent>(data) ||
          std::holds_alternative<qft::domain::CanceledEvent>(data) ||
          std::holds_alternative<qft::domain::RejectEvent>(data);
 }
@@ -238,10 +239,17 @@ struct TraderSdkAdapter::Impl final {
       account_refresh_due_.store(false, std::memory_order_release);
       send_account_query();
       send_positions_query();
-      next_account_refresh_ms_.store(
-          now + std::max(1, config.account_refresh_ms > 0 ? config.account_refresh_ms : 1),
-          std::memory_order_release);
+      next_account_refresh_ms_.store(now + refresh_gap_ms(), std::memory_order_release);
     }
+  }
+
+  // 两次资金/持仓查询之间的最小间隔 = 合并窗口与周期刷新间隔的较大者。
+  // 这里曾经写成 max(1, account_refresh_ms)：默认 account_refresh_ms=0 时只有 1ms，
+  // 事件一来工作线程立刻发查询，"合并窗口"根本不存在——一笔成交会连发资金+持仓
+  // 三组查询，撞上 CTP 约 1 次/秒的查询流控后快照被判无效，风控从此拒单。
+  std::int64_t refresh_gap_ms() const noexcept {
+    return std::max<std::int64_t>({1, config.account_refresh_throttle_ms,
+                                   config.account_refresh_ms});
   }
 
   void request_account_refresh() noexcept {
@@ -252,7 +260,9 @@ struct TraderSdkAdapter::Impl final {
     const std::int64_t desired = steady_ms() + throttle;
     std::int64_t current = next_account_refresh_ms_.load(std::memory_order_acquire);
     // 多次事件合并：只把下一次查询时间提前，不把已经安排好的更早查询推后。
-    while (current > desired &&
+    // current == 0 表示"从未安排过"，同样要提前到 now+throttle；否则第一次事件
+    // 会被工作线程立刻消费，合并窗口形同虚设。
+    while ((current == 0 || current > desired) &&
            !next_account_refresh_ms_.compare_exchange_weak(
                current, desired, std::memory_order_acq_rel, std::memory_order_acquire)) {
     }
@@ -432,12 +442,14 @@ struct TraderSdkAdapter::Impl final {
       publish(SessionState::Failed, "结算单确认失败：" + std::string{message}, 0);
       return;
     }
+    // 先发布状态、再置 ready：wait_until_ready 被唤醒后立刻读 state()，
+    // 反过来就可能读到还没发布的旧状态，"会话就绪"断言会偶发失败。
+    publish(SessionState::Ready, "会话就绪", 0);
     set_ready(true);
     stage_deadline_ms_.store(0, std::memory_order_release);
     next_account_refresh_ms_.store(
         config.account_refresh_ms > 0 ? steady_ms() + config.account_refresh_ms : 0,
         std::memory_order_release);
-    publish(SessionState::Ready, "会话就绪", 0);
   }
 
   void on_order(CThostFtdcOrderField* field) noexcept {

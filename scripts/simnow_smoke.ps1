@@ -92,6 +92,26 @@ function Invoke-Step {
         $output -split "`r?`n" | Where-Object { $_ -match 'Failed|失败|错误|ErrorID|拒单|未完成|无效|不一致' } | ForEach-Object { Write-Log "  $_" }
         throw "STEP $Name 失败 (exit=$code)，详见 $logPath"
     }
+    # 退出码是 0 不等于通过：撤单没确认、柜台与本地状态不一致这两类降级信号
+    # 以前只打印一行字，脚本只看退出码就会把它们当成 PASS。每步都盯住。
+    if ($output -match '\[recon-warn\]') {
+        $script:stepFailures++
+        throw "STEP $Name 出现对账告警（本地在途但柜台查无此单），不能算通过"
+    }
+    if ($output -match '撤单未确认数=(\d+)') {
+        $unconfirmed = [int]$Matches[1]
+        if ($unconfirmed -ne 0) {
+            $script:stepFailures++
+            throw "STEP $Name 撤单未确认数=$unconfirmed，撤单没有落到终态"
+        }
+    }
+    if ($output -match 'cancel_unconfirmed=(\d+)') {
+        $unconfirmed = [int]$Matches[1]
+        if ($unconfirmed -ne 0) {
+            $script:stepFailures++
+            throw "STEP $Name cancel_unconfirmed=$unconfirmed，撤单没有落到终态"
+        }
+    }
     Write-Log "STEP $Name OK exit=$code"
     return $output
 }

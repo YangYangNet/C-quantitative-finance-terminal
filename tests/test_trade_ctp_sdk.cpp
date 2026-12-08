@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -195,6 +196,22 @@ std::string input_for(tc::OrderBinding& binding, sdk::TraderSdkAdapter& adapter,
   return ref;
 }
 
+// 连发多笔用于事件风暴测试：每笔用不同的本地单号与 OrderRef。
+// 注意 adapter.max_order_ref() 只是登录应答里的柜台起点（不会自增），连发时
+// 必须自己递增分配，否则第二笔会拿到同一个 OrderRef、绑定直接失败。
+std::string submit_burst_order(tc::OrderBinding& binding, sdk::TraderSdkAdapter& adapter,
+                                qft::domain::OrderId local_id, const std::string& ref) {
+  const ClientOrderId client{"burst-" + std::to_string(local_id)};
+  Order order = qft::domain::make_order(local_id, client, 1, Side::Buy, Offset::Open,
+                                        qft::domain::OrderType::Limit, Qty{1},
+                                        Price{Decimal::from_raw(3490 * kScale)}, {});
+  auto input = tc::ReportTranslator::to_input_order(order, ref, "rb2610", "9999", "stub-user");
+  EXPECT_TRUE(input.has_value());
+  EXPECT_TRUE(binding.bind(ref, local_id, client));
+  EXPECT_GE(adapter.submit(*input), 0);
+  return ref;
+}
+
 sdk::CancelRequest cancel_request_for(tc::OrderBinding& binding, const std::string& ref,
                                       const std::string& instrument) {
   sdk::CancelRequest cancel;
@@ -208,6 +225,18 @@ sdk::CancelRequest cancel_request_for(tc::OrderBinding& binding, const std::stri
     cancel.session_id = entry->session_id;
   }
   return cancel;
+}
+
+// 轮询等待：账户快照的更新不经过回报回调，不会唤醒 Recorder 的条件变量，
+// 用 cv.wait_for 只能等满超时再判一次（既慢又像"靠超时兜底的通过"）。
+template <typename Pred>
+bool wait_until(Pred pred, int timeout_ms = 3000) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  return pred();
 }
 
 }  // namespace
@@ -557,6 +586,76 @@ TEST(TradeCtpSdkSession, AccountRefreshAfterFill) {
   const auto* reject = qft::domain::risk_gate::rejected(decision);
   ASSERT_NE(reject, nullptr) << "刷新后持仓 4 手，超限单必须被拒";
   EXPECT_EQ(reject->rule, qft::domain::risk_gate::RiskRule::PositionLimitExceeded);
+  qft::ctp_stub::reset();
+}
+
+// 复审 P1：合并窗口在默认配置下形同虚设——刷新后只隔 1ms 就允许下一次查询，
+// 一笔成交会连发资金+持仓三组查询，撞上 CTP 约 1 次/秒的查询流控后快照被判无效，
+// 风控从此拒单，而日志上只看得到"快照无效"。这里断言"事件风暴被压成 <= 2 次
+// 资金查询"，而不是像原来那样只断言"刷新发生过"（那种断言挡不住这个洞）。
+TEST(TradeCtpSdkSession, AccountRefreshMergesEventBurstIntoSingleQuery) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_auto_fill(true);
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderConfig cfg = config();
+  cfg.account_refresh_ms = 0;       // 只靠事件触发，不许周期刷新替它兜底
+  cfg.account_refresh_throttle_ms = 200;
+  sdk::TraderSdkAdapter adapter{cfg, binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  const std::uint64_t base = adapter.max_order_ref();
+  for (int i = 0; i < 5; ++i) {
+    submit_burst_order(binding, adapter, static_cast<qft::domain::OrderId>(i + 1),
+                       std::to_string(base + 1 + static_cast<std::uint64_t>(i)));
+  }
+  // 5 笔成交全部落库后，可用资金必须是一次查询读到的新值（800000 → 795000）。
+  std::int64_t seen = -1;
+  bool saw_expected = false;
+  ASSERT_TRUE(wait_until([&] {
+    const auto snap = adapter.account_snapshot();
+    seen = snap.valid() ? snap.available_raw : -1;
+    saw_expected = snap.valid() && snap.available_raw == 795000 * kScale;
+    return saw_expected;
+  })) << "available_raw=" << seen / kScale << " queries=" << qft::ctp_stub::account_query_count();
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  const int queries = qft::ctp_stub::account_query_count();
+  EXPECT_GE(queries, 1) << "成交后必须真的查过柜台";
+  EXPECT_LE(queries, 2) << "5 笔成交的事件风暴必须被合并窗口压成 <= 2 次资金查询";
+  qft::ctp_stub::reset();
+}
+
+// 复审 P1 续：查询在途时不得并发发下一次。并发查询会让柜台看到同一时刻多组
+// 请求并返回负值，快照被判无效；适配器必须等上一轮回来再发。
+TEST(TradeCtpSdkSession, AccountRefreshDoesNotOverlapWhileQueryInFlight) {
+  qft::ctp_stub::reset();
+  qft::ctp_stub::set_auto_fill(true);
+  qft::ctp_stub::set_account_query_delay_ms(400);  // 资金查询应答延迟 400ms
+  Recorder rec;
+  tc::OrderBinding binding;
+  sdk::TraderConfig cfg = config();
+  cfg.account_refresh_ms = 0;
+  cfg.account_refresh_throttle_ms = 200;
+  sdk::TraderSdkAdapter adapter{cfg, binding, [&](const sdk::Report& r) { rec.report(r); }};
+  ASSERT_TRUE(adapter.start(3000));
+
+  // 第一次资金查询：桩 400ms 后才应答，in-flight 持续中。
+  ASSERT_GE(adapter.query_account(), 0);
+  const int issued = qft::ctp_stub::account_query_count();
+  ASSERT_EQ(issued, 1);
+
+  const std::uint64_t base = adapter.max_order_ref();
+  for (int i = 0; i < 3; ++i) {
+    submit_burst_order(binding, adapter, static_cast<qft::domain::OrderId>(i + 1),
+                       std::to_string(base + 1 + static_cast<std::uint64_t>(i)));
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  EXPECT_EQ(qft::ctp_stub::account_query_count(), issued)
+      << "上一轮资金查询还在途，不得并发发第二次";
+  // 应答回来后，事件触发的刷新才允许发出：最多再补一轮，不能堆积。
+  std::this_thread::sleep_for(std::chrono::milliseconds(700));
+  EXPECT_LE(qft::ctp_stub::account_query_count() - issued, 1)
+      << "在途查询结束后最多补一次刷新，不能堆积成查询风暴";
   qft::ctp_stub::reset();
 }
 

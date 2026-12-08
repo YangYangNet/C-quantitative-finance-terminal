@@ -319,6 +319,15 @@ struct CtpOms {
     });
   }
 
+  // 撤单前必须先问一句：这笔单是不是已经到终态了。
+  // 已经成交/撤单/拒单的单再打撤单，领域层会判"非法状态迁移 Filled --cancel--> ?"，
+  // 整轮运行被判失败——把"已经结束"当成"需要结束"。
+  bool is_terminal(OrderId id) {
+    std::lock_guard<std::mutex> lock(mu);
+    const auto it = orders.find(id);
+    return it != orders.end() && it->second.is_terminal();
+  }
+
  private:
   void append_locked(Order& order, OrderEventData data) {
     const OrderEvent event{next_seq++, order.id, now_ts(), std::move(data)};
@@ -419,6 +428,8 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   }
   cancel_timeout_ms = optional_int(argc, argv, "--cancel-timeout-ms", 3000, 1);
   if (cancel_timeout_ms < 0) return 2;
+  // 严格模式：撤单未确认 / 对账告警必须让进程失败，而不是只打一行日志。
+  const bool strict = has_flag(argc, argv, "--strict");
 
   const OrderId ref = 1;
   Order seed = qft::domain::make_order(
@@ -461,6 +472,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   }
   if (oms.orders.empty()) oms.orders.emplace(ref, seed);
   int cancel_unconfirmed = 0;
+  int recon_warn = 0;
   const auto print_cancel_summary = [&] {
     if (cancel_after_ms > 0) {
       std::cerr << "撤单未确认数=" << cancel_unconfirmed << "\n";
@@ -568,31 +580,37 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     std::cout << "报单请求号=" << request_id << "\n";
     if (cancel_after_ms > 0) {
       std::this_thread::sleep_for(std::chrono::milliseconds(cancel_after_ms));
-      sdk::CancelRequest cancel;
-      cancel.order_ref = order_ref;
-      cancel.exchange_id = exchange;
-      cancel.instrument = instrument;
-      const auto entry = binding.find_by_ref(order_ref);
-      if (entry) {
-        cancel.order_sys_id = entry->order_sys_id;
-        cancel.front_id = entry->front_id;
-        cancel.session_id = entry->session_id;
-      }
-      // 撤单命令事件只落一次；重试是同一个撤单意图，不能重复推进状态机。
-      oms.project(ref, qft::domain::CancelEvent{});
-      bool confirmed = false;
-      for (int attempt = 1; attempt <= 3 && !confirmed; ++attempt) {
-        if (adapter.cancel(cancel) < 0) {
-          std::cerr << "撤单请求未提交 attempt=" << attempt << "\n";
-          break;
+      if (oms.is_terminal(ref)) {
+        // 已经到终态的单不需要撤单：往终态单打撤单会让领域层判"非法状态迁移
+        // Filled --cancel--> ?"，整轮运行被判失败——把"已经结束"当成"需要结束"。
+        std::cerr << "撤单跳过：订单已到终态\n";
+      } else {
+        sdk::CancelRequest cancel;
+        cancel.order_ref = order_ref;
+        cancel.exchange_id = exchange;
+        cancel.instrument = instrument;
+        const auto entry = binding.find_by_ref(order_ref);
+        if (entry) {
+          cancel.order_sys_id = entry->order_sys_id;
+          cancel.front_id = entry->front_id;
+          cancel.session_id = entry->session_id;
         }
-        const sdk::CancelAckResult ack = adapter.wait_cancel_ack(cancel_timeout_ms);
-        confirmed = ack == sdk::CancelAckResult::Accepted || oms.wait_canceled(0);
-        if (!confirmed && attempt < 3) {
-          std::cerr << "撤单未确认 attempt=" << attempt << "，重试\n";
+        // 撤单命令事件只落一次；重试是同一个撤单意图，不能重复推进状态机。
+        oms.project(ref, qft::domain::CancelEvent{});
+        bool confirmed = false;
+        for (int attempt = 1; attempt <= 3 && !confirmed; ++attempt) {
+          if (adapter.cancel(cancel) < 0) {
+            std::cerr << "撤单请求未提交 attempt=" << attempt << "\n";
+            break;
+          }
+          const sdk::CancelAckResult ack = adapter.wait_cancel_ack(cancel_timeout_ms);
+          confirmed = ack == sdk::CancelAckResult::Accepted || oms.wait_canceled(0);
+          if (!confirmed && attempt < 3) {
+            std::cerr << "撤单未确认 attempt=" << attempt << "，重试\n";
+          }
         }
+        if (!confirmed) ++cancel_unconfirmed;
       }
-      if (!confirmed) ++cancel_unconfirmed;
     }
     if (!oms.wait_terminal(static_cast<int>(wait_ms))) {
       std::cerr << "未在 " << wait_ms << "ms 内等到终态，不宣称闭环\n";
@@ -624,6 +642,7 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
           counter_orders.begin(), counter_orders.end(),
           [&](const tc::CtpOrderField& counter) { return counter.order_ref == entry->order_ref; });
       if (!found) {
+        ++recon_warn;
         std::cerr << "[recon-warn] 本地在途但柜台查无此单 ref=" << entry->order_ref
                   << " status=" << status_text(order) << "\n";
       }
@@ -648,7 +667,15 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     std::cout << "审计落库 " << oms.persisted_events << " 条事件；最终状态 "
               << status_text(local) << " filled=" << local.filled.v << " avg="
               << local.avg_fill_price.raw() << " cancel_unconfirmed=" << cancel_unconfirmed
-              << "\n";
+              << " recon_warn=" << recon_warn << "\n";
+  }
+  // 严格模式：撤单未确认或对账告警都不算通过。以前这两种情况只打印一行字，
+  // 退出码仍是 0，冒烟脚本只看退出码就会把"撤单三次没确认""柜台查无此单"
+  // 当成 PASS——那是把不确定当确定。
+  if (strict && (cancel_unconfirmed > 0 || recon_warn > 0)) {
+    std::cerr << "严格模式失败：撤单未确认 " << cancel_unconfirmed << "，对账告警 "
+              << recon_warn << "\n";
+    return 3;
   }
   return 0;
 #endif
@@ -661,9 +688,11 @@ int main(int argc, char** argv) {
     std::cout << "用法: qft-trade [--feed sim|ctp] [--db <path>] [--front ... --broker ... "
                  "--investor ... --app-id ... --auth-code ... --instrument ... --exchange ... "
                  "--price ... --qty ... --multiplier ... --last-price ...] "
-                 "[--account-refresh-ms <n>] [--cancel-after-ms <n>] [--cancel-timeout-ms <n>]\n"
+                 "[--account-refresh-ms <n>] [--cancel-after-ms <n>] [--cancel-timeout-ms <n>] "
+                 "[--strict]\n"
                  "  ctp 模式的权益/可用/保证金/持仓从柜台查询；--equity/--available 仅 sim 模式可用\n"
-                 "  --price/--last-price 都用定点解析（支持 3100.5）；--exchange 必填，不再默认 SHFE\n";
+                 "  --price/--last-price 都用定点解析（支持 3100.5）；--exchange 必填，不再默认 SHFE\n"
+                 "  --strict：撤单未确认或对账告警时以退出码 3 失败（默认只告警不失败）\n";
     return 0;
   }
   const std::string feed = option(argc, argv, "--feed", "sim");

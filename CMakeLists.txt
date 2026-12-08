@@ -19,6 +19,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     add_compile_options(/W4 /permissive- /utf-8 /WX)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    # Release 也要出 PDB：交易终端 7x24 跑在无人值守机器上，崩了只有地址没有
+    # 行号等于没法定位。/Zi 而不是 /ZI（/ZI 是 Edit&Continue，与优化共存有坑）。
+    # 链接侧 /DEBUG 会隐含打开 /INCREMENTAL，必须显式关掉，否则链接变慢还留 .ilk；
+    # 同时补回 /OPT:REF /OPT:ICF，否则 /DEBUG 会让这两项优化失效（产物虚胖）。
+    add_compile_options($<$<CONFIG:Release>:/Zi>)
+    # 每个链接选项各自一个生成表达式：把多个选项塞进同一条含空格的表达式里，
+    # CMake 生成命令行时按空白切分，会把闭合的 '>' 留在最后一个选项后面
+    # （link.exe 报 LNK1117 "OPT:ICF>" 语法错误）。
+    add_link_options($<$<CONFIG:Release>:/DEBUG>
+                     $<$<CONFIG:Release>:/INCREMENTAL:NO>
+                     $<$<CONFIG:Release>:/OPT:REF>
+                     $<$<CONFIG:Release>:/OPT:ICF>)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()
