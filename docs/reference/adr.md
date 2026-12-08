@@ -558,7 +558,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 **决策**：新增 `libs/trade_ctp`（`qft_trade_ctp`），只依赖 `qft_domain + qft_core`，**只做三件事**：① `to_input_order` 把订单意图翻译成 CTP 报单字段（合约代码必须由 `InstrumentRegistry` 提供，禁止用内部 `InstrumentId` 冒充）；② `OrderBinding` 维护 `OrderRef ↔ OrderId/ClientOrderId/OrderSysID` 映射，支持从柜台回报重绑定，并用 `seen_trade_ids` 把增量成交累加成累计量；③ `ReportTranslator` 把回报翻译成 `Ack/AckFill/Reject/Canceled/Fill` 事件并按 `(OrderRef,状态,累计量,提交状态)` 与 `TradeID` 双层去重。**适配器不调用 `apply_event`、不实现状态机**，事件交给 OMS 投影。核心不 include 厂商头，用中性字段结构承载，离线可单测。
 
-**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。可选 IO 层 `libs/trade_ctp_sdk` 包装 `ThostFtdcTraderApi`（完整认证/登录/结算确认链、发单、撤单、查单、`OnRtnOrder`/`OnRtnTrade`/拒单回报 → `ReportTranslator`），会话细节见 ADR-032。本机缺 `thosttraderapi_se.lib`，默认 OFF；CI 用 `debug-ctp` 桩编译与测试。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责；**真实 SimNow 联调尚未进行**，不得称作"已接通实盘 CTP"。
+**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。可选 IO 层 `libs/trade_ctp_sdk` 包装 `ThostFtdcTraderApi`（完整认证/登录/结算确认链、发单、撤单、查单、`OnRtnOrder`/`OnRtnTrade`/拒单回报 → `ReportTranslator`），会话细节见 ADR-032。本机缺 `thosttraderapi_se.lib`，默认 OFF；CI 用 `release-ctp` 桩编译与测试。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责；**真实 SimNow 联调尚未进行**，不得称作"已接通实盘 CTP"。
 
 **已知限制（P2，v1.0 前处理）**：`OrderBinding` 目前用 `OrderRef` 单键，CTP 只在会话内保证它唯一，断线重连换 session 后重号会命中旧绑定；`find_by_sys_id` 为线性扫描（成交回报 O(n)）。接真实会话层后改用 `(TradingDay, FrontID, SessionID, OrderRef)` 复合键并建 `OrderSysID` 索引，在此之前不得把重绑定表当作跨会话权威。
 
@@ -589,7 +589,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 2. `OnFrontDisconnected` 立即清 ready 并通过 `StatusSink` 告警；TCP 重连由 CTP SDK 自身完成，会话层只做指数退避的**重新认证链**，不在回调里二次 `Init`（避免多连接/资源交叉）。`trading_day_` 写入与读取加锁。
 3. `--feed ctp` 走同一套 OMS 投影：`recover_orders` → `RiskGate::check` → `Submit/Sent` → `ReportTranslator::to_input_order` → `ReqOrderInsert` → 回报逐条写 `order_events`/`orders` → 等终态或超时非零退出 → `ReqQryOrder/ReqQryTrade` 查单对账。撤单经 `ReqOrderAction`，`OnRspOrderAction`/`OnErrRtnOrderAction` 只告警不改订单状态，终态仍以 `OnRtnOrder` 为准。OrderRef 由登录回报 `MaxOrderRef` 播种 `OrderRefAllocator`，可用 `--order-ref` 覆盖。
 4. `AckFillEvent.price<=0` 表示"只确认量、无权威成交价"，domain 只推进 `filled` 不更新 `avg_fill_price`；`OnRtnOrder` 传 0，成交均价只来自 `OnRtnTrade`/查成交。拒单去重键有界（4096 条）。
-5. 新增 `debug-ctp` preset（`QFT_BUILD_TRADE_CTP_SDK=ON` + `QFT_CTP_SDK_STUB=ON`），仓库内桩头/桩库让会话层与 `--feed ctp` 进 CI；不提供过期合约/价格的默认假数据。
+5. 新增 `release-ctp` preset（`QFT_BUILD_TRADE_CTP_SDK=ON` + `QFT_CTP_SDK_STUB=ON`），仓库内桩头/桩库让会话层与 `--feed ctp` 进 CI；不提供过期合约/价格的默认假数据。
 
 **后果**：桩测试覆盖认证顺序、断线撤销 ready 后重登录、撤单、查单对账、成交均价，以及 CLI 成交/撤单/重启两条闭环；此前 265 行适配器代码从未进 CI 的缺口被堵上。撤单被拒、查询失败只通过 `StatusSink` 告警，不推进 domain 状态。仍是桩环境：真实 SimNow 认证、开/平今/平昨、真实断线恢复与夜盘对拍未验，不得据此宣称 M5 完成或打 `v0.5-ctp`。跨 session 的 OrderRef 单键与 `find_by_sys_id` 线性扫描仍是 P2，v1.0 前改复合键与索引。
 
@@ -602,7 +602,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 **决策**：
 1. `ctp_fields.hpp` 的常量表补齐官方 6.7.11 的字符枚举全表（Direction/Offset/PriceType/TimeCondition/VolumeCondition/ContingentCondition/HedgeFlag/ForceCloseReason/ActionFlag/OrderSubmitStatus/OrderStatus）。`kActionDelete='0'`、`kActionModify='3'`；SubmitStatus 用 `0/1/2/3/4/5/6`，拒单为 `4/5/6`。`is_rejected()` 同时覆盖三种拒单。
 2. 新增可选交叉校验：设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）指向官方 `include` 时，CMake 从 `ThostFtdcUserApiDataType.h` 的 `#define` 生成金标头，`TradeCtpProtocolGolden.EveryConstantMatchesVendorHeaderMacro` 把常量表逐条与厂商宏对拍；缺宏即配置失败，不静默跳过。已做过反向验证：把 `kActionDelete` 改回 `'3'` 会让该用例失败。
-3. `debug-ctp` 桩变严格：校验请求顺序（未认证不得登录、未登录不得确认结算、未就绪不得报单/撤单/查询），撤单 `ActionFlag != '0'` 直接回错误；可注入 `InsertRejected='4'` 与部分成交→补齐两条回报路径。桩头里的 `THOST_FTDC_AF_Delete` 也按官方改为 `'0'`。
+3. `release-ctp` 桩变严格：校验请求顺序（未认证不得登录、未登录不得确认结算、未就绪不得报单/撤单/查询），撤单 `ActionFlag != '0'` 直接回错误；可注入 `InsertRejected='4'` 与部分成交→补齐两条回报路径。桩头里的 `THOST_FTDC_AF_Delete` 也按官方改为 `'0'`。
 4. `Order` 为"先累计量后成交价"的乱序单独记定价进度：零价 `AckFill`/`QueryEvent` 只推进 `filled`，真实 `FillEvent` 从未定价段补价（初版用 `unpriced_filled`，后经 ADR-034 改为单调 `priced_qty`）。`orders` 快照持久化该列，恢复时双向比对。
 5. `OrderBinding` 全部操作内部加锁，查询返回 `BindingEntry` 快照副本而非内部指针；`ready`/`pending_queries` 状态修改与 `cv_.notify_all()` 放进同一把 `mu_` 作用域，消除丢唤醒。
 6. P2 顺手收口：`ReqOrderInsert` 提交失败与报单翻译失败都落 `RejectEvent`，DB 不再留下孤立的 Submitted。
@@ -625,9 +625,9 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 **背景**：本项目此前以 `debug` preset 作为唯一验收基线（`scripts/dev-build.ps1 -Preset debug`），理由是曾用 release preset 顶替而漏掉 `/WX` 的 C4702 不可达代码告警；`debug-ctp` 随之成为交易线的唯一桩测试入口。同时每轮验收要跑 Debug + Debug-ctp 两套全量构建与 ctest。实际使用者不参与本地调试，全部测试与验收由维护方负责，Debug 已经不是交付配置，继续把 Debug 当基线等于为不发布的配置支付双倍验证成本。
 
-**决策**：只编 Release，验收命令统一为 `scripts/dev-build.ps1 -Preset release` 与 `-Preset release-ctp`。依据有三条，均已逐项核对而非默认成立：① `/W4 /permissive- /utf-8 /WX` 写在顶层 `CMakeLists.txt` 的全局 `add_compile_options`，与 `CMAKE_BUILD_TYPE` 无关，Release 同样对告警致命，C4702 类漏检不会重现；② 全仓库没有运行期 `assert()`（只有 `static_assert`，编译期常量，不受 `NDEBUG` 影响），也没有 `#ifdef _DEBUG` 分支（仅有一个运行期环境变量 `QFT_LIVE_DEBUG`），Release 与 Debug 的行为差异只剩优化器；③ DuckDB 的 `/MD`↔`/MDd` ABI 守卫在 Release 下天然匹配官方预编译 DLL，不再需要为 Debug 单独准备一套依赖。配套改动：新增 `release-ctp`（仓库内桩）与 `release-ctp-real`（本机厂商 SDK）preset；`core-only` 改继承 `release`；`scripts/dev-build.ps1` 默认 preset 改为 `release`；`scripts/verify-m0.ps1` 与 `.github/workflows/ci.yml` 同步切到 `release` / `core-only` / `release-ctp`；`debug` 与 `debug-ctp` preset 保留，仅供偶发的 Debug 复现，不再是验收基线。文档与 README 中的"实测"数字必须用 Release 实测重填，不得沿用 Debug 的旧值。
+**决策**：只编 Release，验收命令统一为 `scripts/dev-build.ps1 -Preset release` 与 `-Preset release-ctp`。依据有三条，均已逐项核对而非默认成立：① `/W4 /permissive- /utf-8 /WX` 写在顶层 `CMakeLists.txt` 的全局 `add_compile_options`，与 `CMAKE_BUILD_TYPE` 无关，Release 同样对告警致命，C4702 类漏检不会重现；② 全仓库没有运行期 `assert()`（只有 `static_assert`，编译期常量，不受 `NDEBUG` 影响），也没有 `#ifdef _DEBUG` 分支（仅有一个运行期环境变量 `QFT_LIVE_DEBUG`），Release 与 Debug 的行为差异只剩优化器；③ DuckDB 的 `/MD`↔`/MDd` ABI 守卫在 Release 下天然匹配官方预编译 DLL，不再需要为 Debug 单独准备一套依赖。配套改动：新增 `release-ctp`（仓库内桩）与 `release-ctp-real`（本机厂商 SDK）preset；`core-only` 改继承 `release`；`scripts/dev-build.ps1` 默认 preset 改为 `release`；`scripts/verify-m0.ps1` 与 `.github/workflows/ci.yml` 同步切到 `release` / `core-only` / `release-ctp`；Debug 相关预设（`debug` / `debug-ctp` / `debug-ctp-real` / `vs2022-debug`）全部删除，不留作备用。文档与 README 中的"实测"数字必须用 Release 实测重填，不得沿用 Debug 的旧值。
 
-**后果**：CI 与本地只验证实际交付的配置，验收耗时下降，且不再有"Debug 能编、Release 编不过"这类只在发布前才暴露的差异。代价是 Debug 配置不再被持续编译，Debug 专属的编译器/运行库差异（例如迭代器调试级别相关问题）不会被自动发现；若将来需要对照排查，显式指定 `-Preset debug` / `-Preset debug-ctp` 仍可复现。验收口径同时由"Debug 全绿"改为"Release 全绿"，README、runbook、CI 步骤名与 preset 表中的测试数均以 Release 实测为准。
+**后果**：CI 与本地只验证实际交付的配置，验收耗时下降，且不再有"Debug 能编、Release 编不过"这类只在发布前才暴露的差异。代价是 Debug 配置不再被持续编译，Debug 专属的编译器/运行库差异（例如迭代器调试级别相关问题）不会被自动发现；若将来确需对照排查，显式新增一个 Debug 预设即可重建该配置。验收口径同时由"Debug 全绿"改为"Release 全绿"，README、runbook、CI 步骤名与 preset 表中的测试数均以 Release 实测为准。
 
 ---
 

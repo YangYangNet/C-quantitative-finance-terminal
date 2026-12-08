@@ -170,7 +170,7 @@ DuckDB 目标是否带当前构建配置（Debug/Release）的专用库，缺少
 使用 vcpkg 版本，本机默认用 `D:/Tools/vcpkg`，两边一致。Visual Studio 多配置生成器
 在 configure 期没有 `CMAKE_BUILD_TYPE`，守卫会直接放行（导入目标本身带 Debug/Release
 全套配置，实际配置在 build 期选择）。想用 VS 生成器可直接
-`cmake --preset vs2022`，再 `cmake --build --preset vs2022-debug --config Debug`。
+`cmake --preset vs2022`，再 `cmake --build --preset vs2022-release --config Release`。
 
 ### M1 实测验收（真实数据）
 

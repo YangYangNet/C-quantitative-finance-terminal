@@ -78,7 +78,7 @@ https://www.simnow.com.cn/static/resetPWDPage.action
 
 本项目**只编 Release**（ADR-035）：`/WX` 写在顶层 `add_compile_options`，与配置无关，
 Release 同样对告警致命；仓库里没有运行期 `assert()`，Release 与 Debug 的行为差异只剩
-优化器。`debug` / `debug-ctp` preset 保留，仅供偶发复现，不进 CI、不做验收。
+优化器。Debug 相关预设已全部删除，不留作备用。
 
 真实 SDK 放 `D:/Tools/ctp-sdk-6.7.11`：
 `lib/thosttraderapi_se.lib`、`bin/thosttraderapi_se.dll`、`include/*.h`。

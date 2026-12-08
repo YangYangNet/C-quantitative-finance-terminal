@@ -98,7 +98,7 @@ cmake --build --preset release
 ctest --preset release
 ```
 
-本项目只编 Release（ADR-035）：Debug 不是验收基线，`/WX` 是全局
+本项目只编 Release（ADR-035）：Debug 相关预设已全部删除，`/WX` 是全局
 `add_compile_options`，Release 同样对告警致命。
 
 交易 SDK（可选）单独用 `release-ctp` preset：`QFT_BUILD_TRADE_CTP_SDK=ON` +
