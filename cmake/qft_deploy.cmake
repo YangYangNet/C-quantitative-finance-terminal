@@ -3,6 +3,28 @@
 # 并带上按需加载的插件，避免用户手动改 PATH。
 # 注意：Qt DLL 放到 exe 旁后，插件前缀也变成 exe 目录；漏拷 tls 会让
 # QSslSocket 报 "No functional TLS backend was found"，wss 直接连不上。
+# 把非静态链接依赖的真实 DLL 拷到 exe 旁：gtest_discover_tests 在构建期
+# 启动测试 exe，缺 DLL 会直接让测试发现阶段失败（Qt/DuckDB 已踩过）。
+function(qft_deploy_linked_runtime target)
+  if(NOT WIN32)
+    return()
+  endif()
+  foreach(_dep IN LISTS ARGN)
+    if(NOT TARGET ${_dep})
+      continue()
+    endif()
+    get_target_property(_kind ${_dep} TYPE)
+    if(_kind STREQUAL "STATIC_LIBRARY" OR _kind STREQUAL "INTERFACE_LIBRARY")
+      continue()
+    endif()
+    add_custom_command(TARGET ${target} POST_BUILD
+      COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+              "$<TARGET_FILE:${_dep}>" "$<TARGET_FILE_DIR:${target}>"
+      VERBATIM
+    )
+  endforeach()
+endfunction()
+
 function(qft_deploy_qt_runtime target)
   if(NOT WIN32 OR NOT QT6_INSTALL_PREFIX)
     return()

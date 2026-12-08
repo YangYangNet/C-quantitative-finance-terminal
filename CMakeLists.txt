@@ -19,6 +19,18 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if(MSVC)
     add_compile_options(/W4 /permissive- /utf-8 /WX)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
+    # Release 也要出 PDB：交易终端 7x24 跑在无人值守机器上，崩了只有地址没有
+    # 行号等于没法定位。/Zi 而不是 /ZI（/ZI 是 Edit&Continue，与优化共存有坑）。
+    # 链接侧 /DEBUG 会隐含打开 /INCREMENTAL，必须显式关掉，否则链接变慢还留 .ilk；
+    # 同时补回 /OPT:REF /OPT:ICF，否则 /DEBUG 会让这两项优化失效（产物虚胖）。
+    add_compile_options($<$<CONFIG:Release>:/Zi>)
+    # 每个链接选项各自一个生成表达式：把多个选项塞进同一条含空格的表达式里，
+    # CMake 生成命令行时按空白切分，会把闭合的 '>' 留在最后一个选项后面
+    # （link.exe 报 LNK1117 "OPT:ICF>" 语法错误）。
+    add_link_options($<$<CONFIG:Release>:/DEBUG>
+                     $<$<CONFIG:Release>:/INCREMENTAL:NO>
+                     $<$<CONFIG:Release>:/OPT:REF>
+                     $<$<CONFIG:Release>:/OPT:ICF>)
 else()
     add_compile_options(-Wall -Wextra -Wpedantic -Werror)
 endif()
@@ -105,6 +117,14 @@ endif()
 # Build targets
 # ---------------------------------------------------------------------------
 add_subdirectory(libs/core)
+# 领域层：core ← domain ← {engine, simtrade, storage, trade_ctp}，单向依赖。
+add_subdirectory(libs/domain)
+add_subdirectory(libs/simtrade)
+add_subdirectory(libs/trade_ctp)
+option(QFT_BUILD_TRADE_CTP_SDK "Build the optional CTP trader SDK session adapter" OFF)
+# CI 用桩头/桩库编译并测试会话层；桩不连接柜台，不能当实盘联调证据。
+option(QFT_CTP_SDK_STUB "Use the in-repo CTP trader API test stub" OFF)
+add_subdirectory(libs/trade_ctp_sdk)
 add_subdirectory(libs/indicators)
 add_subdirectory(storage)
 add_subdirectory(libs/engine)
@@ -130,7 +150,8 @@ endif()
 # ---------------------------------------------------------------------------
 include(GNUInstallDirs)
 
-set(_qft_install_targets qft_cli qft_core qft_indicators qft_storage qft_engine qft_market qft_market_ctp)
+set(_qft_install_targets qft_cli qft_core qft_domain qft_simtrade qft_trade_ctp qft_indicators
+                        qft_storage qft_engine qft_market qft_market_ctp)
 if(QFT_BUILD_CTP_SDK)
     list(APPEND _qft_install_targets qft_market_ctp_sdk)
 endif()
@@ -146,6 +167,9 @@ install(TARGETS ${_qft_install_targets}
     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
 )
 install(DIRECTORY libs/core/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY libs/domain/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY libs/simtrade/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(DIRECTORY libs/trade_ctp/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY libs/indicators/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY storage/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY libs/engine/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})

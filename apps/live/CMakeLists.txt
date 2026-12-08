@@ -22,3 +22,20 @@ endif()
 # qft-live 是直接给用户的命令行程序：不能要求用户先设 QT_ROOT/PATH。
 include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
 qft_deploy_qt_runtime(qft_live Core Network)
+
+# 交易侧离线入口：不依赖 Qt，--feed sim 可独立跑通审计落库与重启恢复。
+add_executable(qft_trade trade_main.cpp)
+set_target_properties(qft_trade PROPERTIES OUTPUT_NAME qft-trade)
+target_link_libraries(qft_trade PRIVATE qft_simtrade qft_storage qft_trade_ctp qft_domain qft_core)
+if(TARGET qft_trade_ctp_sdk)
+    target_link_libraries(qft_trade PRIVATE qft_trade_ctp_sdk)
+    # 真实厂商 SDK 的导入库只带链接期符号，运行时 DLL 必须放在 exe 旁边；
+    # 桩构建没有这份 DLL，跳过。
+    if(WIN32 AND NOT QFT_CTP_SDK_STUB AND QFT_CTP_SDK_ROOT)
+        add_custom_command(TARGET qft_trade POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${QFT_CTP_SDK_ROOT}/bin/thosttraderapi_se.dll"
+                "$<TARGET_FILE_DIR:qft_trade>")
+    endif()
+endif()
+qft_deploy_linked_runtime(qft_trade sqlite3 duckdb)

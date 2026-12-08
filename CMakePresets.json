@@ -16,23 +16,43 @@
       }
     },
     {
-      "name": "debug",
-      "displayName": "Debug - MSVC x64 / Qt 6.12 (Ninja)",
-      "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Debug" }
-    },
-    {
       "name": "release",
       "displayName": "Release - MSVC x64 / Qt 6.12 (Ninja)",
       "inherits": "base",
-      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "QFT_CTP_HEADER_DIR": "$env{QFT_CTP_HEADER_DIR}"
+      }
     },
     {
       "name": "core-only",
-      "displayName": "Debug - core + cli only (no Qt)",
-      "inherits": "debug",
+      "displayName": "Release - core + cli only (no Qt)",
+      "inherits": "release",
       "binaryDir": "${sourceDir}/build/core-only",
       "cacheVariables": { "QFT_BUILD_DESKTOP": "OFF" }
+    },
+    {
+      "name": "release-ctp",
+      "displayName": "Release - CTP trader SDK via in-repo test stub",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/release-ctp",
+      "cacheVariables": {
+        "QFT_BUILD_TRADE_CTP_SDK": "ON",
+        "QFT_CTP_SDK_STUB": "ON",
+        "QFT_CTP_HEADER_DIR": "$env{QFT_CTP_HEADER_DIR}"
+      }
+    },
+    {
+      "name": "release-ctp-real",
+      "displayName": "Release - CTP trader SDK via locally installed vendor SDK",
+      "inherits": "release",
+      "binaryDir": "${sourceDir}/build/release-ctp-real",
+      "cacheVariables": {
+        "QFT_BUILD_TRADE_CTP_SDK": "ON",
+        "QFT_CTP_SDK_STUB": "OFF",
+        "QFT_CTP_SDK_ROOT": "$env{QFT_CTP_SDK_ROOT}",
+        "QFT_CTP_HEADER_DIR": "$env{QFT_CTP_HEADER_DIR}"
+      }
     },
     {
       "name": "vs2022",
@@ -52,18 +72,13 @@
     }
   ],
   "buildPresets": [
-    { "name": "debug", "configurePreset": "debug" },
     { "name": "release", "configurePreset": "release" },
     { "name": "core-only", "configurePreset": "core-only" },
-    { "name": "vs2022-debug", "configurePreset": "vs2022", "configuration": "Debug" },
+    { "name": "release-ctp", "configurePreset": "release-ctp" },
+    { "name": "release-ctp-real", "configurePreset": "release-ctp-real" },
     { "name": "vs2022-release", "configurePreset": "vs2022", "configuration": "Release" }
   ],
   "testPresets": [
-    {
-      "name": "debug",
-      "configurePreset": "debug",
-      "output": { "outputOnFailure": true, "verbosity": "default" }
-    },
     {
       "name": "release",
       "configurePreset": "release",
@@ -75,9 +90,13 @@
       "output": { "outputOnFailure": true, "verbosity": "default" }
     },
     {
-      "name": "vs2022-debug",
-      "configurePreset": "vs2022",
-      "configuration": "Debug",
+      "name": "release-ctp",
+      "configurePreset": "release-ctp",
+      "output": { "outputOnFailure": true, "verbosity": "default" }
+    },
+    {
+      "name": "release-ctp-real",
+      "configurePreset": "release-ctp-real",
       "output": { "outputOnFailure": true, "verbosity": "default" }
     },
     {

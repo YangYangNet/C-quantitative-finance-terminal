@@ -4,6 +4,7 @@ add_library(qft_core STATIC
     src/time.cpp
     src/log.cpp
     src/config.cpp
+    src/guard.cpp
 )
 
 # 生成的 version.hpp 与手写头文件同一 include 根。

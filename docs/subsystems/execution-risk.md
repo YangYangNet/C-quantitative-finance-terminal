@@ -1,6 +1,10 @@
 # 交易执行与风控
 
 > 状态：设计基线 v0.1 · 实盘代码的第一原则：**假设每一条网络消息都会丢、会重、会迟到**。
+>
+> CTP 交易侧的账户快照口径与 SimNow 四步联调操作见
+> [`docs/engineering/simnow-runbook.md`](../engineering/simnow-runbook.md)：
+> 权益/可用/保证金/持仓来自柜台查询，手填参数只允许用于 sim 模式。
 
 ## 1. 执行链路
 
@@ -39,6 +43,8 @@ public:
 ```
 
 `send_order` 必须**幂等**：同一个 `ClientOrderId` 重复提交，适配器返回"已存在"而不是重复下单。
+
+CTP 实现见 `libs/trade_ctp`（[ADR-030/032](../reference/adr.md)）：核心只做**报单字段翻译 + OrderRef 重绑定 + 回报去重**，把 `OnRtnOrder/OnRtnTrade` 翻成 `domain::OrderEventData` 后交给 OMS 的 `apply_event`，**不自带状态机**。关键语义：`OnRtnOrder.VolumeTraded` 是累计量（翻成 `AckFillEvent`），`OnRtnTrade.Volume` 是本次增量（在 `OrderBinding` 里按 `TradeID` 去重后累加再翻成 `FillEvent`）；`OrderSubmitStatus=InsertRejected` 才是拒单权威信号。`OnRtnOrder` 的 `LimitPrice` 是委托价，翻译出的 `AckFillEvent.price` 必须为 0，domain 遇到 0 只推进累计量、不更新均价；均价只由 `OnRtnTrade` / `ReqQryTrade` 的成交价决定。合约代码必须由 `InstrumentRegistry` 提供，不能拿内部 `InstrumentId` 当交易所代码。真实 `TraderApi` 会话层已按 6.7.11 实现认证链，但**尚未做 SimNow 实盘联调**，本模块不可称为"已接通实盘 CTP"。
 
 ## 3. CTP 交易适配器
 
@@ -88,11 +94,16 @@ f.UserForceClose    = 0;
 std::strncpy(f.OrderRef, next_order_ref(), ...);
 ```
 
-- 上期所区分平今/平昨：`THOST_FTDC_OF_CloseToday` / `THOST_FTDC_OF_CloseYesterday`；其他交易所用 `Close` 即可。适配器根据交易所与持仓自动选择（见 [领域模型](../architecture/domain-model.md)）。
+- 上期所区分平今/平昨：`THOST_FTDC_OF_CloseToday='3'` / `THOST_FTDC_OF_CloseYesterday='4'`；`'2'` 是强平，绝不能当平今。其他交易所用 `Close='1'`。`Offset::Auto` 不是协议值：由 OMS 按持仓拆分后指定，翻译层遇 Auto 直接报错（ADR-031）。
+- 所有 CTP 常量集中在 `libs/trade_ctp/include/qft/trade_ctp/ctp_fields.hpp` 的 `ctp_const` 表，来源为 CTP 6.7.11 `ThostFtdcUserApiDataType.h`；`TradeCtpProtocolGolden` 逐条对拍。日历/有效期注意：`LimitPrice='2'`、`AnyPrice='1'`、`GFD='3'`、`GTC='5'`、`IOC='1'`、FOK=`IOC+CV('3')`。
 - 报单引用 `OrderRef` 是本地字符串，配合 `FrontID`+`SessionID` 唯一标识一笔单；`OrderSysID` 是交易所编号，成交回报用它关联。
 - 流控：CTP 对报单/查询有每秒限制（通常查询 1 次/秒）。适配器内置令牌桶，超限排队，**不要**在回调里直接查询。
 - 错误处理：`OnRspOrderInsert` / `OnErrRtnOrderInsert` 返回错误码；`OnRtnOrder` 的 `OrderStatus` 是权威状态；`OnRtnTrade` 是成交。
 - 编码：所有 `char*` 错误信息是 GBK，转 UTF-8 后落日志。
+
+**离线闭环**：`qft-trade --feed sim --db data/orders.db` 用固定种子剧本跑「下单 → 回报 → 审计落库」；再次执行同一命令，空 OMS 从 SQLite 按 `event_seq` 重放并与快照逐字段比对后打印终态。该模式不连接柜台，不能替代真实联调。
+
+**CTP 会话与审计闭环**：`--feed ctp` 在 `QFT_BUILD_TRADE_CTP_SDK=ON` 时走真实 SDK 或 CI 桩：先由 `OnFrontConnected` 触发 `ReqAuthenticate`，认证成功才 `ReqUserLogin`，登录成功才 `ReqSettlementInfoConfirm`，收到该应答成功才算 ready。断线即撤销 ready 并告警，CTP 前置由 SDK 自动重连，会话层按退避重走认证链，不在回调里二次 `Init`。入口必须先过 `RiskGate::check`（合约乘数由 `--multiplier` 从合约表带入），再 `Submit/Sent → ReqOrderInsert → Ack/AckFill/Fill → SQLite`，等终态或超时失败；支持 `--cancel-after-ms` 撤单与重启 `ReqQryOrder/ReqQryTrade` 对账。合约、价格、权益、可用、最新价、乘数都必须显式传入，不再用过期合约 rb2601/3500 的假默认值。`release-ctp` preset 用仓库内桩编译并测试这条路径（含成交/撤单/重启/断线重登录）。桩按官方 6.7.11 校验协议顺序与撤单 `ActionFlag='0'`（`'3'` 是改单），并能注入 `OrderSubmitStatus='4'` 真拒单与部分成交；协议常量 golden 在设置 `QFT_CTP_HEADER_DIR` 时逐条对拍厂商头（ADR-033）。`OnRtnOrder` 的零价累计量只推进 `filled`，均价只由 `OnRtnTrade`/查成交补齐；定价进度是显式单调的 `priced_qty`（只增不减，`cumulative <= priced_qty` 的旧回报直接忽略），快照持久化该列供重启恢复，回放旧成交不会把均价撑漂（ADR-034）。但**桩测试不等于 SimNow 联调**：当前本机缺 `thosttraderapi_se.lib`，实盘认证、开/平今/平昨、真实断线恢复仍待权限恢复后实测（ADR-030/031/032/033）。
 
 ### 3.3 撤单与查询
 
@@ -132,7 +143,7 @@ std::strncpy(f.OrderRef, next_order_ref(), ...);
 | 检查 | 规则（默认） | 违反动作 |
 |---|---|---|
 | 实盘开关 | 全局开关关闭时只允许模拟 | 拒单 |
-| 单笔名义金额 | ≤ 账户权益 × 20% | 拒单 |
+| 单笔名义金额 | **价 × 手数 × 合约乘数** ≤ 账户权益 × 20%（乘数由合约表带入，如 rb=10、i=100） | 拒单 |
 | 单合约持仓 | ≤ 该合约限额（配置） | 拒单 |
 | 总杠杆 | 期货保证金占用 ≤ 权益 × 80% | 拒单 |
 | 价格偏离 | 限价与最新价偏离 > 5% | 拒单（防胖手指） |
@@ -144,6 +155,8 @@ std::strncpy(f.OrderRef, next_order_ref(), ...);
 | 自成交 | 同账户反方向可成交价 | 拒单/改价 |
 
 所有阈值来自 `RiskLimits` 配置，可按策略/账户覆盖；拒单必须产生 `RiskReject` 事件并可追溯原因码。
+
+**M5 实现边界**：事前检查已落地为纯函数 `qft::domain::risk_gate::check(request, account_snapshot, limits) -> Allow | Reject{rule, reason}`（见 ADR-029）。名义金额统一按 **价 × 手数 × 合约乘数** 计算，乘数由调用方填入 `RiskRequest::qty_multiplier`（默认 1 仅适用于无乘数品种），两级乘法分别判溢出；漏乘会把 rb/i 的风险敞口低估 10~100 倍。它不做 IO、不持有连接、不读时钟，同一输入必得同一决策；金额比较走 core 的 1e-8 定点，不引入 double 累加。**拒单原因由调用方 OMS 投递 `RejectEvent{reason}` 写进 `order_events`**，风控本体不碰审计表；`Created --local_reject--> Rejected` 已在订单状态机实现，重放后 `Order::reject_reason` 可复原。表中"报单频率"用快照里的 `orders_in_window` 与 `max_orders_per_window` 表达，时间窗口由调用方维护。§6.2/§6.3 的事中监控与熔断尚未落地，不属于该纯函数。
 
 ### 6.2 事中监控（每个 tick / 每秒）
 

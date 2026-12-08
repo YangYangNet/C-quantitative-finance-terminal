@@ -16,6 +16,7 @@ enum class Status : int {
   // 调用方据此区分"配置写错"和"数据内容非法"。
   numeric_parse_error = 1005,
   arithmetic_overflow = 1006,
+  invalid_transition = 5003,  // 订单状态机非法迁移（docs/reference/appendix.md §E）
   internal_error = 9001,
 };
 

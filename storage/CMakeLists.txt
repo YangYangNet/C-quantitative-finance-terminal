@@ -3,6 +3,7 @@ add_library(qft_storage STATIC
     src/replay_feed.cpp
     src/dataset.cpp
     src/reference_data.cpp
+    src/order_store.cpp
 )
 
 target_include_directories(qft_storage PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -23,7 +24,19 @@ else()
     message(FATAL_ERROR "DuckDB 已找到，但没有可链接的 CMake target")
 endif()
 
-# qft_core 的 Result 类型出现在公共头文件里，必须 PUBLIC；
-# duckdb 只在 .cpp 内部使用、公共头文件不暴露其类型，PRIVATE 即可
+# 订单审计表：SQLite 工作区，与 DuckDB 数据湖查询并存，互不替代。
+# vcpkg 的 SQLite3 config 在不同版本里目标名不一致，逐个探测。
+# vcpkg 的 sqlite3 port 导出 unofficial-sqlite3 config / unofficial::sqlite3::sqlite3；
+# GLOBAL：测试目录要按真实目标名部署 sqlite3.dll，否则构建期 gtest 发现会 0xc0000135。
+find_package(unofficial-sqlite3 CONFIG REQUIRED GLOBAL)
+if(TARGET unofficial::sqlite3::sqlite3)
+    set(_qft_sqlite_target unofficial::sqlite3::sqlite3)
+else()
+    message(FATAL_ERROR "sqlite3 已找到，但没有可链接的 CMake target")
+endif()
+
+# qft_core / qft_domain 的类型出现在公共头文件里，必须 PUBLIC；
+# duckdb / sqlite3 只在 .cpp 内部使用、公共头文件不暴露其类型，PRIVATE 即可
 # （静态库链接期 CMake 仍会以 LINK_ONLY 形式传递给消费者）。
-target_link_libraries(qft_storage PUBLIC qft_core PRIVATE ${_qft_duckdb_target})
+target_link_libraries(qft_storage PUBLIC qft_core qft_domain
+    PRIVATE ${_qft_duckdb_target} ${_qft_sqlite_target})

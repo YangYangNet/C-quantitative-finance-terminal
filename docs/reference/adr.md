@@ -507,6 +507,155 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-026：领域层独立，两套 Fill 的收敛期限
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：`docs/architecture/architecture.md §8` 与 `docs/architecture/domain-model.md` 早已规划 `libs/domain / qft_domain`，但代码里只有 `core / engine / indicators / market / market_ws`，订单概念无处安放。M5 交易侧若把状态机塞进 `libs/engine`，会连带把 DuckDB、回测配置和"下一根 open 撮合"语义拖进实盘路径；塞进 `core` 则混淆基础设施与业务语义。
+
+**决策**：
+1. 新增 `libs/domain`（目标 `qft_domain`），实现 `docs/architecture/domain-model.md §6` 的 `Order / OrderStatus / OrderEvent / Fill` 与迁移表。依赖方向固定为单向：`core ← domain ← {engine, storage, trade_ctp}`；`market` 不依赖 domain。领域层不含 Qt / duckdb / CTP / storage 类型，只用 core 的 UTC ns 时间与 1e-8 定点。CI 由 `tests/check_domain_deps.cmake` 静态守卫，命中即失败。
+2. 状态机事件化：每个 `OrderEvent` 带全局单调 `event_seq`，重复 seq 幂等跳过，累计成交量只认增长，终态只接受迟到成交/查询回报更新统计而不改状态。这样在线乱序到达与按 `event_seq` 排序重放收敛到同一终态，支撑 M5 验收 B/C。`transition()` 只返回 `optional<OrderStatus>`（nullopt = 非法迁移）；错误码 5003 由 `apply_event` / `replay_events` 在真的违反不变量时返回（文档只增不改）。
+3. `engine::Fill/Trade`（回测成交，含 signal/fill bar 与滑点）与 `domain::Fill`（成交流水，含 broker_trade_id 去重）**v1 有意并存**：domain 只服务 M5 交易侧，回测侧继续用自己的类型，避免一次性改动 M3 已全绿的行为。收敛期限：M6 组合层引入时统一为 `domain::Fill`，届时回测成交的因果字段作为独立元数据附着，不再各自定义成交。
+4. **拒单后迟到成交（脏数据）的降级位置：选 domain 层，不在 `trade_ctp` 适配器捕获错误码**。`Rejected` 收到迟到的 `FillEvent` / `AckFillEvent` 时，`Order::inconsistent_late_fill` 加一；收到 `QueryEvent` 时只记录 seq 并忽略、不计数——查询确认不是成交，算进"脏成交"会歪曲运营语义。三类事件状态与成交量都不变，`apply_event` 返回 ok。理由：柜台先拒单后补推成交在实盘真实存在；若返回 5003 会中断整条 `replay_events`，一条脏事件就能让全天对账失败。计数落在 Order 上而不是单独的 ApplyStats，是为了让在线状态与按 seq 重放得到同一个计数，验收 C 可直接逐字段比对。适配器层仍捕获 5003，但只用于真正的非法迁移（如累计量倒退），不得靠错误码猜测脏事件。
+
+**后果**：正面——交易侧前四个提交（domain / SimTrader / 审计 / RiskGate）不碰任何 CTP 头文件，CI 不依赖 SimNow 权限即可全绿；回测侧零改动。负面——短期内两处 Fill 类型并存，跨层传递需显式转换，M6 前不得把 `domain::Fill` 直接塞进回测结果。
+
+---
+
+## ADR-027：模拟交易层独立于回测引擎
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：M5 需要一个可复现的模拟柜台，用来在不开实盘权限的情况下验证订单生命周期、重启后的序号连续性与事件重放。`libs/engine` 里的 `BacktestClock / BacktestConfig / SimBroker` 属于回测执行器，耦合 DuckDB 与 bar 语义；把模拟盘撮合塞进去会打破 ADR-026 的依赖方向。
+
+**决策**：新增 `libs/simtrade`（目标 `qft_simtrade`），只依赖 `qft_domain + qft_core`，不引用 `engine / storage / CTP / Qt`。内含 `scenario`（固定种子 mt19937、400 笔剧本）、`matching_engine`（市价立即成交、限价穿越按 tick 逐段成交，输出增量成交明细）、`sim_trader`（submit/cancel/query + 回报投递，OrderRef 与 event_seq 带游标以支持重建）。剧本 `submit_tick` 必须非降序，固定种子指纹由单测锁定，避免"全部订单挤在最后一 tick"的伪通过。
+
+**后果**：A/B/C 验收直接落成 ctest：A 逐笔终态与成交明细/守恒式对齐，**B1**（不是完整 B）只覆盖 OrderRef 递增与旧回报幂等，空 OMS 从事件表恢复由 B' 单独验，C 按 seq 重放与在线逐字段相等。失败断言打印首个不一致的订单号、字段、期望/实际与该订单完整事件序列，保证 400 笔规模下可定位。模拟撮合与回测撮合是两套独立模型，不可把本层成交塞回回测结果；M6 统一 Fill 类型时仍需分别保留各自因果字段。
+
+---
+
+## ADR-028：订单审计落在 SQLite 事务表，恢复不一致即拒绝启动
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：M5 验收 B 还缺"新进程 + 空 OMS + 从事件表重建 + 与快照逐字段比对"。仓库里 DuckDB 只用于 Parquet 数据湖查询（ADR-005），SQLite 工作区是已接受的设计（ADR-006）但当时没有代码封装；把订单审计塞进 DuckDB 会把 OLTP 幂等写入混进只读分析层。
+
+**决策**：在 `qft_storage` 内新增 `order_store`，用 SQLite/WAL 建 `orders` 与 `order_events` 两张表，`event_seq` 主键 + `INSERT OR IGNORE` 保证重复投递天然幂等；每 tick 攒一批单事务提交。恢复函数按 `event_seq` 重放后与 `orders` 快照逐字段比对，累计 `inconsistent_recovery`，非零即拒绝启动。`qft_simtrade` 不引用 SQLite，存储是它的消费者。
+
+**后果**：多一个 vcpkg 依赖（sqlite3），但依赖方向保持 `core ← domain ← {simtrade, storage}`；重放所需的下单参数由调用方种子函数提供（测试来自剧本，实盘由在途订单回报重绑定）。拒绝启动优于静默带病运行：脏账本一旦继续交易，后续所有终态与守恒断言都失去意义。
+
+---
+
+## ADR-029：事前风控是纯函数，拒单原因由调用方入审计
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：`execution-risk.md §6.1` 列了 11 条事前规则。若风控自己写日志/发回报，它就要持有 SQLite 连接或 OMS 指针，既无法脱离 IO 单测，也会让"是否放行"依赖外部状态。此外领域模型有 `Created --local_reject--> Rejected` 一条边，但状态机此前只实现了 `Submitted/Unknown --reject--> Rejected`，事前拒单无法落到订单上，事后无法解释"这笔为什么没发"。
+
+**决策**：`libs/domain` 新增 `risk_gate`：`check(request, account_snapshot, limits) -> Allow | Reject{rule, reason}`，无 IO、无连接、无时钟、不改入参，固定短路顺序保证同样输入原因稳定；金额比较走 core 定点，不引入 double 累加。规则集对应 §6.1（实盘开关、名义金额、持仓、杠杆、价格偏离、单量、频率、重复单、时段、可用资金、自成交），每条至少一个可触发单测。**拒单原因由调用方 OMS 投递 `RejectEvent{reason}` 落 `order_events`**，风控本体不碰审计表；`RejectEvent` 增补 `Created -> Rejected` 的 `local_reject` 迁移，与领域模型 §6 对齐。
+
+**后果**：风控可纯函数单测，OMS 承担唯一写入口，避免风控和存储双向依赖。拒单原因随事件入表，空 OMS 重放后 `Order::reject_reason` 逐字段复原（复用 B' 的 `check_order_equal`）。阈值来自 `RiskLimits` 配置，不含 Kill Switch/事中熔断（那是 §6.2/§6.3 的状态机与 IO，不属于本纯函数）。
+
+---
+
+## ADR-030：交易 CTP 适配器只做翻译、重绑定与回报去重
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：CTP 的 `OnRtnOrder`/`OnRtnTrade` 与本地订单状态机是两套语义：CTP 用 `OrderRef`+`FrontID`+`SessionID` 标识报单，`VolumeTraded` 是累计量而 `OnRtnTrade.Volume` 是增量，`OrderSubmitStatus` 才是拒单权威信号。若在适配器里再写一份状态判断，就会与 `domain::apply_event` 形成两套真相，违反 ADR-026。
+
+**决策**：新增 `libs/trade_ctp`（`qft_trade_ctp`），只依赖 `qft_domain + qft_core`，**只做三件事**：① `to_input_order` 把订单意图翻译成 CTP 报单字段（合约代码必须由 `InstrumentRegistry` 提供，禁止用内部 `InstrumentId` 冒充）；② `OrderBinding` 维护 `OrderRef ↔ OrderId/ClientOrderId/OrderSysID` 映射，支持从柜台回报重绑定，并用 `seen_trade_ids` 把增量成交累加成累计量；③ `ReportTranslator` 把回报翻译成 `Ack/AckFill/Reject/Canceled/Fill` 事件并按 `(OrderRef,状态,累计量,提交状态)` 与 `TradeID` 双层去重。**适配器不调用 `apply_event`、不实现状态机**，事件交给 OMS 投影。核心不 include 厂商头，用中性字段结构承载，离线可单测。
+
+**后果**：CTP 语义差异被收在翻译边界内，领域层保持单一状态机；重复回报在翻译层就被消化，不会污染事件日志。可选 IO 层 `libs/trade_ctp_sdk` 包装 `ThostFtdcTraderApi`（完整认证/登录/结算确认链、发单、撤单、查单、`OnRtnOrder`/`OnRtnTrade`/拒单回报 → `ReportTranslator`），会话细节见 ADR-032。本机缺 `thosttraderapi_se.lib`，默认 OFF；CI 用 `release-ctp` 桩编译与测试。订单编号从 `MaxOrderRef` 之后分配，跨交易日重置由调用方负责；**真实 SimNow 联调尚未进行**，不得称作"已接通实盘 CTP"。
+
+**已知限制（P2，v1.0 前处理）**：`OrderBinding` 目前用 `OrderRef` 单键，CTP 只在会话内保证它唯一，断线重连换 session 后重号会命中旧绑定；`find_by_sys_id` 为线性扫描（成交回报 O(n)）。接真实会话层后改用 `(TradingDay, FrontID, SessionID, OrderRef)` 复合键并建 `OrderSysID` 索引，在此之前不得把重绑定表当作跨会话权威。
+
+---
+
+## ADR-031：协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查
+
+**状态**：Accepted（2026-12-07）
+
+**背景**：`to_input_order` 初版把 `OrderPriceType`、`CombOffsetFlag`、`TimeCondition/VolumeCondition` 和 `ContingentCondition` 写成魔法字符，实际值全部错位：限价单按市价报出、平今被当强平、`Day` 按 GFS 有效、FOK 语义丢失、止损单退化为普通限价。业务单测只验"字段非空"，无法发现协议常量抄反。风控同样漏掉合约乘数：rb=10、i=100，按 `价×手数` 会把风险敞口低估 10~100 倍。恢复比对只查"快照有、事件无"，事件多出的订单会静默重建且不参与比对。
+
+**决策**：
+1. 在 `ctp_fields.hpp` 建唯一常量表 `ctp_const`，逐条标注 `ThostFtdcUserApiDataType.h` 来源；翻译层只引用名字。`TradeCtpProtocolGolden` 逐条对拍。**以官方头文件为准**：`LimitPrice='2'`、`AnyPrice='1'`、`CloseToday='3'`、`CloseYesterday='4'`（`ForceClose='2'`），`IOC='1'`、`GFD='3'`（`'2'` 是 GFS）、`GTC='5'`，FOK = `IOC('1') + CV('3')`，`LastPriceGreaterThanStopPrice='5'`、`LastPriceLesserThanStopPrice='7'`（`'6'` 是 GreaterEqual），`Speculation='1'`、`Hedge='3'`。
+2. `Offset::Auto` 是"平今优先还是平昨优先"的业务决策，无协议值：`offset_flag_of` 返回 `nullopt`，`to_input_order` 返回 `Result` 错误，由 OMS 按持仓拆分后再翻译。Stop/StopLimit 必须带有效止损价与触发条件，否则报错。
+3. 风控名义金额统一为 **价 × 手数 × 合约乘数**。乘数由 `RiskRequest::qty_multiplier` 从合约表带入（默认 1 只对无乘数品种正确），两级乘法各自判溢出，拒单原因写出带乘数后的金额。
+4. `recover_orders` 双向比对：既查"快照有、事件无"，也查"事件有、快照无"；任一不符累计 `inconsistent_recovery` 并拒绝启动。
+
+**后果**：协议语义由 golden 测试守住，常量再写反会被逐条断言抓住；风控阈值不再随品种乘数失真。新增依赖：`RiskRequest` 调用方必须提供正确乘数，否则默认 1 仍可能低估——上线前须用合约表覆盖校验。真实 CTP 联调仍需 SimNow 权限恢复后按开/平今/平昨逐项验。
+
+---
+
+## ADR-032：交易会话走完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp`
+
+**背景**：上一版把 `auth_code` 塞进 `ReqUserLogin.ProtocolInfo`，且 `start()` 在 `Init()` 后立刻登录；SimNow 强制终端认证时直接认证失败。`OnFrontConnected`/`OnFrontDisconnected` 没接，断线后 `logged_in_` 仍为 true、没有重登录和告警。`--feed ctp` 的 `ReportSink` 是空 lambda，`submit()` 后立刻 `return 0`，进程退出既没等终态也没落审计库。另有限价价被 `AckFillEvent` 当成交价累进均价、没有撤单/查单入口、OrderRef 硬编码、风控被绕过等问题。
+
+**决策**：
+1. 会话状态机：`OnFrontConnected → ReqAuthenticate → OnRspAuthenticate 成功 → ReqUserLogin → OnRspUserLogin 成功 → ReqSettlementInfoConfirm → OnRspSettlementInfoConfirm 成功` 才置 ready；旧请求号应答与超时请求一律丢弃/重走。所有 API 请求在工作线程发起，SPI 回调只置标志与翻译回报。
+2. `OnFrontDisconnected` 立即清 ready 并通过 `StatusSink` 告警；TCP 重连由 CTP SDK 自身完成，会话层只做指数退避的**重新认证链**，不在回调里二次 `Init`（避免多连接/资源交叉）。`trading_day_` 写入与读取加锁。
+3. `--feed ctp` 走同一套 OMS 投影：`recover_orders` → `RiskGate::check` → `Submit/Sent` → `ReportTranslator::to_input_order` → `ReqOrderInsert` → 回报逐条写 `order_events`/`orders` → 等终态或超时非零退出 → `ReqQryOrder/ReqQryTrade` 查单对账。撤单经 `ReqOrderAction`，`OnRspOrderAction`/`OnErrRtnOrderAction` 只告警不改订单状态，终态仍以 `OnRtnOrder` 为准。OrderRef 由登录回报 `MaxOrderRef` 播种 `OrderRefAllocator`，可用 `--order-ref` 覆盖。
+4. `AckFillEvent.price<=0` 表示"只确认量、无权威成交价"，domain 只推进 `filled` 不更新 `avg_fill_price`；`OnRtnOrder` 传 0，成交均价只来自 `OnRtnTrade`/查成交。拒单去重键有界（4096 条）。
+5. 新增 `release-ctp` preset（`QFT_BUILD_TRADE_CTP_SDK=ON` + `QFT_CTP_SDK_STUB=ON`），仓库内桩头/桩库让会话层与 `--feed ctp` 进 CI；不提供过期合约/价格的默认假数据。
+
+**后果**：桩测试覆盖认证顺序、断线撤销 ready 后重登录、撤单、查单对账、成交均价，以及 CLI 成交/撤单/重启两条闭环；此前 265 行适配器代码从未进 CI 的缺口被堵上。撤单被拒、查询失败只通过 `StatusSink` 告警，不推进 domain 状态。仍是桩环境：真实 SimNow 认证、开/平今/平昨、真实断线恢复与夜盘对拍未验，不得据此宣称 M5 完成或打 `v0.5-ctp`。跨 session 的 OrderRef 单键与 `find_by_sys_id` 线性扫描仍是 P2，v1.0 前改复合键与索引。
+
+---
+
+## ADR-033：协议常量逐条对官方头交叉校验，桩必须能抓协议错
+
+**背景**：ADR-031 的 golden 只断言了"自己抄的那份值"，属于自证循环。`ctp_const::kActionDelete` 被写成 `'3'`（官方 `AF_Delete='0'`、`'3'` 是改单），`submit_status` 整块错位（官方 `InsertRejected='4'`，`'2'` 是 `ModifySubmitted`）。桩不校验 `ActionFlag`、也不注入真拒单，三个撤销/拒单测试全绿；实盘一撤单就会被柜台丢弃，真拒单识别不到、OMS 等满超时。另有两个真实缺陷：零价 `AckFill` 之后 `FillEvent` 因 `cumulative <= filled` 被跳过，均价恒为 0；`OrderBinding` 跨线程改查无锁；`wait_until_ready/wait_queries_done` 的 notify 在锁外，存在丢唤醒窗口。
+
+**决策**：
+1. `ctp_fields.hpp` 的常量表补齐官方 6.7.11 的字符枚举全表（Direction/Offset/PriceType/TimeCondition/VolumeCondition/ContingentCondition/HedgeFlag/ForceCloseReason/ActionFlag/OrderSubmitStatus/OrderStatus）。`kActionDelete='0'`、`kActionModify='3'`；SubmitStatus 用 `0/1/2/3/4/5/6`，拒单为 `4/5/6`。`is_rejected()` 同时覆盖三种拒单。
+2. 新增可选交叉校验：设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）指向官方 `include` 时，CMake 从 `ThostFtdcUserApiDataType.h` 的 `#define` 生成金标头，`TradeCtpProtocolGolden.EveryConstantMatchesVendorHeaderMacro` 把常量表逐条与厂商宏对拍；缺宏即配置失败，不静默跳过。已做过反向验证：把 `kActionDelete` 改回 `'3'` 会让该用例失败。
+3. `release-ctp` 桩变严格：校验请求顺序（未认证不得登录、未登录不得确认结算、未就绪不得报单/撤单/查询），撤单 `ActionFlag != '0'` 直接回错误；可注入 `InsertRejected='4'` 与部分成交→补齐两条回报路径。桩头里的 `THOST_FTDC_AF_Delete` 也按官方改为 `'0'`。
+4. `Order` 为"先累计量后成交价"的乱序单独记定价进度：零价 `AckFill`/`QueryEvent` 只推进 `filled`，真实 `FillEvent` 从未定价段补价（初版用 `unpriced_filled`，后经 ADR-034 改为单调 `priced_qty`）。`orders` 快照持久化该列，恢复时双向比对。
+5. `OrderBinding` 全部操作内部加锁，查询返回 `BindingEntry` 快照副本而非内部指针；`ready`/`pending_queries` 状态修改与 `cv_.notify_all()` 放进同一把 `mu_` 作用域，消除丢唤醒。
+6. P2 顺手收口：`ReqOrderInsert` 提交失败与报单翻译失败都落 `RejectEvent`，DB 不再留下孤立的 Submitted。
+
+**后果**：上一轮"191/191 全绿但协议错漏网"的自证循环被打破；CI 里协议错、乱序请求、错 `ActionFlag`、零价均价都会失败。未设置 `QFT_CTP_HEADER_DIR` 时仍跑仓库内逐条 golden，但那不是厂商头交叉校验。真实 SimNow 联调仍未进行：开仓 → 看 `OnRtnOrder/OnRtnTrade` → 撤单 → 重启查单对账，四步全过前不合 main、不打 `v0.5-ctp`。
+
+---
+
+## ADR-034：定价进度改为显式单调量，回放旧成交不重算均价
+
+**背景**：ADR-033 用 `unpriced_filled = max(0, filled - cumulative)` 从累计量反推未定价段。重启后 `ReqQryTrade` 把历史成交按 cum=1/2/3 再推一遍，而快照已有 `filled=3, avg=3550, unpriced=0`：T1(cum=1) 的反推把定价进度撑回 1，T2(cum=2) 只补 1 手，均价依次漂到 3575/3566。只在"部分成交 + 重启"这种真实场景出现，且 PnL 跟着错。
+
+**决策**：`Order` 改用 `priced_qty`（已计入均价的手数，单调不减）。成交事件只给 `(priced_qty, cumulative]` 这一段补价，`new_priced = min(filled, cumulative)`（补价前已先把 `filled` 推到 `cumulative`）；`cumulative <= priced_qty` 的旧回报整段忽略，不推进 `filled`、不重算均价。零价 `AckFill` 仍只推进 `filled`。`orders` 快照列改为 `priced_qty`：旧库一次性迁移为 `filled - unpriced_filled`（更老的库无该列则按 `filled`），恢复双向比对新列。旧列 `unpriced_filled` 已废弃，仅为迁移读取保留，后续版本可 DROP。新增 `DomainOrder.RestartReplayKeepsAveragePrice`：快照 → 回放旧成交 → 均价与定价量不变，再下一笔真新成交按增量补价。
+
+**后果**：重启回放/查成交对账不会因重复的历史成交漂移均价；定价进度不再是可从累计量反推的派生值。被旧 bug 撑大过 `unpriced_filled` 的库迁移后会得到偏小的 `priced_qty`，首次恢复的快照/事件双向比对会报 `inconsistent_recovery` 并拒绝启动——这是有意的失败模式，不是误报，不得靠放宽比对绕过；正确处置是按 `order_events` 重建快照。仍未做 SimNow 实盘四步联调，合 main 前必须先过 `feat/m5-ctp` 再 `feat/m5-trade`。
+
+---
+
+## ADR-035：验收基线收敛到只编 Release
+
+**背景**：本项目此前以 `debug` preset 作为唯一验收基线（`scripts/dev-build.ps1 -Preset debug`），理由是曾用 release preset 顶替而漏掉 `/WX` 的 C4702 不可达代码告警；`debug-ctp` 随之成为交易线的唯一桩测试入口。同时每轮验收要跑 Debug + Debug-ctp 两套全量构建与 ctest。实际使用者不参与本地调试，全部测试与验收由维护方负责，Debug 已经不是交付配置，继续把 Debug 当基线等于为不发布的配置支付双倍验证成本。
+
+**决策**：只编 Release，验收命令统一为 `scripts/dev-build.ps1 -Preset release` 与 `-Preset release-ctp`。依据有三条，均已逐项核对而非默认成立：① `/W4 /permissive- /utf-8 /WX` 写在顶层 `CMakeLists.txt` 的全局 `add_compile_options`，与 `CMAKE_BUILD_TYPE` 无关，Release 同样对告警致命，C4702 类漏检不会重现；② 全仓库没有运行期 `assert()`（只有 `static_assert`，编译期常量，不受 `NDEBUG` 影响），也没有 `#ifdef _DEBUG` 分支（仅有一个运行期环境变量 `QFT_LIVE_DEBUG`），Release 与 Debug 的行为差异只剩优化器；③ DuckDB 的 `/MD`↔`/MDd` ABI 守卫在 Release 下天然匹配官方预编译 DLL，不再需要为 Debug 单独准备一套依赖。配套改动：新增 `release-ctp`（仓库内桩）与 `release-ctp-real`（本机厂商 SDK）preset；`core-only` 改继承 `release`；`scripts/dev-build.ps1` 默认 preset 改为 `release`；`scripts/verify-m0.ps1` 与 `.github/workflows/ci.yml` 同步切到 `release` / `core-only` / `release-ctp`；Debug 相关预设（`debug` / `debug-ctp` / `debug-ctp-real` / `vs2022-debug`）全部删除，不留作备用。文档与 README 中的"实测"数字必须用 Release 实测重填，不得沿用 Debug 的旧值。
+
+**后果**：CI 与本地只验证实际交付的配置，验收耗时下降，且不再有"Debug 能编、Release 编不过"这类只在发布前才暴露的差异。代价是 Debug 配置不再被持续编译，Debug 专属的编译器/运行库差异（例如迭代器调试级别相关问题）不会被自动发现；若将来确需对照排查，显式新增一个 Debug 预设即可重建该配置。验收口径同时由"Debug 全绿"改为"Release 全绿"，README、runbook、CI 步骤名与 preset 表中的测试数均以 Release 实测为准。
+
+---
+
+## ADR-036：结算对账以 TradeID 为键，日报与 metrics.json 同构
+
+**背景**：收盘后（或夜盘开始前）必须回答两个问题：柜台认的账和本地记的账是不是同一本；今天到底赚了多少、花了多少手续费。原来的交易链路只有下单前的风控与重启时的订单级恢复，没有"结算时拿柜台账本和本地账本逐笔比"这一环；日报也不存在。对账如果只在日志里打一行字，出问题时无法定位、更无法在无人值守的机器上自动停摆。
+
+**决策**：
+1. **比对键用 TradeID，不用 OrderRef**。OrderRef 只存在于进程内的 `OrderBinding`，重启后即丢失——而结算对账恰恰是跨重启的场景（本地账本来自 SQLite，柜台账本来自查成交）。TradeID 既在柜台 `ReqQryTrade` 的回单里，也在本地 `FillEvent.broker_trade_id` 里持久化，两侧天然对得上。
+2. **三类差异固定命名，各归各类**：柜台有本地没有 → `recon-warn`；本地有柜台没有 → `recon-missing-local`；两侧都有但数量不一致 → `recon-qty-mismatch`。差异一律让进程以退出码 4 结束（拒单停摆），明细追加落 `logs/recon-YYYYMMDD.log`。
+3. **日报字段与 M3 回测的 `metrics.json` 同构**：`trade_count`（平仓笔数）、`turnover`、`fee_ratio`、`final_equity_raw` 两边同名同义；实盘另补 `fill_count`（成交笔数）、`total_fee_raw`、`realized_pnl_raw`、`available_raw`、`positions`、`unmatched_closing_qty`。
+4. **日报落 SQLite + markdown**：SQLite 新增 `daily_reports` 表，存与 `metrics.json` 同构的 JSON 载荷，同一 `trading_day` 覆盖写；markdown 落 `logs/daily-YYYYMMDD.md`。storage 不解析载荷内容——和 `order_events` 存 payload 是同一模式，避免在 storage 与 trade_ctp 之间共享类型造成依赖倒置。
+5. **已实现盈亏按开平 FIFO 配对**；配不上的平仓量记入 `unmatched_closing_qty`，不猜盈亏。**手续费口径与 engine 一致**：名义额 × 单边费率，费率由 `--fee-rate` 显式提供，默认 0——不编造手续费。名义金额走两级饱和乘法（价 × 手数 × 乘数），溢出按饱和语义处理并置算术错误标志。
+6. **桩能注入三类差异**（`QFT_CTP_STUB_RECON_DIFF=extra|missing|mismatch`），使"差异必须被发现、必须非零退出"成为可复现的验收项，而不是只能靠人肉核对。
+
+**后果**：结算差异会让进程非零退出，调度必须停摆等人处理——这是有意的失败模式，不得用"有差异也继续跑"绕过去。日报与回测口径一致，两边可直接对比；但手工填写的费率会直接进日报，费率必须来自真实合约费率表，否则日报里的手续费与真实值不一致。对账只覆盖成交级（TradeID）；柜台侧独有的资金/持仓差异仍靠账户快照的有效性检查拦截，不在本 ADR 范围内。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -536,6 +685,32 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 023 | 实时 bar 只采交易所 kline，与官方分区物理隔离 | Accepted |
 | 024 | 双流交叉验证与 compact 幂等 | Accepted |
 | 025 | 快照按内容变化推送与 qft-live 缺口落盘 | Accepted |
+| 026 | 领域层独立与两套 Fill 的收敛期限 | Accepted |
+| 027 | 模拟交易层独立于回测引擎 | Accepted |
+| 028 | 订单审计落在 SQLite 事务表，恢复不一致即拒绝启动 | Accepted |
+| 029 | 事前风控是纯函数，拒单原因由调用方入审计 | Accepted |
+| 030 | 交易 CTP 适配器只做翻译、重绑定与回报去重 | Accepted |
+| 031 | 协议常量按官方头文件对拍，名义金额含合约乘数，恢复双向检查 | Accepted |
+| 032 | 交易会话完整认证链、断线撤销 ready，桩化 CI 覆盖 `--feed ctp` | Accepted |
+| 033 | 协议常量对官方头交叉校验，严格桩抓协议错，未定价成交量与线程安全 | Accepted |
+| 034 | 定价进度改为显式单调量，回放旧成交不重算均价 | Accepted |
+| 035 | 验收基线收敛到只编 Release | Accepted |
+| 036 | 结算对账以 TradeID 为键，日报与 metrics.json 同构 | Accepted |
+| 037 | 验收判据机器化：穷举矩阵、确定性调度、变异测试与运行期守卫 | Accepted |
+
+## ADR-037：验收判据机器化——穷举矩阵、确定性调度、变异测试与运行期守卫
+
+**背景**：ADR-035 删掉了 Debug 构建，生产路径上不再有运行期 `assert()`。而"顺序错""状态回退"这类问题恰恰是偶发的：上一轮复审顺着实现读一遍就撞出两个 bug（给已成交的单发撤单、把 ready 置在状态发布之前），两个都属于"顺着读才会撞上"的类别——依赖某个人某次恰好读了那一段代码。上一轮用"修复后连跑 5 轮全绿"作为证据，但那在概率上区分不了"真修好了"和"窗口变窄了"。复审者自己也是抽样的：靠"更仔细地读"不可靠。
+
+**决策**：把"读代码"从发现手段降级为假设来源，把判据交给机器。四条机制落地：
+
+1. **状态转移穷举矩阵**（`tests/test_domain_order_matrix.cpp`）。`transition(OrderStatus, OrderEventData)` 是纯函数，11 个状态 × 12 个事件变体 = 132 格，一次穷举完。golden 表由 `docs/architecture/domain-model.md` §6.1 的状态机推导，不照抄实现；每格判据是"有值时目标状态精确匹配、非法格必须 nullopt 且错误信息含状态名与事件名、非法迁移后订单保持原样"。golden 表自身也带机器判据（每行长度必须等于事件数、每个字母必须可反解）——手写的表同样会写错，表错了会把实现"改对成错"。另加随机事件流属性测试（固定种子 20000 轮）覆盖"多步叠加才失效"，断言终态不可再变、累计量单调、定价进度不超成交量、迟到回报不得重算均价。
+2. **命令 × 状态表**（`qft::domain::cancel_action_for`）。外部命令该不该发，由状态机回答，不再由调用方手写 if 分支。原先"已成交的单又被发撤单"就是手写分支漏了格子导致的。
+3. **确定性调度注入点**（`TraderSdkAdapter::set_schedule_hook`）。顺序类问题靠重复跑无法证明，因此在"状态已发布、ready 尚未置位"这个临界窗口埋一个可注册的钩子，让等待线程在此刻读一次 `state()`：顺序写反时这一步必然读到旧状态，问题从偶发变成 100% 复现的一次断言。钩子是进程级原子函数指针，默认空指针，生产路径只有一次原子读。
+4. **变异测试**（`scripts/mutation-check.ps1` + `scripts/mutation-manifest.txt`）。把"改回去看用例有没有牙"制度化：清单里每条都是一次故意破坏，脚本逐条应用、重建、只跑指定用例，**用例必须失败**才算这条变异被抓住；抓不住即报"测试没牙"并以非零码退出。安全要求：任何中断都还原文件（用备份副本而非 `git checkout`，避免丢掉未提交的改动），且 find 必须在文件里唯一出现——匹配不到就报错，绝不静默跳过。
+5. **运行期守卫**（`qft/core/guard.hpp` 的 `QFT_ENSURE`）。Release 常开的廉价不变量检查：失败不 abort，写一条带稳定 tag 的结构化日志并置 degraded 标志，由上层（CLI 入口）决定是否安全停摆。这是删掉 Debug 后的必要补偿。已接入：往终态单打命令（领域层，所有路径必经）、状态发布早于 ready 置位、刷新间隔不小于合并窗口。
+
+**后果**：验收从"读代码 + 抽样跑"变为"机器判据 + 清单"。三条直接证据：① 穷举矩阵在落地当天就抓出两个真 bug——`transition(Unknown, QueryEvent{confirmed=Created})` 允许把订单退回 Created（之后 submit 重新合法，等于重复下单），以及查询确认"仍在挂单、零成交"被按累计量判成 PartiallyFilled（凭空多出 0 手成交的部分成交）；② 变异测试在本轮暴露了四处测试自身的弱点——"查询次数 ≤ 2"的上界松到抓不住合并窗口失效（改为"恰好 1 次"）、属性测试只用单一价格导致均价区间断言完全失效、守卫写成 `if (false)` 被编译器当不可达分支删掉（等于没有守卫）、清单与代码失配导致"变异没生效"被误读成"测试没牙"；③ 确定性调度点让"ready/publish 顺序写反"从"连跑 5 轮全绿"变成必现失败。代价是新增约 1300 行测试与两个脚本，单轮变异测试耗时约 3～5 分钟（要逐条重建），因此它不是 CI 每次都跑的门禁，而是改核心模块后手动跑一遍的检查。ADR-038 之前，这些机制都不替代真实柜台联调：它们能证明"逻辑按规格走"，不能证明"柜台会这么回"。
 
 ---
 

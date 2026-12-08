@@ -49,15 +49,15 @@
 $env:QT_ROOT    = 'D:\Qt\6.12.1\msvc2022_64'
 $env:VCPKG_ROOT = 'D:\Tools\vcpkg'   # git clone https://github.com/microsoft/vcpkg
 
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
-.\build\debug\apps\desktop\qfterm.exe
+cmake --preset release
+cmake --build --preset release
+ctest --preset release
+.\build\release\apps\desktop\qfterm.exe
 ```
 
 若 cl.exe 找不到，请在 "x64 Native Tools Command Prompt for VS 2022" 中执行上述命令；
 也可以运行 `powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1`，它会一次性完成
-配置、构建、测试、启动与增量构建耗时验收（目标 < 5s）。
+配置、构建、测试、启动与增量构建耗时验收（目标 < 5s；Release 基线实测 0.20～0.26s）。
 
 验收脚本默认使用 git 版 vcpkg：`D:/Tools/vcpkg`（baseline 与 `vcpkg.json` 一致，
 全局 `installed/` 里 DuckDB 同时装有 Debug/Release 两套）。为避免本机重复编译
@@ -69,12 +69,12 @@ DuckDB Debug 库，旧路径 `D:/Visual Studio/vcpkg` 已不再作为默认。�
 依赖找不到，删除 `build/<preset>/CMakeCache.txt` 重新 configure。
 
 本机专属路径和临时验证 preset 放在不入库的 `CMakeUserPresets.json`。首次配置会由 vcpkg
-按 baseline 锁定版本安装依赖，需要几分钟；之后增量构建应低于 5 秒。
+按 baseline 锁定版本安装依赖，需要几分钟；之后增量构建应低于 5 秒（Release 实测 0.26s）。
 
 CI：`.github/workflows/ci.yml` 在 windows-2022 上用 workflow 顶层的 `VCPKG_COMMIT` 固定
 vcpkg checkout，并在 configure 前校验它与 `vcpkg.json` 的 `builtin-baseline` 一致，防止两处
 漂移；Qt 6.12.1 预编译包走公开 7z 直链（无需 Qt 账号）。流水线还缓存 Qt 解压目录与 vcpkg
-下载/二进制产物，跑 debug 与 core-only 两条链路的 configure / build / ctest。升级依赖时须
+下载/二进制产物，跑 release 与 core-only 两条链路的 configure / build / ctest。升级依赖时须
 同步更新 `vcpkg.json` 的 baseline 与 workflow 顶层的 `VCPKG_COMMIT`，否则 CI 会直接失败。
 
 一键验收（含增量构建计时）：
@@ -86,11 +86,11 @@ powershell -ExecutionPolicy Bypass -File scripts\verify-m0.ps1
 ## 命令行
 
 ```powershell
-.\build\debug\apps\cli\qft-cli.exe --version
-.\build\debug\apps\cli\qft-cli.exe config check --file config\config.toml
-.\build\debug\apps\cli\qft-cli.exe config init  --file D:\qfterm-data\config.toml
+.\build\release\apps\cli\qft-cli.exe --version
+.\build\release\apps\cli\qft-cli.exe config check --file config\config.toml
+.\build\release\apps\cli\qft-cli.exe config init  --file D:\qfterm-data\config.toml
 # 覆盖已有文件必须显式加 --force
-.\build\debug\apps\cli\qft-cli.exe config init --file config\config.toml --force
+.\build\release\apps\cli\qft-cli.exe config init --file config\config.toml --force
 ```
 
 非法 TOML 会输出错误码、行号与列号并返回非零退出码；未知配置项、类型不符、整数越界、
@@ -118,7 +118,7 @@ CSV 列契约（价格是 **1e-8 定点整数**，不能写小数）：
 `open 必须是 1e-8 定点整数（如 3500.5 写成 350050000000）：非法值 3500.5`。
 
 ```powershell
-$qft = '.\build\debug\apps\cli\qft-cli.exe'
+$qft = '.\build\release\apps\cli\qft-cli.exe'
 & $qft import csv --file D:\data\rb2601-1m.csv --tf 1m --exchange SHFE --data-dir D:\qfterm-data
 & $qft verify --dataset bars --tf 1m --exchange SHFE --symbol rb2601 --data-dir D:\qfterm-data
 & $qft replay --dataset bars --tf 1m --symbol rb2601 --limit 5 --data-dir D:\qfterm-data
@@ -170,7 +170,7 @@ DuckDB 目标是否带当前构建配置（Debug/Release）的专用库，缺少
 使用 vcpkg 版本，本机默认用 `D:/Tools/vcpkg`，两边一致。Visual Studio 多配置生成器
 在 configure 期没有 `CMAKE_BUILD_TYPE`，守卫会直接放行（导入目标本身带 Debug/Release
 全套配置，实际配置在 build 期选择）。想用 VS 生成器可直接
-`cmake --preset vs2022`，再 `cmake --build --preset vs2022-debug --config Debug`。
+`cmake --preset vs2022`，再 `cmake --build --preset vs2022-release --config Release`。
 
 ### M1 实测验收（真实数据）
 
@@ -210,7 +210,7 @@ ctest --preset core-only
 ## 安装与调试
 
 ```powershell
-cmake --install build\debug --prefix D:\qfterm-install
+cmake --install build\release --prefix D:\qfterm-install
 ```
 
 安装目录包含两个可执行文件、`qft_core` 静态库、公共头文件、默认配置，以及 Qt 运行时 DLL
@@ -391,7 +391,7 @@ OOS `-0.5823`，两折均 `end_of_feed`。真实费率 `--fee 0.0005 --slippage 
 不会停在 `subscribed` 假装收数（见 ADR-021）。
 
 ```powershell
-.\build\debug\apps\live\qft-live.exe --symbol BTCUSDT --streams bookTicker `
+.\build\release\apps\live\qft-live.exe --symbol BTCUSDT --streams bookTicker `
   --duration 1800 --record D:\qfterm-data\live\btcusdt.parquet
 qft-cli verify --dataset ticks --file D:\qfterm-data\live\btcusdt.parquet --symbol BTCUSDT
 ```
@@ -437,7 +437,7 @@ WebSocket 用 `QSslSocket` 自实现（本机 Qt 无 WebSockets 模块，见 ADR
   退出时打印 `crossflow minutes=... matched=... mismatches=...`，不一致返回 3。
   **验收命令**：
   ```powershell
-  .\build\debug\apps\live\qft-live.exe --symbol BTCUSDT --streams kline_1m,aggTrade --duration 600
+  .\build\release\apps\live\qft-live.exe --symbol BTCUSDT --streams kline_1m,aggTrade --duration 600
   ```
   门槛：`minutes >= 8 且 matched = minutes 且 mismatches = 0 且 trades > 10000`。
   最新实测 10 分钟：`crossflow minutes=9 matched=9 mismatches=0 trades=16111`，
@@ -459,7 +459,7 @@ USD(S)-M `/public/ws` 不提供 kline，未显式指定端点时会切到 Spot �
 桌面实时面板：
 
 ```powershell
-.\build\debug\apps\desktop\qfterm.exe --live --live-symbol BTCUSDT
+.\build\release\apps\desktop\qfterm.exe --live --live-symbol BTCUSDT
 ```
 
 状态栏常驻 `feed_state / 延迟 p99 / msgs/s / 丢弃 / 重连 / 缺口`；

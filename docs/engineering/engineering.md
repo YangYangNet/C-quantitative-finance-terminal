@@ -20,6 +20,7 @@ qfterm/
 ├── libs/
 │   ├── core/                   # 定点数、时间、Result、日志、配置
 │   ├── domain/                 # 领域类型与不变量
+│   ├── simtrade/               # 模拟柜台（剧本/撮合/TraderPort），不依赖回测引擎
 │   ├── indicators/             # 技术指标（纯函数）
 │   └── util/                   # 字符串、编码、文件、哈希
 ├── engine/
@@ -92,10 +93,21 @@ qfterm/
 日常：
 
 ```powershell
-cmake --preset debug
-cmake --build --preset debug
-ctest --preset debug
+cmake --preset release
+cmake --build --preset release
+ctest --preset release
 ```
+
+本项目只编 Release（ADR-035）：Debug 相关预设已全部删除，`/WX` 是全局
+`add_compile_options`，Release 同样对告警致命。
+
+交易 SDK（可选）单独用 `release-ctp` preset：`QFT_BUILD_TRADE_CTP_SDK=ON` +
+`QFT_CTP_SDK_STUB=ON`，用仓库内桩头/桩库把会话层与 `qft-trade --feed ctp` 编进 CI。
+桩不是厂商 SDK，桩测试通过不等于实盘联调通过。
+若本机有 CTP 6.7.11 官方头，可在配置时设置 `QFT_CTP_HEADER_DIR`（或同名环境变量）
+指向其 `include` 目录：CMake 会从 `ThostFtdcUserApiDataType.h` 生成金标，
+`TradeCtpProtocolGolden.EveryConstantMatchesVendorHeaderMacro` 逐条对拍全部协议常量；
+未设置时只跑仓库内的逐条 golden。该项为可选，CI 不依赖厂商头。
 
 ### 2.3 依赖
 
@@ -200,6 +212,56 @@ ctest --preset debug
 
 - Qt 自带控件的行为；UI 只测 ViewModel 与自定义绘制逻辑（可用离屏渲染截图对比，M6 再做）。
 - 第三方库内部；只测我们的适配层。
+
+### 6.4 P0/P1 修复三件套（硬规矩）
+
+每个 P0/P1 修复必须同时附带下面三件，**缺一件不算修完**：
+
+1. **一条能复现原 bug 的用例**，且属于以下三者之一：
+   - *穷举*：把状态空间或命令 × 状态空间一次走完（例：`tests/test_domain_order_matrix.cpp`
+     的 132 格矩阵，每格判据写死，golden 表由文档推导而非照抄实现）；
+   - *确定性*：顺序/竞态类问题必须有注入点，把"谁先跑"从概率变成必然
+     （例：`TraderSdkAdapter::set_schedule_hook` 在临界窗口让等待线程读一次状态）；
+   - *属性*：随机事件流的不变量断言（固定种子，失败必须可复现）。
+2. **一条 ENSURE 或事件日志**：运行期守卫（`qft/core/guard.hpp`）或结构化事件日志，
+   让线上第一次踩到就留下可检索的证据，而不是"偶发失败、无法复现"。
+   守卫的条件必须是**运行时值**——写死 `false` 会被编译器当不可达分支删掉，等于没有守卫。
+3. **一条变异测试条目**：在 `scripts/mutation-manifest.txt` 里登记这次修复守住的不变量，
+   并让 `scripts/mutation-check.ps1` 跑通（该变异必须被指定用例抓住）。
+
+三件套的价值：把"这次刚好读到了"变成"下次不读到也会被抓住"。
+
+### 6.5 变异测试：怎么跑、什么时候跑
+
+脚本用法：
+
+```
+mutation-check.ps1 -Preset release-ctp
+mutation-check.ps1 -Only refresh_gap
+```
+
+每条变异 = 一次故意破坏 + 只跑指定用例；**用例必须失败**才算这条变异被抓住。
+抓不住即报"测试没牙"并以非零码退出——这比 CI 全绿更重要：CI 绿只说明"当前实现没被破坏"，
+变异测试才说明"测试能不能发现破坏"。
+
+清单条目用 TAB 分隔（代码里 `||` 太常见，用 `|` 分隔会把 find 截断成语法错误）；
+`find` 必须在文件里唯一出现，且必须**真正改变行为**——只改一半往往改不动语义，
+那种"变异没生效"的假阴性比"测试没牙"更危险，它会让人误信测试有效。
+
+改核心模块（状态机、风控、适配器、存储）后跑一遍；日常改文档或 UI 不用跑。
+单轮约 3～5 分钟（每条变异都要重建），因此它不是 CI 每次都跑的门禁。
+
+### 6.6 复审焦点清单：保证不漏读
+
+脚本用法：
+
+```
+audit-review-points.ps1 -Base main
+```
+
+扫描本轮 diff，列出所有并发原语（原子量 / 条件变量 / 超时等待）、柜台请求、状态分支、
+状态机入口、运行期守卫、定点金额与被吞掉的错误，生成"这轮必须人工确认的 N 个点"。
+它不判断对错，只保证每个点都被列出来过一遍——把抽样阅读变成有边界、有清单的阅读。
 
 ## 7. CI
 
