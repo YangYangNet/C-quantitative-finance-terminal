@@ -1,6 +1,8 @@
 add_library(qft_trade_ctp STATIC
     src/ctp_fields.cpp
+    src/daily_report.cpp
     src/order_binding.cpp
+    src/reconciliation.cpp
     src/report_translator.cpp
 )
 

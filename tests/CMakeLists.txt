@@ -251,6 +251,50 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
         set_tests_properties(TradeCtp.CliAccountRefreshFailure PROPERTIES
             FIXTURES_REQUIRED ctp_acct_fail_db
             WILL_FAIL TRUE)
+
+        # 结算对账：先跑一笔成交生成本地账本，再让桩注入三类柜台差异，
+        # 每类都必须产出对应的差异记录并让进程以非零退出（拒单停摆）。
+        set(_ctp_recon_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_recon_orders.db")
+        add_test(NAME TradeCtp.CliReconcileSeedDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_recon_db}")
+        set_tests_properties(TradeCtp.CliReconcileSeedDbClean PROPERTIES
+            FIXTURES_SETUP ctp_recon_db)
+        add_test(NAME TradeCtp.CliReconcileSeed
+            COMMAND "${CMAKE_COMMAND}" -E env "QFT_CTP_STUB_FILL=1"
+                "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_recon_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
+                --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 2000)
+        set_tests_properties(TradeCtp.CliReconcileSeed PROPERTIES
+            FIXTURES_SETUP ctp_recon_db)
+        set(_ctp_recon_args --feed;ctp;--reconcile;--db;${_ctp_recon_db};--front;tcp://stub:1;
+            --broker;9999;--investor;stub-user;--app-id;stub_app;--auth-code;stub_code;
+            --instrument;rb2610;--exchange;SHFE;--price;3490;--qty;1;--multiplier;10;
+            --last-price;3490;--wait-ms;2000;--fee-rate;0.0005)
+        # 无差异：柜台与本地一致，退出码 0。
+        add_test(NAME TradeCtp.CliReconcileClean
+            COMMAND "${CMAKE_COMMAND}"
+                "-DEXE=$<TARGET_FILE:qft_trade>"
+                "-DARGS=${_ctp_recon_args}"
+                "-DEXPECT=0"
+                -P "${CMAKE_SOURCE_DIR}/tests/check_exit_code.cmake")
+        set_tests_properties(TradeCtp.CliReconcileClean PROPERTIES
+            FIXTURES_REQUIRED ctp_recon_db)
+        # 三类差异：柜台多一笔 / 少一笔 / 数量不符，都必须非零退出。
+        foreach(_case "Warn:extra" "MissingLocal:missing" "QtyMismatch:mismatch")
+            string(REPLACE ":" ";" _parts "${_case}")
+            list(GET _parts 0 _case_name)
+            list(GET _parts 1 _case_env)
+            add_test(NAME TradeCtp.CliReconcileDiff${_case_name}
+                COMMAND "${CMAKE_COMMAND}"
+                    "-DEXE=$<TARGET_FILE:qft_trade>"
+                    "-DARGS=${_ctp_recon_args}"
+                    "-DEXPECT=4"
+                    -P "${CMAKE_SOURCE_DIR}/tests/check_exit_code.cmake")
+            set_tests_properties(TradeCtp.CliReconcileDiff${_case_name} PROPERTIES
+                FIXTURES_REQUIRED ctp_recon_db
+                ENVIRONMENT "QFT_CTP_STUB_RECON_DIFF=${_case_env}")
+        endforeach()
     endif()
 endif()
 

@@ -1,5 +1,7 @@
 #include <qft/trade_ctp/ctp_fields.hpp>
+#include <qft/trade_ctp/daily_report.hpp>
 #include <qft/trade_ctp/order_binding.hpp>
+#include <qft/trade_ctp/reconciliation.hpp>
 #include <qft/trade_ctp/report_translator.hpp>
 
 #include <qft/domain/order_event.hpp>
@@ -11,6 +13,7 @@
 #endif
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <variant>
 
@@ -497,4 +500,122 @@ TEST(TradeCtpTranslator, TranslatedEventsApplyToDomainStateMachine) {
   ASSERT_TRUE(qft::domain::apply_event(order, qft::domain::OrderEvent{4, 7, {}, *fill}).has_value());
   EXPECT_EQ(order.status, OrderStatus::PartiallyFilled);
   EXPECT_EQ(order.filled.v, 4);
+}
+
+// ---------------------------------------------------------------------------
+// 结算对账：三类差异必须各归各类，不能混成一条"对账不一致"。
+// ---------------------------------------------------------------------------
+
+TEST(TradeCtpReconcile, MatchingSidesProduceNoDiff) {
+  const std::vector<tc::ReconEntry> local{{"T-1", "rb2610", 2}, {"T-2", "rb2610", 1}};
+  const std::vector<tc::ReconEntry> counter{{"T-1", "rb2610", 2}, {"T-2", "rb2610", 1}};
+  EXPECT_TRUE(tc::reconcile_orders(local, counter).empty());
+}
+
+TEST(TradeCtpReconcile, CounterExtraTradeIsWarn) {
+  const std::vector<tc::ReconEntry> local{{"T-1", "rb2610", 2}};
+  const std::vector<tc::ReconEntry> counter{{"T-1", "rb2610", 2}, {"T-9", "rb2610", 1}};
+  const auto diffs = tc::reconcile_orders(local, counter);
+  ASSERT_EQ(diffs.size(), 1U);
+  EXPECT_EQ(diffs.front().kind, tc::ReconKind::Warn);
+  EXPECT_EQ(diffs.front().key, "T-9");
+  EXPECT_EQ(diffs.front().local_qty, 0);
+  EXPECT_EQ(diffs.front().counter_qty, 1);
+  EXPECT_NE(tc::format_recon_diff(diffs.front()).find("recon-warn"), std::string::npos);
+}
+
+TEST(TradeCtpReconcile, LocalOnlyTradeIsMissingLocal) {
+  const std::vector<tc::ReconEntry> local{{"T-1", "rb2610", 2}};
+  const std::vector<tc::ReconEntry> counter{};
+  const auto diffs = tc::reconcile_orders(local, counter);
+  ASSERT_EQ(diffs.size(), 1U);
+  EXPECT_EQ(diffs.front().kind, tc::ReconKind::MissingLocal);
+  EXPECT_EQ(diffs.front().key, "T-1");
+  EXPECT_EQ(diffs.front().local_qty, 2);
+  EXPECT_EQ(diffs.front().counter_qty, 0);
+}
+
+TEST(TradeCtpReconcile, QuantityMismatchIsItsOwnKind) {
+  const std::vector<tc::ReconEntry> local{{"T-1", "rb2610", 2}};
+  const std::vector<tc::ReconEntry> counter{{"T-1", "rb2610", 3}};
+  const auto diffs = tc::reconcile_orders(local, counter);
+  ASSERT_EQ(diffs.size(), 1U);
+  EXPECT_EQ(diffs.front().kind, tc::ReconKind::QtyMismatch);
+  EXPECT_EQ(diffs.front().local_qty, 2);
+  EXPECT_EQ(diffs.front().counter_qty, 3);
+}
+
+// 三类差异同时出现时必须各归各类，且顺序稳定（先类型后键）。
+TEST(TradeCtpReconcile, MixedDiffsAreClassifiedAndOrdered) {
+  const std::vector<tc::ReconEntry> local{{"T-1", "rb2610", 2}, {"T-local", "rb2610", 1}};
+  const std::vector<tc::ReconEntry> counter{{"T-1", "rb2610", 3}, {"T-extra", "rb2610", 1}};
+  const auto diffs = tc::reconcile_orders(local, counter);
+  ASSERT_EQ(diffs.size(), 3U);
+  EXPECT_EQ(diffs[0].kind, tc::ReconKind::MissingLocal);
+  EXPECT_EQ(diffs[1].kind, tc::ReconKind::QtyMismatch);
+  EXPECT_EQ(diffs[2].kind, tc::ReconKind::Warn);
+}
+
+// ---------------------------------------------------------------------------
+// 交易日日报：字段名与 M3 回测的 metrics.json 对齐。
+// ---------------------------------------------------------------------------
+
+TEST(TradeCtpDailyReport, FieldsAlignWithMetricsJson) {
+  tc::DailyReportInput input;
+  input.trading_day = "20261207";
+  input.final_equity_raw = 1000000 * kScale;
+  input.available_raw = 800000 * kScale;
+  input.margin_raw = 100000 * kScale;
+  input.multiplier = 10;
+  input.fee_rate = 0.0005;
+  input.realized_pnl_raw = 1234 * kScale;
+  input.positions = {{"rb2610", 4}};
+  // 一笔开仓成交 2 手 @3500：成交额 = 3500 × 2 × 10 = 70000 元。
+  input.fills = {tc::DailyFill{"T-1", "rb2610", 2, 3500 * kScale, false},
+                 tc::DailyFill{"T-2", "rb2610", 1, 3510 * kScale, true}};
+  const tc::DailyReport report = tc::build_daily_report(input);
+
+  EXPECT_EQ(report.trading_day, "20261207");
+  EXPECT_EQ(report.fill_count, 2);   // 成交笔数
+  EXPECT_EQ(report.trade_count, 1);   // 平仓笔数（与 metrics.json 同口径）
+  EXPECT_EQ(report.turnover_raw, (70000 + 35100) * kScale);
+  // 手续费按笔在 raw 单位上取整：35.00 + 17.55 = 52.55 元（不是先合计再取整）。
+  EXPECT_EQ(report.total_fee_raw, 3500000000LL + 1755000000LL);
+  EXPECT_EQ(report.realized_pnl_raw, 1234 * kScale);
+  EXPECT_EQ(report.available_raw, 800000 * kScale);
+  EXPECT_EQ(report.final_equity_raw, 1000000 * kScale);
+  EXPECT_DOUBLE_EQ(report.turnover, (70000.0 + 35100.0) / 1000000.0);
+  EXPECT_DOUBLE_EQ(report.fee_ratio, static_cast<double>(report.total_fee_raw) / 100000000000000.0);
+  ASSERT_EQ(report.positions.size(), 1U);
+  EXPECT_EQ(report.positions.front().instrument, "rb2610");
+  EXPECT_EQ(report.positions.front().qty, 4);
+}
+
+TEST(TradeCtpDailyReport, JsonAndMarkdownCarryTheSameNumbers) {
+  tc::DailyReportInput input;
+  input.trading_day = "20261208";
+  input.final_equity_raw = 1000000 * kScale;
+  input.multiplier = 10;
+  input.fee_rate = 0.0005;
+  input.fills = {tc::DailyFill{"T-1", "rb2610", 2, 3500 * kScale, false}};
+  const tc::DailyReport report = tc::build_daily_report(input);
+  const std::string json = tc::daily_report_json(report);
+  const std::string markdown = tc::daily_report_markdown(report);
+  EXPECT_NE(json.find("\"trading_day\": \"20261208\""), std::string::npos);
+  EXPECT_NE(json.find("\"fill_count\": 1"), std::string::npos);
+  EXPECT_NE(json.find("\"trade_count\": 0"), std::string::npos);
+  EXPECT_NE(markdown.find("成交笔数 | 1"), std::string::npos);
+  EXPECT_NE(markdown.find("20261208"), std::string::npos);
+}
+
+// 名义金额必须走饱和乘法：价 × 手数 × 乘数 三者相乘很容易溢出 int64。
+TEST(TradeCtpDailyReport, NotionalOverflowSaturatesInsteadOfWrapping) {
+  tc::DailyReportInput input;
+  input.trading_day = "20261208";
+  input.final_equity_raw = 1000000 * kScale;
+  input.multiplier = 1000000;
+  input.fills = {tc::DailyFill{"T-1", "rb2610", 1000000, 3000 * kScale, false}};
+  const tc::DailyReport report = tc::build_daily_report(input);
+  EXPECT_GT(report.turnover_raw, 0);
+  EXPECT_LE(report.turnover_raw, std::numeric_limits<std::int64_t>::max());
 }

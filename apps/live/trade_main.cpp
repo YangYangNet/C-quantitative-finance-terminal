@@ -8,7 +8,9 @@
 #include <qft/domain/risk_gate.hpp>
 #include <qft/simtrade/sim_trader.hpp>
 #include <qft/storage/order_store.hpp>
+#include <qft/trade_ctp/daily_report.hpp>
 #include <qft/trade_ctp/order_binding.hpp>
+#include <qft/trade_ctp/reconciliation.hpp>
 #include <qft/trade_ctp/report_translator.hpp>
 
 #ifdef QFT_HAS_TRADE_CTP_SDK
@@ -17,9 +19,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <ctime>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -348,6 +353,170 @@ struct CtpOms {
     ++persisted_events;
   }
 };
+
+// CTP 成交价是 double，转成 1e-8 定点 raw（与适配器的口径一致）。
+std::int64_t price_to_raw(double price) {
+  if (!std::isfinite(price)) return 0;
+  return static_cast<std::int64_t>(std::llround(price * 100000000.0));
+}
+
+std::string now_iso() {
+  const std::time_t seconds = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
+  std::tm parts{};
+  localtime_s(&parts, &seconds);
+  char buffer[32];
+  std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%S", &parts);
+  return buffer;
+}
+
+// 已实现盈亏：平仓单与开仓单按品种 FIFO 配对。
+// 配不上的平仓量不猜盈亏，单独计数（日报里的 unmatched_closing_qty）。
+std::int64_t realized_pnl(const std::map<OrderId, Order>& orders, std::int64_t multiplier,
+                          std::int64_t& unmatched) {
+  unmatched = 0;
+  std::int64_t pnl = 0;
+  // 品种 -> (开仓均价 raw, 余量手数)
+  std::map<std::string, std::vector<std::pair<std::int64_t, std::int64_t>>> lots;
+  std::vector<const Order*> closers;
+  for (const auto& [id, order] : orders) {
+    if (order.filled.v <= 0) continue;
+    if (order.offset == qft::domain::Offset::Open) {
+      lots[std::to_string(order.instrument)].push_back({order.avg_fill_price.raw(), order.filled.v});
+    } else {
+      closers.push_back(&order);
+    }
+  }
+  for (const Order* closer : closers) {
+    std::int64_t remaining = closer->filled.v;
+    auto& queue = lots[std::to_string(closer->instrument)];
+    for (auto& lot : queue) {
+      if (remaining <= 0) break;
+      const std::int64_t matched = std::min(remaining, lot.second);
+      const std::int64_t price_delta =
+          qft::core::saturated_sub(closer->avg_fill_price.raw(), lot.first);
+      pnl = qft::core::saturated_add(
+          pnl, qft::core::saturated_mul(qft::core::saturated_mul(price_delta, matched), multiplier));
+      lot.second -= matched;
+      remaining -= matched;
+    }
+    unmatched += remaining;
+  }
+  return pnl;
+}
+
+// 结算对账 + 日报：收盘后（或夜盘开始前）跑一次。只查柜台、只比账，不下单。
+// 差异必须让进程非零退出（拒单停摆）：明细落 logs/recon-YYYYMMDD.log，
+// 日报落 SQLite(daily_reports) 与 logs/daily-YYYYMMDD.md。
+int run_reconcile(sdk::TraderSdkAdapter& adapter, CtpOms& oms, OrderStore& store,
+                   const std::string& instrument, std::int64_t multiplier, double fee_rate,
+                   const std::filesystem::path& log_dir) {
+  if (adapter.query_orders() < 0 || adapter.query_trades() < 0 || adapter.query_account() < 0 ||
+      adapter.query_positions() < 0 || !adapter.wait_queries_done(5000)) {
+    std::cerr << "对账所需的柜台查询未完成，不能出对账结论\n";
+    return 2;
+  }
+  const sdk::AccountSnapshotData snap = adapter.account_snapshot();
+  if (!snap.valid()) {
+    std::cerr << "柜台账户快照无效 account_error=" << snap.account_error
+              << " positions_error=" << snap.positions_error << "，不能出对账结论\n";
+    return 2;
+  }
+
+  // 本地投影：从持久化事件里取每笔成交（FillEvent 带 broker_trade_id 与累计量）。
+  // 用 TradeID 做比对键：它跨重启仍然对得上（OrderRef 只存在于进程内 binding，
+  // 重启后就没了，拿它比对必然全成"柜台多一笔"）。
+  std::vector<tc::ReconEntry> local;
+  {
+    auto events = store.load_events();
+    if (!events) {
+      std::cerr << "读取本地事件失败: " << events.error().message << "\n";
+      return 2;
+    }
+    std::map<OrderId, std::int64_t> last_cumulative;
+    for (const OrderEvent& event : *events) {
+      const auto* fill = std::get_if<qft::domain::FillEvent>(&event.data);
+      if (fill == nullptr || fill->broker_trade_id.empty()) continue;
+      const std::int64_t previous = last_cumulative[event.order_id];
+      const std::int64_t delta = fill->cumulative_qty.v - previous;
+      last_cumulative[event.order_id] = fill->cumulative_qty.v;
+      if (delta <= 0) continue;  // 累计量没增长的旧回报不重复计
+      local.push_back(tc::ReconEntry{fill->broker_trade_id, instrument, delta});
+    }
+  }
+  // 柜台投影：查成交回来的每笔成交（Volume 是该笔的增量手数）。
+  std::vector<tc::ReconEntry> counter;
+  for (const auto& trade : adapter.queried_trades()) {
+    counter.push_back(tc::ReconEntry{trade.trade_id, trade.instrument, trade.volume});
+  }
+  const std::vector<tc::ReconDiff> diffs = tc::reconcile_orders(local, counter);
+
+  // 日报输入：成交取柜台的原始成交行；持仓与资金取柜台快照。
+  std::vector<tc::DailyFill> fills;
+  for (const auto& trade : adapter.queried_trades()) {
+    fills.push_back(tc::DailyFill{trade.order_ref, trade.instrument, trade.volume,
+                                  price_to_raw(trade.price), false});
+  }
+  std::vector<tc::DailyPosition> positions;
+  for (const auto& [instrument_id, qty] : snap.positions) {
+    positions.push_back(tc::DailyPosition{instrument_id, qty});
+  }
+  std::int64_t unmatched = 0;
+  std::int64_t realized = 0;
+  {
+    std::lock_guard<std::mutex> lock(oms.mu);
+    realized = realized_pnl(oms.orders, multiplier, unmatched);
+  }
+
+  tc::DailyReportInput input;
+  input.trading_day = adapter.trading_day();
+  input.fills = fills;
+  input.positions = positions;
+  input.final_equity_raw = snap.equity_raw;
+  input.available_raw = snap.available_raw;
+  input.margin_raw = snap.margin_used_raw;
+  input.multiplier = multiplier;
+  input.fee_rate = fee_rate;
+  input.realized_pnl_raw = realized;
+  input.unmatched_closing_qty = unmatched;
+  input.recon_diffs = static_cast<int>(diffs.size());
+  const tc::DailyReport report = tc::build_daily_report(input);
+  const std::string json = tc::daily_report_json(report);
+  const std::string markdown = tc::daily_report_markdown(report);
+
+  auto saved = store.save_daily_report(report.trading_day, json);
+  if (!saved) {
+    std::cerr << "日报写入 SQLite 失败: " << saved.error().message << "\n";
+    return 2;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(log_dir, ec);
+  const std::filesystem::path report_path = log_dir / ("daily-" + report.trading_day + ".md");
+  {
+    std::ofstream out(report_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+      std::cerr << "日报 markdown 写入失败: " << report_path.string() << "\n";
+      return 2;
+    }
+    out << markdown;
+  }
+  const std::filesystem::path recon_path = log_dir / ("recon-" + report.trading_day + ".log");
+  {
+    std::ofstream out(recon_path, std::ios::binary | std::ios::app);
+    if (!out) {
+      std::cerr << "对账日志写入失败: " << recon_path.string() << "\n";
+      return 2;
+    }
+    out << "# run " << now_iso() << " diffs=" << diffs.size() << "\n";
+    for (const tc::ReconDiff& diff : diffs) out << tc::format_recon_diff(diff) << "\n";
+  }
+  for (const tc::ReconDiff& diff : diffs) {
+    std::cerr << tc::format_recon_diff(diff) << "\n";
+  }
+  std::cout << "对账完成 trading_day=" << report.trading_day << " diffs=" << diffs.size()
+            << " 成交笔数=" << report.fill_count << " 日报=" << report_path.string() << "\n";
+  // 有差异就不许继续交易：非零退出，让调度器停摆等人处理。
+  return diffs.empty() ? 0 : 4;
+}
 #endif
 
 int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
@@ -430,6 +599,21 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   if (cancel_timeout_ms < 0) return 2;
   // 严格模式：撤单未确认 / 对账告警必须让进程失败，而不是只打一行日志。
   const bool strict = has_flag(argc, argv, "--strict");
+  // 结算对账模式：只查柜台、只比账，不下单；差异必须让进程非零退出（拒单停摆）。
+  const bool reconcile_only = has_flag(argc, argv, "--reconcile");
+  double fee_rate = 0.0;
+  if (const std::string value = option(argc, argv, "--fee-rate"); !value.empty()) {
+    try {
+      fee_rate = std::stod(value);
+    } catch (const std::exception&) {
+      std::cerr << "--fee-rate 不是数字: " << value << "\n";
+      return 2;
+    }
+    if (!(fee_rate >= 0.0 && fee_rate < 1.0)) {
+      std::cerr << "--fee-rate 必须在 [0, 1) 之间: " << value << "\n";
+      return 2;
+    }
+  }
 
   const OrderId ref = 1;
   Order seed = qft::domain::make_order(
@@ -470,7 +654,8 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   for (const auto& event : *existing_events) {
     oms.next_seq = std::max(oms.next_seq, static_cast<qft::domain::EventSeq>(event.seq + 1));
   }
-  if (oms.orders.empty()) oms.orders.emplace(ref, seed);
+  // 对账模式不造种子单：柜台没有它，比对只会产出假差异。
+  if (oms.orders.empty() && !reconcile_only) oms.orders.emplace(ref, seed);
   int cancel_unconfirmed = 0;
   int recon_warn = 0;
   const auto print_cancel_summary = [&] {
@@ -505,6 +690,13 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   }
   std::cout << "会话就绪 trading_day=" << adapter.trading_day() << " OrderRef=" << order_ref
             << "\n";
+
+  if (reconcile_only) {
+    // 只对账不下单：差异落 logs/recon-YYYYMMDD.log，日报落 SQLite 与 markdown，
+    // 有差异以退出码 4 停摆，等人处理后再继续交易。
+    return run_reconcile(adapter, oms, store, instrument, multiplier, fee_rate,
+                         std::filesystem::path{"logs"});
+  }
 
   if (oms.orders.empty() || oms.orders.begin()->second.status == qft::domain::OrderStatus::Created) {
     // 事前风控在这里执行：适配器/翻译层只是调用方，不替业务跳过检查。
@@ -692,7 +884,9 @@ int main(int argc, char** argv) {
                  "[--strict]\n"
                  "  ctp 模式的权益/可用/保证金/持仓从柜台查询；--equity/--available 仅 sim 模式可用\n"
                  "  --price/--last-price 都用定点解析（支持 3100.5）；--exchange 必填，不再默认 SHFE\n"
-                 "  --strict：撤单未确认或对账告警时以退出码 3 失败（默认只告警不失败）\n";
+                 "  --strict：撤单未确认或对账告警时以退出码 3 失败（默认只告警不失败）\n"
+                 "  --reconcile：只做结算对账与日报，不下单；有差异以退出码 4 停摆\n"
+                 "  --fee-rate <r>：单边费率（如 0.0005），日报手续费用，默认 0\n";
     return 0;
   }
   const std::string feed = option(argc, argv, "--feed", "sim");

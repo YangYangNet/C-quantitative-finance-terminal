@@ -380,6 +380,7 @@ CREATE TABLE IF NOT EXISTS order_events (
   ts_ns       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_order_events_ref ON order_events(order_ref, event_seq);
+CREATE TABLE IF NOT EXISTS daily_reports (trading_day TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_ts_ns INTEGER NOT NULL);
 )SQL");
   if (!schema) return Result<OrderStore>::fail(schema.error());
   auto migrated = ensure_priced_qty_column(raw);
@@ -549,6 +550,41 @@ Result<std::vector<OrderEvent>> OrderStore::load_events() const {
                                 std::move(*decoded)});
   }
   return Result<std::vector<OrderEvent>>::ok(std::move(events));
+}
+
+Result<void> OrderStore::save_daily_report(std::string_view trading_day, std::string_view payload) {
+  sqlite3* db = impl_->db;
+  auto stmt = Statement::prepare(
+      db,
+      "INSERT INTO daily_reports(trading_day, payload, updated_ts_ns) VALUES (?, ?, ?) "
+      "ON CONFLICT(trading_day) DO UPDATE SET payload=excluded.payload, "
+      "updated_ts_ns=excluded.updated_ts_ns;");
+  if (!stmt) return stmt.error();
+  const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+  auto r1 = bind_text(*stmt, 1, trading_day);
+  auto r2 = bind_text(*stmt, 2, payload);
+  auto r3 = bind_i64(*stmt, 3, now_ns);
+  if (!r1 || !r2 || !r3) {
+    return !r1 ? r1.error() : !r2 ? r2.error() : r3.error();
+  }
+  if (sqlite3_step(stmt->get()) != SQLITE_DONE) {
+    return fail(Status::internal_error,
+                std::string{"写入日报失败: "} + sqlite3_errmsg(db));
+  }
+  return Result<void>::ok();
+}
+
+Result<std::size_t> OrderStore::daily_report_count() const {
+  auto stmt = Statement::prepare(impl_->db, "SELECT COUNT(*) FROM daily_reports;");
+  if (!stmt) return Result<std::size_t>::fail(stmt.error());
+  if (sqlite3_step(stmt->get()) != SQLITE_ROW) {
+    return Result<std::size_t>::fail(
+        make_error(Status::internal_error,
+                   std::string{"统计日报失败: "} + sqlite3_errmsg(impl_->db)));
+  }
+  return Result<std::size_t>::ok(static_cast<std::size_t>(sqlite3_column_int64(stmt->get(), 0)));
 }
 
 Result<RecoveryResult> recover_orders(const OrderStore& store, const SeedFactory& seed) {

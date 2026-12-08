@@ -121,6 +121,8 @@ class TraderSdkAdapter final {
   [[nodiscard]] CancelAckResult wait_cancel_ack(int timeout_ms = 3000);
   // 最近一次 ReqQryOrder 回吐的原始报单（用于本地在途/柜台无单的反向对账）。
   [[nodiscard]] std::vector<qft::trade_ctp::CtpOrderField> queried_orders() const;
+  // 最近一次 ReqQryTrade 回吐的原始成交行（结算对账与日报的成交笔数/成交额）。
+  [[nodiscard]] std::vector<qft::trade_ctp::CtpTradeField> queried_trades() const;
   [[nodiscard]] std::uint64_t cancel_rejects() const noexcept;
 
   [[nodiscard]] bool wait_until_ready(int timeout_ms = 5000);

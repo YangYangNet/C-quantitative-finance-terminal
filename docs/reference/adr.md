@@ -631,6 +631,22 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 
 ---
 
+## ADR-036：结算对账以 TradeID 为键，日报与 metrics.json 同构
+
+**背景**：收盘后（或夜盘开始前）必须回答两个问题：柜台认的账和本地记的账是不是同一本；今天到底赚了多少、花了多少手续费。原来的交易链路只有下单前的风控与重启时的订单级恢复，没有"结算时拿柜台账本和本地账本逐笔比"这一环；日报也不存在。对账如果只在日志里打一行字，出问题时无法定位、更无法在无人值守的机器上自动停摆。
+
+**决策**：
+1. **比对键用 TradeID，不用 OrderRef**。OrderRef 只存在于进程内的 `OrderBinding`，重启后即丢失——而结算对账恰恰是跨重启的场景（本地账本来自 SQLite，柜台账本来自查成交）。TradeID 既在柜台 `ReqQryTrade` 的回单里，也在本地 `FillEvent.broker_trade_id` 里持久化，两侧天然对得上。
+2. **三类差异固定命名，各归各类**：柜台有本地没有 → `recon-warn`；本地有柜台没有 → `recon-missing-local`；两侧都有但数量不一致 → `recon-qty-mismatch`。差异一律让进程以退出码 4 结束（拒单停摆），明细追加落 `logs/recon-YYYYMMDD.log`。
+3. **日报字段与 M3 回测的 `metrics.json` 同构**：`trade_count`（平仓笔数）、`turnover`、`fee_ratio`、`final_equity_raw` 两边同名同义；实盘另补 `fill_count`（成交笔数）、`total_fee_raw`、`realized_pnl_raw`、`available_raw`、`positions`、`unmatched_closing_qty`。
+4. **日报落 SQLite + markdown**：SQLite 新增 `daily_reports` 表，存与 `metrics.json` 同构的 JSON 载荷，同一 `trading_day` 覆盖写；markdown 落 `logs/daily-YYYYMMDD.md`。storage 不解析载荷内容——和 `order_events` 存 payload 是同一模式，避免在 storage 与 trade_ctp 之间共享类型造成依赖倒置。
+5. **已实现盈亏按开平 FIFO 配对**；配不上的平仓量记入 `unmatched_closing_qty`，不猜盈亏。**手续费口径与 engine 一致**：名义额 × 单边费率，费率由 `--fee-rate` 显式提供，默认 0——不编造手续费。名义金额走两级饱和乘法（价 × 手数 × 乘数），溢出按饱和语义处理并置算术错误标志。
+6. **桩能注入三类差异**（`QFT_CTP_STUB_RECON_DIFF=extra|missing|mismatch`），使"差异必须被发现、必须非零退出"成为可复现的验收项，而不是只能靠人肉核对。
+
+**后果**：结算差异会让进程非零退出，调度必须停摆等人处理——这是有意的失败模式，不得用"有差异也继续跑"绕过去。日报与回测口径一致，两边可直接对比；但手工填写的费率会直接进日报，费率必须来自真实合约费率表，否则日报里的手续费与真实值不一致。对账只覆盖成交级（TradeID）；柜台侧独有的资金/持仓差异仍靠账户快照的有效性检查拦截，不在本 ADR 范围内。
+
+---
+
 ## 索引
 
 | ADR | 主题 | 状态 |
@@ -670,6 +686,7 @@ REST/API key；本地 10 分钟验收 9 个完整分钟 / 16576 笔成交全部�
 | 033 | 协议常量对官方头交叉校验，严格桩抓协议错，未定价成交量与线程安全 | Accepted |
 | 034 | 定价进度改为显式单调量，回放旧成交不重算均价 | Accepted |
 | 035 | 验收基线收敛到只编 Release | Accepted |
+| 036 | 结算对账以 TradeID 为键，日报与 metrics.json 同构 | Accepted |
 
 ---
 

@@ -32,6 +32,8 @@ std::atomic<int> g_account_query_delay_ms{0};
 std::atomic<int> g_trade_seq{0};
 // 成交延迟：把"成交发生在报单之后 N 毫秒"表达出来。
 std::atomic<int> g_fill_delay_ms{0};
+// 对账差异注入：0=无 1=柜台多一笔 2=柜台少一笔 3=数量不符。
+std::atomic<int> g_recon_diff_mode{0};
 
 // 桩按官方 6.7.11 的回调顺序与字段语义校验请求：常量抄反（例如撤单
 // ActionFlag 写成 '3'）或跳过认证直接登录，都会收到非零错误应答。
@@ -89,6 +91,16 @@ class StubTraderApi final : public CThostFtdcTraderApi {
     }
     if (const char* value = std::getenv("QFT_CTP_STUB_FILL_DELAY_MS")) {
       g_fill_delay_ms.store(std::atoi(value), std::memory_order_relaxed);
+    }
+    if (const char* value = std::getenv("QFT_CTP_STUB_RECON_DIFF")) {
+      const std::string mode{value};
+      if (mode == "extra") {
+        g_recon_diff_mode.store(1, std::memory_order_relaxed);
+      } else if (mode == "missing") {
+        g_recon_diff_mode.store(2, std::memory_order_relaxed);
+      } else if (mode == "mismatch") {
+        g_recon_diff_mode.store(3, std::memory_order_relaxed);
+      }
     }
     if (const char* value = std::getenv("QFT_CTP_STUB_ACCOUNT_FAIL")) {
       g_account_query_fail.store(std::strcmp(value, "1") == 0, std::memory_order_relaxed);
@@ -608,8 +620,32 @@ class StubTraderApi final : public CThostFtdcTraderApi {
             have_local = true;
           }
         }
-        if (have_local) {
+        if (!have_local) {
+          // 没有本进程的成交时，按被查询的合约造一笔确定性的成交。
+          // 桩是假柜台、没有历史，但结算对账必须能在"上一轮交易、本轮对账"
+          // 这种跨进程场景下比得上——TradeID 固定，取第一笔成交的名字。
+          copy_text(trade.InstrumentID, sizeof(trade.InstrumentID),
+                    qry_position_instrument_.c_str());
+          copy_text(trade.TradeID, sizeof(trade.TradeID), "stub-trade-1");
+          trade.Volume = 1;
+          trade.Price = 3500.0;
+          have_local = true;
+        }
+        if (have_local && g_recon_diff_mode.load(std::memory_order_relaxed) != 2) {
+          // 结算对账差异注入（成交级）：柜台多一笔 / 少一笔 / 数量不符。
+          // 少一笔（mode 2）走这里不回报，等于柜台不认本地那笔成交。
+          const int diff_mode = g_recon_diff_mode.load(std::memory_order_relaxed);
+          if (diff_mode == 3) {
+            trade.Volume += 1;  // 数量不符：柜台比本地多一手
+          }
           deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryTrade(&trade, &info, id, false); });
+          if (diff_mode == 1) {
+            // 多一笔：柜台多出一笔本地没有的成交。
+            CThostFtdcTradeField extra = trade;
+            copy_text(extra.TradeID, sizeof(extra.TradeID), "stub-extra-trade");
+            extra.Volume = 1;
+            deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryTrade(&extra, &info, id, false); });
+          }
         }
         deliver([&](CThostFtdcTraderSpi* spi) { spi->OnRspQryTrade(nullptr, &info, id, true); });
       }
@@ -761,6 +797,9 @@ int account_query_count() noexcept {
 void set_fill_delay_ms(int delay_ms) noexcept {
   g_fill_delay_ms.store(delay_ms, std::memory_order_relaxed);
 }
+void set_recon_diff_mode(int mode) noexcept {
+  g_recon_diff_mode.store(mode, std::memory_order_relaxed);
+}
 
 void set_query_order_omit(bool omit) noexcept {
   g_query_order_omit.store(omit, std::memory_order_relaxed);
@@ -782,6 +821,7 @@ void reset() noexcept {
   g_account_query_delay_ms.store(0, std::memory_order_relaxed);
   g_trade_seq.store(0, std::memory_order_relaxed);
   g_fill_delay_ms.store(0, std::memory_order_relaxed);
+  g_recon_diff_mode.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace qft::ctp_stub

@@ -127,7 +127,35 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
 退出摘要里记 `cancel_unconfirmed`。同一个撤销请求的 `OnRspOrderAction` 错误与
 `OnErrRtnOrderAction` 只计一次 `cancel_rejects`，重试的新 request_id 才另计一次。
 
-## 6. 四步验收：一条命令
+## 6. 结算对账与日报（收盘后 / 夜盘前）
+
+```powershell
+& build/release-ctp-real/apps/live/qft-trade.exe --feed ctp --reconcile `
+    --db data/orders.db --flow data/ctp_flow `
+    --front tcp://182.254.243.31:40001 --broker 9999 --investor 283483 `
+    --password '<交易密码>' --app-id simnow_client_test --auth-code 0000000000000000 `
+    --instrument rb2610 --exchange SHFE --price 3500 --qty 1 --multiplier 10 `
+    --last-price 3500 --fee-rate 0.0005
+```
+
+这个模式**只查柜台、只比账，不下单**：
+
+- 比对键是 **TradeID**（不是 OrderRef——OrderRef 只在进程内，重启后就没了，
+  而结算对账恰恰跨重启）。本地从 SQLite 的事件里取 `FillEvent.broker_trade_id`，
+  柜台从 `ReqQryTrade` 的回单里取 `TradeID`。
+- 三类差异各有名字：柜台多一笔 → `recon-warn`；柜台少一笔 → `recon-missing-local`；
+  数量不符 → `recon-qty-mismatch`。**有差异一律退出码 4**，明细追加落
+  `logs/recon-YYYYMMDD.log`，这是有意的停摆，不要绕过。
+- 日报落两处：SQLite 的 `daily_reports` 表（JSON 载荷，同一交易日覆盖写）与
+  `logs/daily-YYYYMMDD.md`。字段与 M3 回测的 `metrics.json` 同构：
+  `trade_count`（平仓笔数）、`turnover`、`fee_ratio`、`final_equity_raw` 同名同义，
+  实盘另补 `fill_count`（成交笔数）、`total_fee_raw`、`realized_pnl_raw`、
+  `available_raw`、`positions`、`unmatched_closing_qty`。
+- `--fee-rate` 是单边费率（口径同引擎的 `fee_rate`），**必须填真实合约费率**，
+  默认 0 意味着日报里的手续费是 0，不是"手续费为零"。
+- 已实现盈亏按开平 FIFO 配对；配不上的平仓量记 `unmatched_closing_qty`，不猜盈亏。
+
+## 7. 四步验收：一条命令
 
 ```powershell
 & scripts/simnow_smoke.ps1 `
@@ -152,13 +180,18 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
 
 桩的 `MaxOrderRef` 固定，第 4 步递增断言在桩模式自动跳过——**这条只能由真实 SimNow 证明**。
 
-## 7. 门禁
+## 8. 门禁
 
 合并 main / 打 `v0.5-ctp` 与 `v0.5-trade` 两个 tag 的放行条件（三条全满足）：
 
 1. CI 绿（含 `release-ctp` 桩步骤与官方头 golden 对拍）；
 2. 四步联调全过；
 3. 风控接真实账户快照（已实现并经桩验证）。
+
+**当前状态**：第 1 条已满足（CI run #25/#26 在 Release 基线上全绿）；第 3 条已实现
+并经桩验证，但真实账户快照要到能登录柜台时才算真正验过；**第 2 条挂「待账号观察期
+结束」**——SimNow 的 7x24 环境对新注册账号有观察期，观察期内跑不了真实四步，
+这不是实现问题，是账号状态问题。
 
 三条之前，哪怕链路通了也只能叫「链路通了」，不能叫「可以交易」。
 合并顺序：先 `feat/m5-ctp`，再 `feat/m5-trade`，两个 tag 分开打（回滚粒度不同）。

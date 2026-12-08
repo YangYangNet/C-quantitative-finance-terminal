@@ -528,6 +528,11 @@ struct TraderSdkAdapter::Impl final {
       fake.trading_day = field_string(field->TradingDay);
       fake.trade_time = field_string(field->TradeTime);
       fake.sequence_no = field->SequenceNo;
+      {
+        // 保留柜台的原始成交行：结算对账与日报要用它（成交笔数、成交额、成交价）。
+        std::lock_guard<std::mutex> lock(query_mu_);
+        queried_trades_.push_back(fake);
+      }
       auto event = translator.translate_trade(fake);
       if (event) emit(fake.order_ref, std::move(*event));
     }
@@ -896,6 +901,7 @@ struct TraderSdkAdapter::Impl final {
   std::set<std::string> seen_insert_rejects_;
   std::deque<std::string> reject_keys_;
   std::vector<CtpOrderField> queried_orders_;
+  std::vector<CtpTradeField> queried_trades_;
   AccountSnapshotData account_snap_;
 };
 
@@ -1009,6 +1015,10 @@ int TraderSdkAdapter::query_trades() {
   copy_field(field.InvestorID, sizeof(field.InvestorID), impl_->config.investor_id);
   const int id = impl_->next_request_id();
   impl_->trades_query_id_.store(id, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lock(impl_->query_mu_);
+    impl_->queried_trades_.clear();
+  }
   impl_->begin_query();
   if (impl_->api_->ReqQryTrade(&field, id) != 0) {
     impl_->finish_query();
@@ -1084,6 +1094,12 @@ std::vector<qft::trade_ctp::CtpOrderField> TraderSdkAdapter::queried_orders() co
   if (impl_ == nullptr) return {};
   std::lock_guard<std::mutex> lock(impl_->query_mu_);
   return impl_->queried_orders_;
+}
+
+std::vector<qft::trade_ctp::CtpTradeField> TraderSdkAdapter::queried_trades() const {
+  if (impl_ == nullptr) return {};
+  std::lock_guard<std::mutex> lock(impl_->query_mu_);
+  return impl_->queried_trades_;
 }
 
 std::uint64_t TraderSdkAdapter::cancel_rejects() const noexcept {

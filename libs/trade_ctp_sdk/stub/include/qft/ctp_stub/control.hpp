@@ -27,6 +27,8 @@ void set_account_query_delay_ms(int delay_ms) noexcept;
 [[nodiscard]] int account_query_count() noexcept;
 // 成交延迟：报单后 N 毫秒才推成交回报。用来构造"撤单时单还活着"这种时序。
 void set_fill_delay_ms(int delay_ms) noexcept;
+// 对账差异注入：1=柜台多一笔 2=柜台少一笔 3=数量不符（0=不注入）。
+void set_recon_diff_mode(int mode) noexcept;
 // 查单时故意不回某笔单：验证"本地在途但柜台查无此单"的反向告警。
 void set_query_order_omit(bool omit) noexcept;
 void reset() noexcept;

@@ -77,6 +77,13 @@ class OrderStore {
   // 解码后的事件，按 event_seq 升序；解码失败直接返回错误。
   [[nodiscard]] qft::core::Result<std::vector<OrderEvent>> load_events() const;
 
+  // 交易日日报落库：同一 trading_day 覆盖写。
+  // payload 是日报 JSON（与 metrics.json 同构的字段），storage 不解析它的内容——
+  // 和 order_events 存 payload 是同一个模式：结构归业务层，这里只负责留存。
+  [[nodiscard]] qft::core::Result<void> save_daily_report(std::string_view trading_day,
+                                                           std::string_view payload);
+  [[nodiscard]] qft::core::Result<std::size_t> daily_report_count() const;
+
  private:
   struct Impl;
   explicit OrderStore(std::unique_ptr<Impl> impl);
