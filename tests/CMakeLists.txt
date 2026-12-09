@@ -215,7 +215,41 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
                 --probe)
         set_tests_properties(TradeCtp.CliProbe PROPERTIES
             FIXTURES_REQUIRED ctp_probe_db
-            PASS_REGULAR_EXPRESSION "登录探测通过 trading_day=")
+            PASS_REGULAR_EXPRESSION "登录探测通过 trading_day="
+            # 反向断言：早退块若被挪到下单之后，正向输出仍会出现，但审计落库也会发生。
+            FAIL_REGULAR_EXPRESSION "审计落库")
+
+        # --probe 只能用于 ctp：sim 没有 CTP 会话，静默忽略会让人误以为密码验过了。
+        add_test(NAME TradeCtp.CliProbeRejectsSim
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed sim --probe
+                --db "${CMAKE_CURRENT_BINARY_DIR}/ctp_probe_reject_sim.db")
+        # WILL_FAIL 会把"基础结果"反转；要让"输出含拒绝信息"算通过，必须用
+        # FAIL_REGULAR_EXPRESSION 让正则匹配产生基础失败，再反转成 PASS。
+        # 若跟 PASS_REGULAR_EXPRESSION 配 WILL_FAIL，匹配成功反而变 FAIL。
+        set_tests_properties(TradeCtp.CliProbeRejectsSim PROPERTIES
+            WILL_FAIL TRUE
+            FAIL_REGULAR_EXPRESSION "--probe 只允许 --feed ctp")
+
+        # 探测必须先于账本打开：用 sim 写入一张 ctp 入口不认识的种子单，再拿同一个库
+        # 跑 --probe。若早退被挪到 recover_orders 之后，会因"不认识的订单"return 2。
+        set(_ctp_probe_reuse_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_probe_reuse_orders.db")
+        add_test(NAME TradeCtp.CliProbeReuseDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_probe_reuse_db}")
+        set_tests_properties(TradeCtp.CliProbeReuseDbClean PROPERTIES FIXTURES_SETUP ctp_probe_reuse_db)
+        add_test(NAME TradeCtp.CliProbeReuseDbSeed
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed sim --db "${_ctp_probe_reuse_db}")
+        set_tests_properties(TradeCtp.CliProbeReuseDbSeed PROPERTIES
+            FIXTURES_REQUIRED ctp_probe_reuse_db
+            FIXTURES_SETUP ctp_probe_seeded)
+        add_test(NAME TradeCtp.CliProbeReuseDb
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_probe_reuse_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
+                --probe)
+        set_tests_properties(TradeCtp.CliProbeReuseDb PROPERTIES
+            FIXTURES_REQUIRED ctp_probe_seeded
+            PASS_REGULAR_EXPRESSION "登录探测通过 trading_day="
+            FAIL_REGULAR_EXPRESSION "审计库含本入口不认识的订单|审计落库")
 
         # 撤单三次都失败：非零退出，摘要里 cancel_unconfirmed 必须为 1。
         set(_ctp_cancel_fail_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_cancel_fail_orders.db")

@@ -531,16 +531,6 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
                "当前未启用。真实 SimNow 联调尚未完成。\n";
   return 2;
 #else
-  std::error_code ec;
-  if (db_path.has_parent_path()) std::filesystem::create_directories(db_path.parent_path(), ec);
-
-  auto opened = OrderStore::open(db_path);
-  if (!opened) {
-    std::cerr << "打开审计库失败: " << opened.error().message << "\n";
-    return 2;
-  }
-  OrderStore store = std::move(*opened);
-
   sdk::TraderConfig config;
   config.front_address = option(argc, argv, "--front");
   config.flow_path = option(argc, argv, "--flow", "data/ctp_flow");
@@ -555,6 +545,9 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   const std::string instrument = option(argc, argv, "--instrument");
   const std::string exchange = option(argc, argv, "--exchange");
   const std::string client_tag = option(argc, argv, "--client-tag", "trade-ctp-1");
+  // 单次登录探测：只走到会话 Ready 就退出，不下单、不查询、不出日报。
+  // 换密码/换环境后用一次登录确认凭据是否有效，不消耗额外的锁定次数。
+  const bool probe_only = has_flag(argc, argv, "--probe");
   // 不提供过期合约/价格的假默认值：实盘必须显式指定交易标的、交易所与报价。
   // --exchange 不能默认 SHFE：rb 是 SHFE、i 是 DCE、IF 是 CFFEX，猜错会被柜台拒单。
   if (config.front_address.empty() || config.broker_id.empty() || config.investor_id.empty() ||
@@ -565,6 +558,41 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     return 2;
   }
 
+  // 单次登录探测：在打开审计库之前完成。探测只验证凭据是否有效，不应受账本历史
+  // 内容影响——手工 --probe --db data/orders.db 复用真库时，账本里可能有别的入口
+  // 写的订单，走 recover_orders 会误报"审计库含本入口不认识的订单"而 return 2。
+  // 这里用独立的空 binding 与 no-op sink 构造最小 adapter，登录后即退出。
+  if (probe_only) {
+    tc::OrderBinding probe_binding;
+    sdk::TraderSdkAdapter probe_adapter{config, probe_binding,
+                                        [](const sdk::Report&) {},
+                                        [](const sdk::SessionStatus& status) {
+                                          std::cerr << "[ctp-session] "
+                                                    << sdk::session_state_name(status.state)
+                                                    << " " << status.message << "\n";
+                                        }};
+    if (!probe_adapter.start(10000)) {
+      std::cerr << "CTP 认证/登录/结算确认未完成或超时，当前状态="
+                << sdk::session_state_name(probe_adapter.state()) << "\n";
+      return 2;
+    }
+    // start() 成功即证明认证、登录与结算确认都走完了；这一行是探测的唯一判据。
+    // 不查单、不下单，避免探测本身制造审计事件或产生"柜台多一笔"的假差异。
+    std::cout << "登录探测通过 trading_day=" << probe_adapter.trading_day()
+              << " max_order_ref=" << probe_adapter.max_order_ref() << "\n";
+    return 0;
+  }
+
+  // 探测分支已提前返回，从这里往下都是真正的交易/对账流程；此时才打开账本。
+  std::error_code ec;
+  if (db_path.has_parent_path()) std::filesystem::create_directories(db_path.parent_path(), ec);
+  auto opened = OrderStore::open(db_path);
+  if (!opened) {
+    std::cerr << "打开审计库失败: " << opened.error().message << "\n";
+    return 2;
+  }
+  OrderStore store = std::move(*opened);
+
   std::int64_t price_raw = 0;
   std::int64_t qty = 0;
   std::int64_t multiplier = 0;
@@ -574,16 +602,14 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   std::int64_t wait_ms = 30000;
   std::int64_t cancel_after_ms = 0;
   int cancel_timeout_ms = 3000;
-  // 单次登录探测：只走到会话 Ready 就退出，不下单、不查询、不出日报。
-  // 换密码/换环境后用一次登录确认凭据是否有效，不消耗额外的锁定次数。
-  const bool probe_only = has_flag(argc, argv, "--probe");
   // --equity/--available 是 sim 模式的假账户参数；ctp 模式必须从柜台查询真快照，
   // 手填参数不得进入实盘风控（否则保证金/持仓/价格三条检查形同虚设）。
   if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {
     std::cerr << "ctp 模式不接受 --equity/--available：权益与可用资金必须来自柜台查询\n";
     return 2;
   }
-  // --probe 只需要会话参数，交易参数留给真正的四步流程；其余模式必须显式给真值。
+  // 交易参数必须显式给真值。!probe_only 是纵深防御：探测已在上游早退，走到这里
+  // 恒为非探测；若有人误把早退块下移，这一条仍能避免探测被交易参数校验挡住。
   if (!probe_only &&
       (!required_price(argc, argv, price_raw) ||
        !required_int(argc, argv, "--qty", qty, "必须指定手数") ||
@@ -685,14 +711,6 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     std::cerr << "CTP 认证/登录/结算确认未完成或超时，当前状态="
               << sdk::session_state_name(adapter.state()) << "\n";
     return 2;
-  }
-
-  if (probe_only) {
-    // start() 成功即证明认证、登录与结算确认都走完了；这一行是探测的唯一判据。
-    // 不查单、不下单，避免探测本身制造审计事件或产生"柜台多一笔"的假差异。
-    std::cout << "登录探测通过 trading_day=" << adapter.trading_day()
-              << " max_order_ref=" << adapter.max_order_ref() << "\n";
-    return 0;
   }
 
   std::string order_ref = option(argc, argv, "--order-ref");
@@ -909,10 +927,18 @@ int main(int argc, char** argv) {
                  "  --strict：撤单未确认或对账告警时以退出码 3 失败（默认只告警不失败）\n"
                  "  --reconcile：只做结算对账与日报，不下单；有差异以退出码 4 停摆\n"
                  "  --probe：只登录到 Ready 就退出，验证凭据是否有效；不下单、不查询，消耗 1 次登录\n"
+                 "           仅 --feed ctp 可用（sim 无会话），且先于账本打开，可安全复用 --db 真库\n"
                  "  --fee-rate <r>：单边费率（如 0.0005），日报手续费用，默认 0\n";
     return 0;
   }
   const std::string feed = option(argc, argv, "--feed", "sim");
+  // --probe 探测的是 CTP 交易会话（认证/登录/结算确认），sim 模式没有会话，
+  // 静默忽略会让人误以为"密码验过了"。显式拒绝，别让探测结论失真。
+  if (has_flag(argc, argv, "--probe") && feed != "ctp") {
+    std::cerr << "--probe 只允许 --feed ctp（当前 --feed " << feed
+              << "）；sim 模式没有 CTP 会话，无法验证凭据\n";
+    return 2;
+  }
   const std::filesystem::path db_path = option(argc, argv, "--db", "data/orders.db");
   int code = 2;
   if (feed == "sim") {
