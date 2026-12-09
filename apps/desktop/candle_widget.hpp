@@ -1,4 +1,4 @@
-#pragma once
+﻿#pragma once
 
 #include "chart_math.hpp"
 #include "ui/theme/theme.hpp"
@@ -24,6 +24,25 @@ class CandleWidget : public QWidget {
 
   // 颜色由 ThemeTokens 驱动，图表模块不保留色值字面量。
   void setTheme(const ThemeTokens& tokens);
+
+  // 指标与副图开关：顶栏工具栏的 MA / VOL 按钮直接驱动，隐藏时不留空白。
+  void setMaVisible(bool visible) noexcept {
+    ma_visible_ = visible;
+    update();
+  }
+  void setVolumeVisible(bool visible) noexcept {
+    volume_visible_ = visible;
+    update();
+  }
+  // 图表左上角的 MA 图例：外置头栏显示数值后关掉，避免同一组数字出现两次。
+  void setLegendVisible(bool visible) noexcept {
+    legend_visible_ = visible;
+    update();
+  }
+
+  // 十字光标命中的 bar 下标（相对 bars_），离开图表或没有数据时回调 -1。
+  using HoverCallback = std::function<void(int bar_index)>;
+  void setHoverCallback(HoverCallback callback) { hover_callback_ = std::move(callback); }
 
   using EarlierBarsCallback =
       std::function<void(qft::storage::TimestampNs before_ns)>;
@@ -109,6 +128,8 @@ class CandleWidget : public QWidget {
   };
 
   [[nodiscard]] PlotBox plotBox() const noexcept;
+  // 鼠标命中的 bar 下标；不在绘图区内返回 -1。头栏 OHLC 与十字光标共用。
+  [[nodiscard]] int hoveredBarIndex() const;
   [[nodiscard]] double barWidth() const noexcept;
   void clampView() noexcept;
   // 懒构建：只为当前 step 需要的层生成数据；新数据 prepend 后旧层失效。
@@ -126,6 +147,8 @@ class CandleWidget : public QWidget {
   void drawGaps(QPainter& painter, const PlotBox& box) const;
   void drawCandles(QPainter& painter, const PlotBox& box, double min_price, double max_price,
                    double max_volume, std::size_t bucket_step) const;
+  void drawLastPrice(QPainter& painter, const PlotBox& box, double min_price,
+                     double max_price) const;
   void drawCrosshair(QPainter& painter, const PlotBox& box, double min_price,
                      double max_price) const;
   void drawEmptyState(QPainter& painter) const;
@@ -151,6 +174,10 @@ class CandleWidget : public QWidget {
   bool panning_ = false;
   bool loading_ = false;
   bool earlier_requested_ = false;
+  bool ma_visible_ = true;
+  bool volume_visible_ = true;
+  bool legend_visible_ = true;
   std::size_t paging_threshold_ = 5000;
   EarlierBarsCallback earlier_callback_;
+  HoverCallback hover_callback_;
 };

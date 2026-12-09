@@ -1,4 +1,4 @@
-#include "candle_widget.hpp"
+﻿#include "candle_widget.hpp"
 
 #include "chart_math.hpp"
 
@@ -267,6 +267,13 @@ CandleWidget::PlotBox CandleWidget::plotBox() const noexcept {
   box.top = kMarginTop;
   box.width = std::max(1, w - kMarginLeft - kMarginRight);
   const int body_height = std::max(60, h - kMarginTop - kMarginBottom);
+  if (!volume_visible_) {
+    // 关掉副图后价格区吃掉全部高度，成交量不再预留 22%。
+    box.price_height = body_height;
+    box.volume_top = box.top + body_height;
+    box.volume_height = 0;
+    return box;
+  }
   box.price_height = std::max(30, static_cast<int>(body_height * 0.72));
   box.volume_top = box.top + box.price_height + 18;
   box.volume_height = std::max(20, box.top + body_height - box.volume_top);
@@ -313,6 +320,7 @@ void CandleWidget::paintEvent(QPaintEvent*) {
     max_price = std::max(max_price, static_cast<double>(bar.high));
     max_volume = std::max(max_volume, static_cast<double>(bar.volume));
     // MA 用的是窗口外的收盘价，可能落在当前可见区间之外，一起纳入范围避免画线漂移出去。
+    if (!ma_visible_) continue;
     const std::size_t sample = std::min(end - 1, (bucket + 1) * step - 1);
     for (const MaSeries* series : {&ma5_, &ma10_, &ma20_}) {
       if (sample < series->size() && (*series)[sample].has_value()) {
@@ -329,10 +337,32 @@ void CandleWidget::paintEvent(QPaintEvent*) {
   drawGrid(painter, box, min_price, max_price, max_volume);
   drawGaps(painter, box);  // 灰带在底层，蜡烛与 MA 覆盖其上仍然可读
   drawCandles(painter, box, min_price, max_price, max_volume, step);
+  drawLastPrice(painter, box, min_price, max_price);
   drawCrosshair(painter, box, min_price, max_price);
   drawLoadingState(painter);
 }
 
+void CandleWidget::drawLastPrice(QPainter& painter, const PlotBox& box, double min_price,
+                                 double max_price) const {
+  if (bars_.empty() || max_price <= min_price) return;
+  const double price = static_cast<double>(bars_.back().close);
+  const double ratio = (max_price - price) / (max_price - min_price);
+  if (ratio < 0.0 || ratio > 1.0) return;
+
+  const int y = box.top + static_cast<int>(ratio * box.price_height);
+  QPen pen(t_.border2);
+  pen.setWidth(1);
+  pen.setStyle(Qt::DashLine);
+  painter.setPen(pen);
+  painter.drawLine(box.left, y, box.left + box.width, y);
+
+  // 价格轴上的标签底色改用面板色，正好盖住该处的刻度文字。
+  const bool rising = bars_.size() < 2 || bars_.back().close >= bars_[bars_.size() - 2].close;
+  const QRectF tag(box.left + box.width + 2, y - 9, kMarginRight - 4, 18);
+  painter.fillRect(tag, t_.panel);
+  painter.setPen(rising ? t_.up : t_.down);
+  painter.drawText(tag, Qt::AlignLeft | Qt::AlignVCenter, fixed_price(price));
+}
 void CandleWidget::drawEmptyState(QPainter& painter) const {
   painter.setPen(t_.text2);
   painter.drawText(rect(), Qt::AlignCenter,
@@ -366,6 +396,7 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
                      Qt::AlignLeft | Qt::AlignVCenter, fixed_price(price));
   }
 
+  if (!volume_visible_) return;
   const int volume_y = box.volume_top + box.volume_height;
   painter.setPen(pen);
   painter.drawLine(box.left, volume_y, box.left + box.width, volume_y);
@@ -385,7 +416,12 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
     const std::size_t index = std::min(first_ + static_cast<std::size_t>(ratio * visible_count_),
                                        bars_.size() - 1);
     painter.setPen(t_.text2);
-    painter.drawText(QRectF(x - 52, volume_y + 4, 104, 18), Qt::AlignHCenter,
+    // 首尾刻度贴着绘图区边界，居中会把半个标签画到画布外，按边对齐。
+    const bool first_tick = i == 0;
+    const bool last_tick = i == 4;
+    const QRectF label_rect(first_tick ? x - 2 : (last_tick ? x - 102 : x - 52), volume_y + 4, 104, 18);
+    painter.drawText(label_rect,
+                     first_tick ? Qt::AlignLeft : (last_tick ? Qt::AlignRight : Qt::AlignHCenter),
                      axis_time(bars_[index].ts, span_ns));
   }
 }
@@ -460,12 +496,15 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
     painter.setBrush(QBrush(up ? color : QColor(color.red(), color.green(), color.blue(), 190)));
     painter.drawRect(body);
 
-    const int vol_height = static_cast<int>(bar.volume / max_volume * box.volume_height);
-    painter.fillRect(QRectF(x - body_width / 2.0, volume_y - std::max(1, vol_height), body_width,
-                            std::max(1, vol_height)),
-                     QColor(color.red(), color.green(), color.blue(), 150));
+    if (volume_visible_) {
+      const int vol_height = static_cast<int>(bar.volume / max_volume * box.volume_height);
+      painter.fillRect(QRectF(x - body_width / 2.0, volume_y - std::max(1, vol_height), body_width,
+                              std::max(1, vol_height)),
+                       QColor(color.red(), color.green(), color.blue(), 150));
+    }
   }
   painter.setBrush(Qt::NoBrush);
+  if (!ma_visible_) return;
 
   const std::array<std::size_t, 3> periods{kMaShort, kMaMedium, kMaLong};
   const std::array<std::pair<const MaSeries*, QColor>, 3> mas{{
@@ -494,8 +533,10 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
     const QString value = last < series.size() && series[last]
                               ? fixed_price(*series[last])
                               : QStringLiteral("--");
-    painter.drawText(QRectF(legend_x, box.top - 20, 108, 16), Qt::AlignLeft,
-                     QStringLiteral("MA%1 %2").arg(periods[m]).arg(value));
+    if (legend_visible_) {
+      painter.drawText(QRectF(legend_x, box.top - 20, 108, 16), Qt::AlignLeft,
+                       QStringLiteral("MA%1 %2").arg(periods[m]).arg(value));
+    }
     legend_x += 112;
   }
 }
@@ -601,6 +642,7 @@ void CandleWidget::mouseMoveEvent(QMouseEvent* event) {
     if (shift > 0 && new_first == 0) requestEarlierIfNeeded(true);
     first_ = new_first;
   }
+  if (hover_callback_) hover_callback_(hoveredBarIndex());
   update();
   event->accept();
 }
@@ -674,8 +716,24 @@ void CandleWidget::leaveEvent(QEvent*) {
   if (!panning_) {
     mouse_x_ = -1;
     mouse_y_ = -1;
+    if (hover_callback_) hover_callback_(-1);
     update();
   }
+}
+
+// 与 drawCrosshair 用同一套坐标换算，保证头栏 OHLC 与图上竖线指向同一根 bar。
+int CandleWidget::hoveredBarIndex() const {
+  if (bars_.empty()) return -1;
+  const auto box = plotBox();
+  if (mouse_x_ < box.left || mouse_x_ > box.left + box.width || mouse_y_ < box.top ||
+      mouse_y_ > box.volume_top + box.volume_height) {
+    return -1;
+  }
+  const double step = barWidth();
+  if (step <= 0.0) return -1;
+  const auto offset =
+      static_cast<std::size_t>(std::max(0.0, std::floor((mouse_x_ - box.left) / step)));
+  return static_cast<int>(std::min(first_ + offset, bars_.size() - 1));
 }
 
 void CandleWidget::resizeEvent(QResizeEvent*) { clampView(); }

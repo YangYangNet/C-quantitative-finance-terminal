@@ -306,18 +306,19 @@ void applyTheme(QApplication& app, const ThemeTokens& t) {
 
 ```
 apps/desktop/
-  main.cpp                 # 入口：解析参数、装配窗口、应用主题
+  main.cpp                 # 入口：解析参数、装配窗口、数据加载（不含样式）
+  candle_widget.*          # 图表绘制（K 线/MA/成交量/缺口/十字光标/最新价线）
+  live_feed_bridge.*       # 实时行情桥（BinancePort + 缺口日志）
   ui/
     theme/theme.hpp|.cpp   # ThemeTokens + QSS 生成 + Fusion/Palette 应用（唯一写选择器处）
     icons.hpp|.cpp         # SVG 图标加载器（currentColor 替换 + DPR 缓存）
-    widgets/top_bar.*      # 顶栏与命令栏
-    widgets/watchlist.*    # 自选列表（QAbstractTableModel + delegate）
-    widgets/order_ticket.* # 下单面板
-    widgets/status_bar.*   # 状态栏
-    widgets/command_palette.*
-    widgets/toast.*
-    models/order_model.*|trade_model.*|position_model.*
-    delegates/price_delegate.*  # 右对齐、等宽、涨跌着色、闪烁
+    widgets/common.*       # makeLabel/makeIconLabel/makeDivider/makeChip/repolish/priceColor
+    widgets/top_bar.*      # 顶栏：logo、工作区、搜索、数据源胶囊、连接态、刷新/设置
+    widgets/watchlist_panel.*  # 自选（QAbstractTableModel，分组 + 搜索过滤）
+    widgets/chart_panel.*  # 图表容器：头栏（OHLC/MA）+ 工具栏（周期/MA/VOL）+ CandleWidget
+    widgets/trade_panel.*  # 下单/持仓/数据；交易未接入时整区禁用
+    widgets/bottom_dock.*  # 委托/成交/持仓/日志四页
+    widgets/status_bar.*   # 状态栏：行情态、队列、缺口、录制、信息、时钟
   assets/icons/*.svg
   prototype/                 # 本规格的可运行验证（见 9.8），不进发布产物
     proto_main.cpp           # 复用 ui/theme 与 ui/icons，不自带主题副本
@@ -392,6 +393,16 @@ QPushButton[state="error"] { border-color: @danger@; }
 | 无图标资源 | 新建 `assets/icons/`，先做 12 个必需图标（搜索、折叠、刷新、撤单、设置、展开、浮动、关闭、警告、成功、失败、连接） |
 | 状态栏 `feed=offline` 文本 | 改为三态胶囊 + 迟到计数 |
 
+### 9.10 已落地状态（v1.1）
+
+P0（主题地基）与 UI 装配层已按本规格重写完成，`main.cpp` 只剩参数解析、数据加载与信号接线：
+
+- **装配**：`TopBar` → `QSplitter`（自选 | 图表 | 下单）→ `BottomDock` → `StatusBar`，全部由 `ui/widgets/` 的部件组成；`main.cpp` 不再有 `setStyleSheet`、不再有 dock 内联布局。
+- **样式**：色值只在 `theme.cpp` 的 token 定义处出现；绘制用 `ThemeTokens`，控件用 `objectName`/`role` 动态属性。所有带背景的容器都设了 `Qt::WA_StyledBackground`（纯 `QWidget` 不加这条 QSS 背景不生效）。
+- **图表**：头栏显示 OHLC 与 MA5/10/20 数值后，画布内图例关闭（`setLegendVisible(false)`），避免同一组数字出现两次；新增最新价虚线 + 价格轴标签（`drawLastPrice`）。
+- **交易诚实性**：桌面端当前只连行情。下单面板整区 `setEnabled(false)` 并标「未接入」，主按钮为禁用态灰，不做成假可点；持仓为空态。订单/成交/持仓的 model 与 delegate 留给 M6（见 10 的 P1/P2）。
+- **自选**：`QTableView` + `QAbstractTableModel`，行高 28、数字列等宽、涨跌用 `priceColor`；分组页签来自合约元数据的交易所，只有一组时隐藏。
+- **回归**：`release` 222/222、`release-ctp` 272/272；`--bench`（含 `--bench-cycle`）仍走 GUI 真实绘制路径，`--symbol` 在 bench 中也生效（先 `set_bench_symbol()` 再 `run_bench()`）。
 ## 10. 实施计划
 
 | 阶段 | 内容 | 产出 | 验收 |

@@ -1,7 +1,24 @@
 # live_feed_bridge.hpp 带 Q_OBJECT，moc 必须在这个目标上开启。
 set(CMAKE_AUTOMOC ON)
 
-add_executable(qfterm main.cpp candle_widget.cpp live_feed_bridge.cpp ui/icons.cpp ui/theme/theme.cpp)
+add_executable(qfterm
+    main.cpp
+    candle_widget.cpp
+    live_feed_bridge.cpp
+    ui/icons.cpp
+    ui/theme/theme.cpp
+    ui/widgets/common.cpp
+    ui/widgets/top_bar.cpp
+    ui/widgets/chart_panel.cpp
+    ui/widgets/watchlist_panel.cpp
+    ui/widgets/trade_panel.cpp
+    ui/widgets/status_bar.cpp
+    ui/widgets/bottom_dock.cpp
+)
+
+# ui/widgets/*.cpp 用 "ui/widgets/xxx.hpp" 这种从 apps/desktop 起算的路径，
+# 把本目录加进 include 搜索路径（子目录里的同名相对路径解析不到）。
+target_include_directories(qfterm PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # 图标资源显式入构建：根 CMake 没调 qt_standard_project_setup()，不依赖 AUTORCC。
 # qt_add_resources 是 Qt6CoreMacros 提供的，直接调用更稳。

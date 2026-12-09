@@ -15,6 +15,7 @@ struct ThemeTokens {
     QColor hover;
     QColor border;
     QColor border2;
+    QColor handle;  // 滚动条滑块 hover
     QColor grid;
     QColor text;
     QColor text2;
@@ -23,6 +24,8 @@ struct ThemeTokens {
     QColor onAccent;  // accent 背景上的前景色
     QColor up;
     QColor down;
+    QColor upHover;    // 买入/上涨按钮 hover
+    QColor downHover;  // 卖出/下跌按钮 hover
     QColor warn;
     QColor danger;
     QColor ma5;

@@ -23,6 +23,9 @@ ThemeTokens darkTheme() {
     t.onAccent = QColor("#FFFFFF");
     t.up = QColor("#E5484D");
     t.down = QColor("#2E9E5B");
+    t.upHover = QColor("#F05A5F");
+    t.downHover = QColor("#35AE68");
+    t.handle = QColor("#2E3A4A");
     t.warn = QColor("#D29922");
     t.danger = QColor("#F85149");
     t.ma5 = QColor("#F3C45E");
@@ -73,7 +76,7 @@ QLineEdit {
     padding: 0 8px;
     color: @text@;
     selection-background-color: @accent@;
-    selection-color: #FFFFFF;
+    selection-color: @onAccent@;
 }
 QLineEdit:focus { border: 1px solid @accent@; }
 QLineEdit#search { background: @raised@; color: @text2@; }
@@ -91,17 +94,31 @@ QPushButton:disabled { color: @border2@; }
 QPushButton[seg="true"][active="true"] { background: @hover@; color: @text@; border: 1px solid @border2@; }
 QPushButton[seg="true"][active="false"] { background: transparent; color: @muted@; border: 1px solid transparent; }
 QPushButton[seg="true"][active="false"]:hover { color: @text2@; }
-QPushButton#buy[active="true"] { background: @up@; color: #FFFFFF; border: none; font-weight: 600; }
+QPushButton#buy[active="true"] { background: @up@; color: @onAccent@; border: none; font-weight: 600; }
 QPushButton#buy[active="false"] { background: @raised@; color: @text2@; border: 1px solid @border2@; }
-QPushButton#sell[active="true"] { background: @down@; color: #FFFFFF; border: none; font-weight: 600; }
+QPushButton#sell[active="true"] { background: @down@; color: @onAccent@; border: none; font-weight: 600; }
 QPushButton#sell[active="false"] { background: @raised@; color: @text2@; border: 1px solid @border2@; }
-QPushButton#primary { border: none; border-radius: 4px; color: #FFFFFF; font-size: 13px; font-weight: 600; }
+QPushButton#primary { border: none; border-radius: 4px; color: @onAccent@; font-size: 13px; font-weight: 600; }
 QPushButton#primary[dir="buy"] { background: @up@; }
 QPushButton#primary[dir="sell"] { background: @down@; }
-QPushButton#primary:hover { background: #F05A5F; }
-QPushButton#primary[dir="sell"]:hover { background: #35AE68; }
+QPushButton#primary:hover { background: @upHover@; }
+QPushButton#primary[dir="sell"]:hover { background: @downHover@; }
 QPushButton#ghostDanger { background: transparent; border: 1px solid @danger@; color: @danger@; }
 QPushButton#ghostDanger:hover { background: @hover@; }
+QPushButton#buy:disabled, QPushButton#sell:disabled {
+    background: @raised@;
+    color: @muted@;
+    border: 1px solid @border2@;
+    font-weight: 400;
+}
+QPushButton#primary:disabled {
+    background: @raised@;
+    color: @muted@;
+    border: 1px solid @border2@;
+    font-weight: 500;
+}
+QPushButton[seg="true"]:disabled { background: @panel@; color: @muted@; }
+QPushButton#ghostDanger:disabled { border: 1px solid @border2@; color: @muted@; }
 QPushButton#flat { background: transparent; border: none; color: @text2@; padding: 0 6px; }
 QPushButton#flat:hover { color: @text@; background: @hover@; }
 QPushButton[chip="true"] { background: @raised@; border: 1px solid @border2@; border-radius: 3px; padding: 0; color: @muted@; font-size: 10px; }
@@ -176,7 +193,7 @@ QPlainTextEdit#log {
 
 QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
 QScrollBar::handle:vertical { background: @border2@; border-radius: 5px; min-height: 24px; }
-QScrollBar::handle:vertical:hover { background: #2E3A4A; }
+QScrollBar::handle:vertical:hover { background: @handle@; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QScrollBar:horizontal { background: transparent; height: 10px; margin: 0; }
@@ -186,6 +203,31 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: t
 
 QSplitter::handle { background: @border@; }
 QToolTip { background: @raised@; color: @text@; border: 1px solid @border2@; padding: 4px 6px; }
+
+QWidget#chartPanel { background: @canvas@; }
+QWidget#chartHeader { background: @canvas@; border-bottom: 1px solid @border@; }
+QWidget#chartToolbar { background: @canvas@; border-bottom: 1px solid @border@; }
+QLabel#chartSymbol {
+    color: @text@;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 13px;
+    font-weight: 600;
+}
+QWidget#panelHeader { background: @panel@; border-bottom: 1px solid @border@; }
+QWidget#divider { background: @border2@; border: none; }
+QWidget#searchWrap { background: @raised@; border: 1px solid @border2@; border-radius: 4px; }
+QWidget#searchWrap QLineEdit { background: transparent; border: none; padding: 0; }
+QPushButton[chip="true"][active="true"] {
+    background: @accent@;
+    border-color: @accent@;
+    color: @onAccent@;
+}
+QPushButton:disabled { color: @muted@; }
+QLineEdit:disabled { background: @panel@; color: @muted@; }
+QTableView#watchTable { background: @panel@; alternate-background-color: @panel@; }
+QTableView#watchTable::item:selected { background: @hover@; color: @text@; }
+QTabBar#watchGroups::tab { height: 24px; padding: 0 8px; font-size: 11px; }
+QTabBar#dockTabs::tab { height: 28px; padding: 0 10px; }
 )QSS";
 
     QString css = QString::fromUtf8(kTemplate);
@@ -204,7 +246,8 @@ QToolTip { background: @raised@; color: @text@; border: 1px solid @border2@; pad
         {"@down@", &ThemeTokens::down},     {"@warn@", &ThemeTokens::warn},
         {"@danger@", &ThemeTokens::danger},   {"@onAccent@", &ThemeTokens::onAccent},
         {"@ma5@", &ThemeTokens::ma5},         {"@ma10@", &ThemeTokens::ma10},
-        {"@ma20@", &ThemeTokens::ma20},
+        {"@ma20@", &ThemeTokens::ma20},       {"@handle@", &ThemeTokens::handle},
+        {"@upHover@", &ThemeTokens::upHover}, {"@downHover@", &ThemeTokens::downHover},
     };
     for (const Sub& s : subs) {
         css.replace(QString::fromUtf8(s.key), (t.*(s.field)).name());

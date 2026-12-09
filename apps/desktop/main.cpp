@@ -2,16 +2,20 @@
 #include "live_feed_bridge.hpp"
 #include "ui/icons.hpp"
 #include "ui/theme/theme.hpp"
+#include "ui/widgets/bottom_dock.hpp"
+#include "ui/widgets/chart_panel.hpp"
+#include "ui/widgets/status_bar.hpp"
+#include "ui/widgets/top_bar.hpp"
+#include "ui/widgets/trade_panel.hpp"
+#include "ui/widgets/watchlist_panel.hpp"
 
 #include <qft/market/binance_feed.hpp>
 #include <qft/market/binance.hpp>
 
 #include <QApplication>
 #include <QCloseEvent>
-#include <QComboBox>
 #include <QCoreApplication>
 #include <QDir>
-#include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFuture>
 #include <QFutureWatcher>
@@ -20,15 +24,15 @@
 #include <QImage>
 #include <QItemSelectionModel>
 #include <QLabel>
-#include <QListWidget>
 #include <QMainWindow>
 #include <QSettings>
 #include <QSet>
 #include <QSignalBlocker>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QStatusBar>
+#include <QTime>
 #include <QTimer>
-#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QtConcurrent/QtConcurrentRun>
@@ -62,6 +66,9 @@ struct LiveOptions {
   QString symbol;
   std::string ws_base;
 };
+
+// 价格在存储层是 1e-8 定点整数，UI 只认 double。
+double to_price(std::int64_t raw) { return static_cast<double>(raw) / 1e8; }
 
 std::vector<QString> available_timeframes(const std::filesystem::path& data_root) {
   const auto stored = qft::storage::list_bar_timeframes(data_root);
@@ -102,6 +109,16 @@ SharedBarsResult fetch_bars(const QuerySpec& spec) {
   return std::make_shared<BarsResult>(qft::storage::load_recent_bars(spec.recent));
 }
 
+// 头栏上的 MA 数值：与 CandleWidget 一样用简单移动平均，取最后 N 根收盘价。
+double simple_ma(const std::deque<qft::storage::BarRow>& bars, std::size_t window) {
+  if (bars.size() < window) return 0.0;
+  double sum = 0.0;
+  for (std::size_t i = bars.size() - window; i < bars.size(); ++i) {
+    sum += to_price(bars[i].close);
+  }
+  return sum / static_cast<double>(window);
+}
+
 class MainWindow : public QMainWindow {
  public:
   MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
@@ -116,303 +133,237 @@ class MainWindow : public QMainWindow {
         bench_cycle_(bench_cycle),
         bench_paging_(bench_paging) {
     setWindowTitle(QStringLiteral("qfterm - 量化金融终端"));
-    resize(1280, 760);
+    resize(1440, 900);
 
-    // 顶栏与图表放中央列；两侧 dock 结构不动。
+    // 竖向三段：顶栏 / 三栏工作区 / 底部工作区，最后是状态栏。
     auto* central = new QWidget(this);
     setCentralWidget(central);
     auto* column = new QVBoxLayout(central);
     column->setContentsMargins(0, 0, 0, 0);
     column->setSpacing(0);
-    column->addWidget(buildTopBar(t_));
-    chart_ = new CandleWidget(t_, central);
-    column->addWidget(chart_, 1);
 
-    // permanent widget 不会被 showMessage() 的临时提示覆盖，实时状态常驻。
-    // 图标只在异常时出现（§6.7），颜色由 QSS 的 state 属性驱动。
-    feed_icon_ = new QLabel(statusBar());
-    feed_icon_->setFixedSize(12, 28);
-    feed_icon_->hide();
-    statusBar()->addPermanentWidget(feed_icon_);
-    live_status_ = new QLabel(QStringLiteral("feed=offline"), statusBar());
-    live_status_->setObjectName(QStringLiteral("feedStatus"));
-    live_status_->setProperty("state", QStringLiteral("warn"));
-    statusBar()->addPermanentWidget(live_status_);
+    top_bar_ = new qft::ui::TopBar(t_, central);
+    column->addWidget(top_bar_, 0);
 
-    auto* watch_dock = new QDockWidget(QStringLiteral("自选"), this);
-    watch_dock->setObjectName(QStringLiteral("watchlistDock"));
-    watch_list_ = new QListWidget(watch_dock);
-    watch_list_->setAlternatingRowColors(true);
-    watch_dock->setWidget(watch_list_);
-    addDockWidget(Qt::LeftDockWidgetArea, watch_dock);
+    watchlist_ = new qft::ui::WatchlistPanel(t_, central);
+    chart_panel_ = new qft::ui::ChartPanel(t_, central);
+    chart_ = chart_panel_->chart();
+    // 头栏已经显示 MA 数值，画布内不再重复画图例。
+    chart_->setLegendVisible(false);
+    trade_panel_ = new qft::ui::TradePanel(t_, central);
 
-    auto* info_dock = new QDockWidget(QStringLiteral("视图"), this);
-    info_dock->setObjectName(QStringLiteral("infoDock"));
-    auto* info_panel = new QWidget(info_dock);
-    auto* info_layout = new QVBoxLayout(info_panel);
-    timeframe_combo_ = new QComboBox(info_panel);
-    info_label_ = new QLabel(info_panel);
-    info_label_->setWordWrap(true);
-    info_layout->addWidget(new QLabel(QStringLiteral("周期"), info_panel));
-    info_layout->addWidget(timeframe_combo_);
-    info_layout->addWidget(info_label_);
-    auto* hint = new QLabel(QStringLiteral("滚轮缩放 · 拖拽平移 · 双击复位\n"
-                                           "Home 最早 · End 最新 · 0 全览"),
-                            info_panel);
-    hint->setWordWrap(true);
-    info_layout->addWidget(hint);
-    info_layout->addStretch(1);
-    info_dock->setWidget(info_panel);
-    addDockWidget(Qt::RightDockWidgetArea, info_dock);
+    auto* splitter = new QSplitter(Qt::Horizontal, central);
+    splitter->setObjectName("mainSplitter");
+    splitter->setHandleWidth(1);
+    splitter->setChildrenCollapsible(false);
+    splitter->addWidget(watchlist_);
+    splitter->addWidget(chart_panel_);
+    splitter->addWidget(trade_panel_);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    splitter->setStretchFactor(2, 0);
+    splitter->setSizes(QList<int>{300, 760, 320});
+    column->addWidget(splitter, 1);
 
-    // exe 同级目录将来在 Program Files 下不可写；QSettings 静默失败会让布局
-    // 和当前合约都记不住，改用标准配置目录。
-    const QString config_dir =
-        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation);
-    QDir().mkpath(config_dir);
-    settings_ = new QSettings(config_dir + QStringLiteral("/qfterm.ini"), QSettings::IniFormat,
-                              this);
+    bottom_dock_ = new qft::ui::BottomDock(t_, central);
+    bottom_dock_->setMinimumHeight(120);
+    bottom_dock_->setMaximumHeight(320);
+    column->addWidget(bottom_dock_, 0);
+
+    // 自绘状态栏替代原生 QStatusBar：原生控件会带 sunken 边框与默认高度。
+    status_bar_ = new qft::ui::StatusBar(t_, this);
+    column->addWidget(status_bar_, 0);
+    statusBar()->hide();
+
+    tick_timer_.setInterval(1000);
+    connect(&tick_timer_, &QTimer::timeout, this, [this]() {
+      status_bar_->setClock(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+    });
+    tick_timer_.start();
+    status_bar_->setClock(QTime::currentTime().toString(QStringLiteral("HH:mm:ss")));
+
+    settings_ = new QSettings(
+        QStandardPaths::writableLocation(QStandardPaths::AppConfigLocation) + QStringLiteral("/qfterm.ini"),
+        QSettings::IniFormat, this);
     restoreGeometry(settings_->value(QStringLiteral("mainWindow/geometry")).toByteArray());
     restoreState(settings_->value(QStringLiteral("mainWindow/state")).toByteArray(), 0);
-    symbol_ = settings_->value(QStringLiteral("view/symbol"), QStringLiteral("")).toString();
+    symbol_ = settings_->value(QStringLiteral("view/symbol")).toString();
     timeframe_ = settings_->value(QStringLiteral("view/timeframe"), QStringLiteral("1m")).toString();
 
     populate_watchlist();
     populate_timeframes();
 
-    {
-      const QSignalBlocker list_blocker(watch_list_);
-      QListWidgetItem* selected = symbol_.isEmpty() ? nullptr : find_item(symbol_);
-      if (!selected && watch_list_->count() > 0) selected = watch_list_->item(0);
-      if (selected) {
-        selected->setSelected(true);
-        symbol_ = selected->text();
-      }
+    // 恢复上次查看的合约；配置里没有或已不在列表时落到第一行。
+    if (symbol_.isEmpty() || !row_symbols_.contains(symbol_)) {
+      symbol_ = row_symbols_.value(0);
+    }
+    if (!symbol_.isEmpty()) watchlist_->setCurrentSymbol(symbol_);
+    if (symbol_.isEmpty()) {
+      // 列表与元数据都为空时也要能展示空态，不编造合约。
+      chart_panel_->setInstrument(QString(), QString(), QString());
     }
 
-    if (live.enabled && !live.symbol.isEmpty()) {
+    if (live.enabled) {
       symbol_ = live.symbol;
-      if (!instruments_.contains(symbol_)) {
-        instruments_[symbol_] = Instrument{QStringLiteral("BINANCE"), QStringLiteral("实时行情")};
-      }
-      // 桥目前只聚合 1m；切到派生周期会让末根更新落不到当前视图上。
       timeframe_ = QStringLiteral("1m");
-      const QSignalBlocker combo_blocker(timeframe_combo_);
-      const int index = timeframe_combo_->findText(timeframe_);
-      if (index >= 0) {
-        timeframe_combo_->setCurrentIndex(index);
-      } else {
-        // 空数据湖里没有 1m 可选，也要让下拉框与当前视图一致。
-        timeframe_combo_->insertItem(0, timeframe_);
-        timeframe_combo_->setCurrentIndex(0);
-      }
+      chart_panel_->setCurrentTimeframe(timeframe_);
+      watchlist_->setCurrentSymbol(symbol_);
     }
 
-    connect(watch_list_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* current,
-                                                                         QListWidgetItem*) {
-      if (!current || current->text() == symbol_) return;
-      stop_live_if_mismatched(QStringLiteral("合约"));
-      symbol_ = current->text();
-      load_symbol(false, 0);
-    });
-    connect(timeframe_combo_, &QComboBox::currentTextChanged, this, [this](const QString& text) {
-      if (text == timeframe_) return;
-      stop_live_if_mismatched(QStringLiteral("周期"));
-      timeframe_ = text;
-      load_symbol(false, 0);
-    });
-    watcher_ = new QFutureWatcher<SharedBarsResult>(this);
-    connect(watcher_, &QFutureWatcher<SharedBarsResult>::finished, this,
-            [this]() { on_load_finished(); });
-    chart_->setPagingThreshold(page_size_);
-    chart_->setEarlierBarsCallback(
-        [this](qft::storage::TimestampNs before_ns) { load_symbol(true, before_ns); });
+    connect(watchlist_, &qft::ui::WatchlistPanel::symbolActivated, this,
+            [this](const QString& symbol) {
+              if (symbol.isEmpty() || symbol == symbol_) return;
+              stop_live_if_mismatched(QStringLiteral("合约"));
+              symbol_ = symbol;
+              load_symbol(false, 0);
+            });
+    connect(chart_panel_, &qft::ui::ChartPanel::timeframeActivated, this,
+            [this](const QString& timeframe) {
+              if (timeframe.isEmpty() || timeframe == timeframe_) return;
+              stop_live_if_mismatched(QStringLiteral("周期"));
+              timeframe_ = timeframe;
+              load_symbol(false, 0);
+            });
+    connect(chart_panel_, &qft::ui::ChartPanel::maToggled, this,
+            [this](bool on) { chart_->setMaVisible(on); });
+    connect(chart_panel_, &qft::ui::ChartPanel::volToggled, this,
+            [this](bool on) { chart_->setVolumeVisible(on); });
+    connect(top_bar_, &qft::ui::TopBar::refreshRequested, this, [this]() { load_symbol(false, 0); });
+    connect(top_bar_, &qft::ui::TopBar::searchChanged, this,
+            [this](const QString& text) { watchlist_->setFilter(text); });
 
-    // --bench 需要同步、可复现的计时，避开线程池调度噪声。
-    if (bench_paging_) {
-      // 真实 GUI（非离屏）：由 main() 在 show() 后调用 run_paging_benchmark。
-    } else if (bench_lod_) {
-      load_lod_benchmark();
-    } else if (bench_mode_) {
-      if (bench_cycle_) {
-        for (const QString& tf : {QStringLiteral("1m"), QStringLiteral("5m"),
-                                  QStringLiteral("15m"), QStringLiteral("1h")}) {
-          timeframe_ = tf;
-          load_symbol_sync();
-        }
-      } else {
-        load_symbol_sync();
-      }
-    } else {
+    watcher_ = new QFutureWatcher<SharedBarsResult>(this);
+
+    chart_->setPagingThreshold(page_size_);
+    chart_->setEarlierBarsCallback([this](qft::storage::TimestampNs before_ns) {
+      load_symbol(true, before_ns);
+    });
+
+    if (!bench_mode_) {
       load_symbol(false, 0);
     }
 
     if (live.enabled) start_live(live.ws_base, data_root);
   }
 
-  // 顶栏：视觉令牌全部来自 ThemeTokens；搜索/命令面板属 P1，先只放工作区与连接态。
-  QWidget* buildTopBar(const ThemeTokens& t) {
-    auto* bar = new QWidget(this);
-    bar->setObjectName(QStringLiteral("topBar"));
-    bar->setFixedHeight(44);
-    auto* layout = new QHBoxLayout(bar);
-    layout->setContentsMargins(12, 0, 12, 0);
-    layout->setSpacing(10);
-
-    auto* logo = new QLabel(QStringLiteral("q"), bar);
-    logo->setObjectName(QStringLiteral("logo"));
-    logo->setFixedSize(20, 20);
-    logo->setAlignment(Qt::AlignCenter);
-    layout->addWidget(logo);
-
-    auto* workspace = new QLabel(QStringLiteral("日内交易"), bar);
-    workspace->setProperty("role", QStringLiteral("text2"));
-    layout->addWidget(workspace);
-    layout->addStretch(1);
-
-    auto* feed = new QLabel(QStringLiteral("BINANCE / CTP"), bar);
-    feed->setObjectName(QStringLiteral("pill"));
-    feed->setFixedHeight(22);
-    layout->addWidget(feed);
-
-    auto* conn = new QLabel(bar);
-    conn->setFixedSize(12, 12);
-    conn->setPixmap(qft::ui::renderPixmap(QStringLiteral("connection"), t.down, 12,
-                                          devicePixelRatioF()));
-    layout->addWidget(conn);
-
-    for (const char* name : {"refresh", "settings"}) {
-      auto* button = new QToolButton(bar);
-      button->setIcon(qft::ui::icon(QString::fromUtf8(name), t.text2, 16));
-      button->setToolTip(QString::fromUtf8(name));
-      button->setFixedSize(24, 24);
-      button->setCursor(Qt::PointingHandCursor);
-      button->setProperty("flat", true);
-      layout->addWidget(button);
+  // bench 的 symbol 由 main() 通过 --symbol 传入，必须等 set_bench_symbol() 之后再跑，
+  // 否则会拿设置里恢复的合约去测，测出来的数和命令行要的不是一回事。
+  void run_bench() {
+    if (bench_lod_) {
+      load_lod_benchmark();
+      return;
     }
-    return bar;
+    if (bench_cycle_) {
+      for (const char* tf : {"1m", "5m", "15m", "1h"}) {
+        timeframe_ = QString::fromLatin1(tf);
+        load_symbol_sync();
+      }
+      return;
+    }
+    load_symbol_sync();
   }
 
-  void set_bench_symbol(const QString& symbol) { symbol_ = symbol; }
+  void set_bench_symbol(const QString& symbol) {
+    if (symbol.isEmpty()) return;
+    symbol_ = symbol;
+    watchlist_->setCurrentSymbol(symbol);
+  }
 
   void start_live(const std::string& ws_base, const std::filesystem::path& data_root) {
     qft::market::BinanceConfig config;
     config.symbol = symbol_.toStdString();
     if (!ws_base.empty()) config.base_url = ws_base;
-    // 端口实例由桥持有：局部构造会在退出 start_live() 时析构并断开连接。
     bridge_ = new LiveFeedBridge(std::make_unique<qft::market::BinancePort>(config), this);
     bridge_->set_symbol(symbol_);
     bridge_->set_gap_log_dir(data_root / "gaps" / "binance");
-    connect(bridge_, &LiveFeedBridge::barUpdated, this, &MainWindow::on_live_bar);
-    connect(bridge_, &LiveFeedBridge::gapAdded, this, &MainWindow::on_live_gap);
-    connect(bridge_, &LiveFeedBridge::errorOccurred, this, [this](const QString& message) {
-      statusBar()->showMessage(message, 8000);
-    });
-    auto started = bridge_->start();
-    if (!started) {
-      live_status_->setText(QStringLiteral("feed=启动失败"));
-      statusBar()->showMessage(QStringLiteral("实时行情启动失败：%1")
-                                   .arg(QString::fromStdString(started.error().message)), 8000);
+    connect(bridge_, &LiveFeedBridge::barUpdated, this,
+            [this](const qft::storage::BarRow& bar) { on_live_bar(bar); });
+    connect(bridge_, &LiveFeedBridge::gapAdded, this,
+            [this](qint64 start_ns, qint64 end_ns) { on_live_gap(start_ns, end_ns); });
+    connect(bridge_, &LiveFeedBridge::errorOccurred, this,
+            [this](const QString& message) { status_bar_->showMessage(message, 8000); });
+    if (!bridge_->start()) {
+      status_bar_->setFeedState(QStringLiteral("bad"), QStringLiteral("行情启动失败"),
+                                bridge_->last_error());
+      status_bar_->showMessage(QStringLiteral("实时行情启动失败：%1").arg(bridge_->last_error()),
+                               8000);
       return;
     }
-    msgs_timer_.start();  // msgs/s 用相邻采样的 msgs_total 差值算，端口字段恒为 0
+    msgs_timer_.start();
     last_msgs_total_ = bridge_->stats().msgs_total;
     last_msgs_elapsed_ms_ = 0;
-    live_status_timer_ = new QTimer(this);
-    connect(live_status_timer_, &QTimer::timeout, this, &MainWindow::update_live_status);
-    live_status_timer_->start(500);
-    statusBar()->showMessage(QStringLiteral("实时行情已连接 %1").arg(symbol_), 4000);
+    connect(&live_status_timer_, &QTimer::timeout, this, [this]() { update_live_status(); });
+    live_status_timer_.start(500);
+    status_bar_->showMessage(QStringLiteral("实时行情已连接 %1").arg(symbol_), 4000);
+    top_bar_->setConnected(true, QStringLiteral("行情已连接"));
   }
 
-  // 桥只订阅 start_live() 时的合约与 1m 周期。视图切走后继续推旧数据会画错图，
-  // 宁可显式停流（末根已落盘），也不能假装新视图是实时的。
   void stop_live_if_mismatched(const QString& reason) {
     if (!bridge_ || !bridge_->running()) return;
-    bridge_->stop();
-    statusBar()->showMessage(
-        QStringLiteral("切换%1后已停止实时行情（末根已收口）").arg(reason), 5000);
+    bridge_->stop();  // 末根已收口，切换后不混用两个合约的数据
+    live_status_timer_.stop();
+    top_bar_->setConnected(false, QStringLiteral("行情未连接"));
+    status_bar_->showMessage(QStringLiteral("切换%1后已停止实时行情（末根已收口）").arg(reason),
+                             5000);
   }
 
-  void on_live_bar(const qft::storage::BarRow& bar) { chart_->updateLastBar(bar); }
+  void on_live_bar(const qft::storage::BarRow& bar) {
+    chart_->updateLastBar(bar);
+    chart_->setLoading(false);
+  }
 
   void on_live_gap(qint64 start_ns, qint64 end_ns) {
     chart_->addGap(start_ns, end_ns);
-    statusBar()->showMessage(QStringLiteral("行情缺口 %1 ~ %2，图上已标注")
-                                 .arg(start_ns)
-                                 .arg(end_ns), 6000);
+    status_bar_->showMessage(QStringLiteral("行情缺口 %1 ~ %2，图上已标注").arg(start_ns).arg(end_ns),
+                             5000);
   }
 
   void update_live_status() {
     if (!bridge_) return;
     const auto stats = bridge_->stats();
     const qint64 elapsed = msgs_timer_.elapsed();
-    const double dt = static_cast<double>(elapsed - last_msgs_elapsed_ms_) / 1000.0;
-    if (dt > 0.05) {
-      msgs_per_sec_ =
-          static_cast<double>(stats.msgs_total - last_msgs_total_) / dt;
-      last_msgs_total_ = stats.msgs_total;
-      last_msgs_elapsed_ms_ = elapsed;
-    }
-    const double latency = bridge_->latency_ms();
-    if (latency > 0) {
-      latencies_.push_back(latency);
-      if (latencies_.size() > 100) latencies_.pop_front();
-    }
-    double p99 = latency;
-    if (!latencies_.empty()) {
-      std::vector<double> sorted(latencies_.begin(), latencies_.end());
-      std::sort(sorted.begin(), sorted.end());
-      p99 = sorted[std::min<std::size_t>(sorted.size() - 1,
-                                          sorted.size() * 99 / 100)];
-    }
-    // p99 > 1s 黄、> 5s 红（与 market-data.md §8.3 一致）。
-    // 颜色只由主题 QSS 的 state 属性驱动，业务代码不写内联样式。
-    const QString state = p99 > 5000.0 ? QStringLiteral("bad")
-                        : (p99 > 1000.0 ? QStringLiteral("warn") : QStringLiteral("ok"));
-    if (live_status_->property("state").toString() != state) {
-      live_status_->setProperty("state", state);
-      live_status_->style()->unpolish(live_status_);
-      live_status_->style()->polish(live_status_);
-      live_status_->update();
-      if (state == QStringLiteral("ok")) {
-        feed_icon_->hide();  // 正常态只留文字（§6.7）
-      } else {
-        const bool bad = state == QStringLiteral("bad");
-        feed_icon_->setPixmap(qft::ui::renderPixmap(
-            bad ? QStringLiteral("failure") : QStringLiteral("warning"),
-            bad ? t_.danger : t_.warn, 12, devicePixelRatioF()));
-        feed_icon_->show();
+    if (elapsed > 0) {
+      const double dt = static_cast<double>(elapsed - last_msgs_elapsed_ms_) / 1000.0;
+      if (dt > 0.05) {
+        msgs_per_sec_ = static_cast<double>(stats.msgs_total - last_msgs_total_) / dt;
+        last_msgs_total_ = stats.msgs_total;
+        last_msgs_elapsed_ms_ = elapsed;
       }
     }
-    live_status_->setText(
-        QStringLiteral("feed=%1  延迟=%2ms p99=%3ms  msgs/s=%4  丢弃=%5  重连=%6  缺口=%7")
-            .arg(QString::fromLatin1(qft::market::feed_state_name(bridge_->state())))
-            .arg(latency, 0, 'f', 0)
-            .arg(p99, 0, 'f', 0)
-            .arg(msgs_per_sec_, 0, 'f', 0)
+    const std::int64_t latency = bridge_->latency_ms();
+    latencies_.push_back(latency);
+    if (latencies_.size() > 100) latencies_.pop_front();
+    std::deque<std::int64_t> sorted = latencies_;
+    std::sort(sorted.begin(), sorted.end());
+    const std::int64_t p99 = sorted[std::min<std::size_t>(sorted.size() - 1, sorted.size() * 99 / 100)];
+    const QString state = p99 > 5000 ? QStringLiteral("bad")
+                          : p99 > 1000 ? QStringLiteral("warn")
+                                       : QStringLiteral("ok");
+    status_bar_->setFeedState(
+        state,
+        QStringLiteral("延迟 %1ms · p99 %2ms · %3 msg/s")
+            .arg(latency)
+            .arg(p99)
+            .arg(msgs_per_sec_, 0, 'f', 1),
+        QStringLiteral("feed=%1 丢弃=%2 重连=%3 缺口=%4")
+            .arg(qft::market::feed_state_name(bridge_->state()))
             .arg(bridge_->dropped_ticks())
             .arg(stats.reconnect_count)
             .arg(bridge_->gap_count()));
+    status_bar_->setGaps(static_cast<int>(bridge_->gap_count()));
   }
 
-  // 真实 GUI 翻页基准：show() 之后调用。加载 100 万根，先画最近一页，
-  // 再连续把更早的页接到前面（模拟拖到最左），逐次记录 prepend 与整帧耗时。
   void run_paging_benchmark() {
-    qft::storage::RecentBarsOptions options;
-    options.data_root = data_root_;
-    options.exchange = exchange_for(symbol_).toStdString();
-    options.symbol = symbol_.toStdString();
-    options.timeframe = "1m";
-    options.limit = 1000000;
-    const auto loaded = qft::storage::load_recent_bars(options);
+    qft::storage::RecentBarsOptions options{data_root_, exchange_for(symbol_).toStdString(),
+                                            symbol_.toStdString(), std::string("1m"), 1000000, 0};
+    auto loaded = qft::storage::load_recent_bars(options);
     if (!loaded || loaded->size() < 20000) {
       std::cerr << "BENCH-PAGING failed: need >= 20000 bars, got "
-                << (loaded ? loaded->size() : 0) << '\n';
+                << (loaded ? static_cast<int>(loaded->size()) : 0) << '\n';
       return;
     }
     std::vector<qft::storage::BarRow> all = std::move(*loaded);
     const std::size_t page = 5000;
-    // 首屏：最近一页。
     std::vector<qft::storage::BarRow> first(all.end() - page, all.end());
     all.resize(all.size() - page);
     chart_->setBars(std::move(first));
@@ -469,12 +420,8 @@ class MainWindow : public QMainWindow {
     QString name;
   };
 
-  QListWidgetItem* find_item(const QString& symbol) const {
-    const auto matches = watch_list_->findItems(symbol, Qt::MatchExactly);
-    return matches.isEmpty() ? nullptr : matches.first();
-  }
-
   void populate_watchlist() {
+    QVector<qft::ui::WatchlistPanel::Row> rows;
     QSet<QString> seen;
     const auto instruments = qft::storage::load_instruments(data_root_);
     if (instruments) {
@@ -482,28 +429,33 @@ class MainWindow : public QMainWindow {
         const QString symbol = QString::fromStdString(row.symbol);
         if (symbol.isEmpty() || seen.contains(symbol)) continue;
         seen.insert(symbol);
-        instruments_[symbol] =
-            Instrument{QString::fromStdString(row.exchange), QString::fromStdString(row.name)};
-        watch_list_->addItem(new QListWidgetItem(symbol));
+        const QString exchange = QString::fromStdString(row.exchange);
+        const QString name = QString::fromStdString(row.name);
+        instruments_[symbol] = Instrument{exchange, name};
+        rows.push_back(qft::ui::WatchlistPanel::Row{symbol, name, exchange, 0.0, 0.0, false});
       }
     }
-    if (watch_list_->count() == 0) {
+    if (rows.isEmpty()) {
       // 参考数据未导入时仍要有图可看：Python 基准数据集 + 常见国内合约。
       for (const char* fallback : {"BTCUSDT", "rb2601", "IF2601", "cu2601"}) {
         const QString symbol = QString::fromLatin1(fallback);
         if (seen.contains(symbol)) continue;
         seen.insert(symbol);
-        instruments_[symbol] = Instrument{symbol == QStringLiteral("BTCUSDT")
-                                              ? QStringLiteral("BINANCE")
-                                              : QStringLiteral("SHFE"),
-                                          QStringLiteral("未导入合约元数据")};
-        watch_list_->addItem(new QListWidgetItem(symbol));
+        const QString exchange = symbol == QStringLiteral("BTCUSDT") ? QStringLiteral("BINANCE")
+                                                                    : QStringLiteral("SHFE");
+        instruments_[symbol] = Instrument{exchange, QStringLiteral("未导入合约元数据")};
+        rows.push_back(qft::ui::WatchlistPanel::Row{
+            symbol, QStringLiteral("未导入合约元数据"), exchange, 0.0, 0.0, false});
       }
     }
     if (!symbol_.isEmpty() && !seen.contains(symbol_)) {
       instruments_[symbol_] = Instrument{QStringLiteral("SHFE"), QStringLiteral("上次查看")};
-      watch_list_->addItem(new QListWidgetItem(symbol_));
+      rows.push_back(qft::ui::WatchlistPanel::Row{symbol_, QStringLiteral("上次查看"),
+                                                  QStringLiteral("SHFE"), 0.0, 0.0, false});
     }
+    row_symbols_.clear();
+    for (const auto& row : rows) row_symbols_.push_back(row.symbol);
+    watchlist_->setRows(rows);
   }
 
   void populate_timeframes() {
@@ -511,23 +463,22 @@ class MainWindow : public QMainWindow {
     for (const auto& tf : qft::storage::list_bar_timeframes(data_root_)) {
       stored_timeframes_.insert(QString::fromStdString(tf));
     }
-    const auto timeframes = available_timeframes(data_root_);
-    const QSignalBlocker blocker(timeframe_combo_);
-    timeframe_combo_->clear();
-    if (timeframes.empty()) {
-      timeframe_combo_->addItem(timeframe_);
-      return;
-    }
-    for (const auto& tf : timeframes) timeframe_combo_->addItem(tf);
-    const int index = timeframe_combo_->findText(timeframe_);
-    timeframe_combo_->setCurrentIndex(index < 0 ? 0 : index);
-    timeframe_ = timeframe_combo_->currentText();
+    QStringList timeframes;
+    for (const auto& tf : available_timeframes(data_root_)) timeframes.push_back(tf);
+    if (timeframes.isEmpty()) timeframes.push_back(timeframe_);
+    if (!timeframes.contains(timeframe_)) timeframe_ = timeframes.first();
+    chart_panel_->setTimeframes(timeframes, timeframe_);
   }
 
   QString exchange_for(const QString& symbol) const {
     const auto it = instruments_.find(symbol);
     if (it != instruments_.end() && !it->second.exchange.isEmpty()) return it->second.exchange;
     return symbol == QStringLiteral("BTCUSDT") ? QStringLiteral("BINANCE") : QStringLiteral("SHFE");
+  }
+
+  QString name_for(const QString& symbol) const {
+    const auto it = instruments_.find(symbol);
+    return it == instruments_.end() ? QString() : it->second.name;
   }
 
   [[nodiscard]] QuerySpec make_query(qft::storage::TimestampNs before_ns) const {
@@ -606,8 +557,7 @@ class MainWindow : public QMainWindow {
     }
     pending_spec_ = spec;
     chart_->setLoading(true);
-    info_label_->setText(QStringLiteral("加载中…"));
-    statusBar()->showMessage(QStringLiteral("加载 %1 %2 …").arg(symbol_, timeframe_));
+    status_bar_->showMessage(QStringLiteral("加载 %1 %2 …").arg(symbol_, timeframe_));
     QElapsedTimer timer;
     timer.start();
     connect(watcher_, &QFutureWatcher<SharedBarsResult>::finished, this,
@@ -678,13 +628,14 @@ class MainWindow : public QMainWindow {
       // 翻页失败只提示，不能把已经画好的图清掉；同时复位标记，允许再次尝试。
       chart_->resetEarlierRequest();
       if (earlier_page) {
-        info_label_->setText(QStringLiteral("向前翻页失败：%1").arg(detail));
-        statusBar()->showMessage(QStringLiteral("向前翻页失败：%1").arg(detail));
+        status_bar_->showMessage(QStringLiteral("向前翻页失败：%1").arg(detail), 6000);
       } else {
-        info_label_->setText(QStringLiteral("无数据：%1 %2\n%3")
-                                 .arg(symbol_, timeframe_, detail));
-        statusBar()->showMessage(QStringLiteral("无数据：%1 %2").arg(symbol_, timeframe_));
+        status_bar_->setInfo(QStringLiteral("无数据：%1 %2").arg(symbol_, timeframe_));
+        status_bar_->showMessage(QStringLiteral("无数据：%1 %2 · %3").arg(symbol_, timeframe_, detail),
+                                 8000);
+        bottom_dock_->appendLog(QStringLiteral("[error] %1 %2: %3").arg(symbol_, timeframe_, detail));
         chart_->setBars({});
+        chart_panel_->clearBar();
       }
       return;
     }
@@ -692,8 +643,8 @@ class MainWindow : public QMainWindow {
     if (earlier_page && count == 0) {
       // 已到最早端：保留当前图，复位标记以便用户再次拖动时仍可重试。
       chart_->resetEarlierRequest();
-      info_label_->setText(QStringLiteral("%1 %2：已到数据最早端").arg(symbol_, timeframe_));
-      statusBar()->showMessage(QStringLiteral("已到数据最早端"));
+      status_bar_->showMessage(QStringLiteral("%1 %2：已到数据最早端").arg(symbol_, timeframe_),
+                               4000);
       return;
     }
     if (earlier_page) {
@@ -706,17 +657,36 @@ class MainWindow : public QMainWindow {
                    : (timeframe_ == QStringLiteral("1m") || !pending_spec_.use_aggregated
                           ? QStringLiteral("数据湖")
                           : QStringLiteral("1m 聚合"));
-    const QString summary = QStringLiteral("%1  %2（%3）\n%4 根，加载 %5 ms\n最近 %6 根可见")
-                                .arg(symbol_, timeframe_, source)
+    const QString exchange = exchange_for(symbol_);
+    const QString name = name_for(symbol_);
+    chart_panel_->setInstrument(symbol_, name, exchange);
+    trade_panel_->setInstrument(symbol_, name, exchange);
+    if (!chart_->bars().empty()) {
+      const auto& bars = chart_->bars();
+      const auto& last = bars.back();
+      const double close = to_price(last.close);
+      const double prev = bars.size() >= 2 ? to_price(bars[bars.size() - 2].close) : 0.0;
+      chart_panel_->setBar(to_price(last.open), to_price(last.high), to_price(last.low), close, prev);
+      chart_panel_->setIndicators(simple_ma(bars, 5), simple_ma(bars, 10), simple_ma(bars, 20));
+      trade_panel_->setLastPrice(close, prev > 0.0 ? (close - prev) / prev * 100.0 : 0.0);
+      if (prev > 0.0) {
+        watchlist_->updateQuote(symbol_, close, (close - prev) / prev * 100.0);
+      } else {
+        watchlist_->updateQuote(symbol_, close, 0.0);
+      }
+    }
+    trade_panel_->setDataInfo(static_cast<int>(count), static_cast<int>(chart_->visibleCount()), source, elapsed_ms,
+                              bridge_ ? static_cast<int>(bridge_->gap_count()) : 0);
+    status_bar_->setInfo(QStringLiteral("%1 %2 · %3 根 · %4 ms")
+                             .arg(symbol_, timeframe_)
+                             .arg(count)
+                             .arg(elapsed_ms));
+    setWindowTitle(QStringLiteral("qfterm - %1 %2").arg(symbol_, timeframe_));
+    bottom_dock_->appendLog(QStringLiteral("[load] %1 %2 %3 根 %4 ms（%5）")
+                                .arg(symbol_, timeframe_)
                                 .arg(count)
                                 .arg(elapsed_ms)
-                                .arg(chart_->visibleCount());
-    info_label_->setText(summary);
-    setWindowTitle(QStringLiteral("qfterm - %1 %2").arg(symbol_, timeframe_));
-    statusBar()->showMessage(QStringLiteral("%1 %2：%3 根，加载 %4 ms")
-                                 .arg(symbol_, timeframe_)
-                                 .arg(count)
-                                 .arg(elapsed_ms));
+                                .arg(source));
     if (bench_mode_) {
       std::cout << "BENCH symbol=" << symbol_.toStdString()
                 << " tf=" << timeframe_.toStdString() << " bars=" << count
@@ -732,15 +702,17 @@ class MainWindow : public QMainWindow {
   bool bench_paging_ = false;
   std::size_t page_size_ = 5000;  // 首屏多取几页，拖到最左再继续向前翻页
   QSettings* settings_ = nullptr;
+  qft::ui::TopBar* top_bar_ = nullptr;
+  qft::ui::WatchlistPanel* watchlist_ = nullptr;
+  qft::ui::ChartPanel* chart_panel_ = nullptr;
+  qft::ui::TradePanel* trade_panel_ = nullptr;
+  qft::ui::BottomDock* bottom_dock_ = nullptr;
+  qft::ui::StatusBar* status_bar_ = nullptr;
   CandleWidget* chart_ = nullptr;
-  QListWidget* watch_list_ = nullptr;
-  QComboBox* timeframe_combo_ = nullptr;
-  QLabel* info_label_ = nullptr;
-  QLabel* live_status_ = nullptr;
-  QLabel* feed_icon_ = nullptr;
-  QTimer* live_status_timer_ = nullptr;
+  QTimer tick_timer_;
+  QTimer live_status_timer_;
   LiveFeedBridge* bridge_ = nullptr;  // QObject 子对象，由 Qt 析构
-  std::deque<double> latencies_;
+  std::deque<std::int64_t> latencies_;
   QElapsedTimer msgs_timer_;
   std::uint64_t last_msgs_total_ = 0;
   qint64 last_msgs_elapsed_ms_ = 0;
@@ -750,6 +722,7 @@ class MainWindow : public QMainWindow {
   std::map<std::string, std::vector<qft::storage::BarRow>> bar_cache_;
   QSet<QString> stored_timeframes_;
   qint64 load_elapsed_ms_ = 0;
+  QStringList row_symbols_;
   QString symbol_;
   QString timeframe_ = QStringLiteral("1m");
   std::map<QString, Instrument> instruments_;
@@ -794,7 +767,7 @@ int main(int argc, char* argv[]) {
 
   MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
                      bench_cycle, bench_paging, live, theme};
-  if ((bench_paging || bench_lod || bench_cycle) && option_value("--symbol", "").size() > 0) {
+  if (bench_mode && option_value("--symbol", "").size() > 0) {
     window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));
   }
   if (bench_paging) {
@@ -803,6 +776,7 @@ int main(int argc, char* argv[]) {
     QCoreApplication::processEvents();
     window.run_paging_benchmark();
   } else if (bench_mode) {
+    window.run_bench();
     qft::core::shutdown_log();
     return 0;
   } else {
