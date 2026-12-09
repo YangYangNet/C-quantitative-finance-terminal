@@ -483,24 +483,66 @@ TEST(DomainOrderMatrix, CancelSendOnlyWhenStateMachineAllowsIt) {
 //    调用方本该先查状态机，线上出现要能 grep 到 tag=cancel_on_terminal。
 // ---------------------------------------------------------------------------
 
-TEST(DomainOrderMatrix, CancelOnTerminalOrderTriggersRuntimeGuard) {
+// ---------------------------------------------------------------------------
+// 守卫触发用例。每条守卫配一条，四件事缺一不可——缺任何一条，这条守卫都
+// 可能"看起来存在、实际不存在"：
+//   1. 记录数 +1        —— 证明真的走了记录路径，而不是被编译器折叠掉；
+//   2. tag 精确匹配     —— 证明记的是这条不变量，不是别处违规混进来；
+//   3. degraded 变 true —— 证明上层能据此决定停摆；
+//   4. 进程没退出、库仍可用 —— 守卫不是 assert，违反之后必须能继续处理下一笔。
+//
+// 第 1 条是"守卫被优化掉"的唯一探测器：写成 QFT_ENSURE_MSG(false, ...) 时
+// /O2 会把分支当不可达删掉，此时 2/3/4 都可能"看起来正常"，只有记录数会红。
+// 命名约定 Guard.<tag>_Fires：scripts/check-invariants.ps1 按 `Guard.` 前缀
+// 认定"这是触发用例，必须按四断言校验"，其余用例按行为用例校验。
+// ---------------------------------------------------------------------------
+TEST(Guard, cancel_on_terminal_Fires) {
   qft::core::reset_guard_state();
   Order o = order_in_state(St::Filled);  // 已成交，终态
   ASSERT_EQ(o.status, OrderStatus::Filled);
 
   const auto applied = apply_event(o, wrap(CancelEvent{}, 300));
+
+  // 领域层先拒绝这条非法迁移，再谈留证。
   ASSERT_FALSE(applied.has_value());
   EXPECT_EQ(applied.error().code, Status::invalid_transition);
 
-  EXPECT_TRUE(qft::core::guard_degraded()) << "给终态单打撤单必须触发运行期守卫";
-  EXPECT_GE(qft::core::guard_violation_count(), 1U);
+  // 1) 记录数 +1；2) tag 精确匹配；3) degraded。
+  EXPECT_EQ(qft::core::guard_violation_count(), 1U)
+      << "守卫未记录：可能被编译器当成不可达分支折叠了";
+  EXPECT_TRUE(qft::core::guard_degraded());
   const auto records = qft::core::guard_violations();
-  ASSERT_FALSE(records.empty());
-  bool found = false;
-  for (const auto& record : records) {
-    if (record.tag == "cancel_on_terminal") found = true;
-  }
-  EXPECT_TRUE(found) << "守卫记录的 tag 必须是 cancel_on_terminal";
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(records.front().tag, "cancel_on_terminal");
+
+  // 4) 进程没退出：守卫不是 assert，违反之后领域层必须仍能正常工作。
+  Order next = make_order(Qty{10});
+  EXPECT_TRUE(apply_event(next, wrap(SubmitEvent{}, 1)).has_value())
+      << "守卫触发后领域层必须仍可继续处理下一笔";
+  qft::core::reset_guard_state();
+}
+
+// tag = command_on_terminal：终态单不得再收到撤单以外的命令。
+TEST(Guard, command_on_terminal_Fires) {
+  qft::core::reset_guard_state();
+  Order o = order_in_state(St::Canceled);  // 已撤，终态
+  ASSERT_EQ(o.status, OrderStatus::Canceled);
+
+  // 往已撤的单上再发 submit，就是"把已经结束当成需要开始"。
+  const auto applied = apply_event(o, wrap(SubmitEvent{}, 300));
+  ASSERT_FALSE(applied.has_value());
+  EXPECT_EQ(applied.error().code, Status::invalid_transition);
+
+  EXPECT_EQ(qft::core::guard_violation_count(), 1U)
+      << "守卫未记录：可能被编译器当成不可达分支折叠了";
+  EXPECT_TRUE(qft::core::guard_degraded());
+  const auto records = qft::core::guard_violations();
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(records.front().tag, "command_on_terminal");
+
+  Order next = make_order(Qty{10});
+  EXPECT_TRUE(apply_event(next, wrap(SubmitEvent{}, 1)).has_value())
+      << "守卫触发后领域层必须仍可继续处理下一笔";
   qft::core::reset_guard_state();
 }
 

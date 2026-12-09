@@ -32,13 +32,25 @@ TEST(Guard, ViolationIsRecordedWithTagAndLocation) {
 }
 
 // 违反之后代码必须继续跑：守卫不是 assert，更不是 abort。
-TEST(Guard, ViolationDoesNotInterruptExecution) {
+//
+// 这是守卫机制的元不变量（tag = must_not_abort）：其余守卫的"留证"价值都以
+// "进程还活着"为前提——一次 abort 就把现场带走了，日志也不会落盘。
+// 命名与 scripts/invariants.txt 的 test 字段对应，校验脚本按 Guard. 前缀
+// 认定这是触发用例，要求四断言齐全。
+TEST(Guard, must_not_abort_Fires) {
   qft::core::reset_guard_state();
   bool reached_end = false;
   QFT_ENSURE_MSG(false, "must_not_abort", "detail");
   reached_end = true;
-  EXPECT_TRUE(reached_end);
-  EXPECT_EQ(qft::core::guard_violation_count(), 1U);
+
+  // 1) 记录数 +1；2) tag 精确匹配；3) degraded 变 true；4) 执行继续到下一行。
+  EXPECT_EQ(qft::core::guard_violation_count(), 1U)
+      << "守卫未记录：可能被编译器当成不可达分支折叠了";
+  EXPECT_TRUE(qft::core::guard_degraded());
+  const auto records = qft::core::guard_violations();
+  ASSERT_EQ(records.size(), 1U);
+  EXPECT_EQ(records.front().tag, "must_not_abort");
+  EXPECT_TRUE(reached_end) << "守卫违反了必须继续执行，不得中断进程";
 }
 
 TEST(Guard, EnsurePassesWithoutRecording) {

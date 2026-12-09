@@ -249,7 +249,8 @@ mutation-check.ps1 -Only refresh_gap
 那种"变异没生效"的假阴性比"测试没牙"更危险，它会让人误信测试有效。
 
 改核心模块（状态机、风控、适配器、存储）后跑一遍；日常改文档或 UI 不用跑。
-单轮约 3～5 分钟（每条变异都要重建），因此它不是 CI 每次都跑的门禁。
+单轮约 3～5 分钟（每条变异都要重建），因此它不是 CI 每次都跑的门禁；每夜由
+`.github/workflows/mutation-nightly.yml` 跑一轮（release-ctp），还原后再跑全量 ctest。
 
 ### 6.6 复审焦点清单：保证不漏读
 
@@ -262,6 +263,31 @@ audit-review-points.ps1 -Base main
 扫描本轮 diff，列出所有并发原语（原子量 / 条件变量 / 超时等待）、柜台请求、状态分支、
 状态机入口、运行期守卫、定点金额与被吞掉的错误，生成"这轮必须人工确认的 N 个点"。
 它不判断对错，只保证每个点都被列出来过一遍——把抽样阅读变成有边界、有清单的阅读。
+
+### 6.7 运行期不变量登记表
+
+ADR-038。守卫（`QFT_ENSURE`）失效时不会报错：条件写成 `if (false)` 被编译器折叠、被挪到恒真位置永不触发、被整行删掉——编译和测试都没有任何噪声。所以"仓库里有哪些守卫、每条有没有用例证明它真会触发"不能靠读代码确认。
+
+登记表 `scripts/invariants.txt`，TAB 四列：
+
+```text
+tag	test	mutation	intent
+cancel_on_terminal	Guard.cancel_on_terminal_Fires	cancel_terminal_guard	往终态单打撤单必须留证且进程继续
+ready_publish_order	TradeCtpSdkSession.StateIsPublishedBeforeReadyBecomesVisible	ready_order	状态发布必须早于 ready 可见
+```
+
+- `tag`：必须与代码里 `QFT_ENSURE(cond, "tag")` 的第二个参数逐字相同。
+- `test`：ctest 用例全名，必须真实存在并执行通过。
+- `Guard.<tag>_Fires` 是**触发用例**，要求四断言齐全：记录数 +1、tag 精确匹配、degraded 置位、进程继续执行。只断言"没崩"不算数。
+- 行为用例（非 `Guard.` 前缀，如 `TradeCtpSdkSession.*`）证明不了守卫被触发，因此 `mutation` 列必须填，至少由一条变异守住行为。
+
+校验命令：
+
+```
+check-invariants.ps1 -Preset release-ctp -Base origin/main
+```
+
+三道：① 代码 tag 与登记表双向差集（硬失败）；② 每条用例实跑通过（硬失败）；③ diff 新增 `QFT_ENSURE` 但表没同步（只告警，不阻塞合并）。CI 在 release-ctp 构建之后跑它；`.github/workflows/mutation-nightly.yml` 每夜跑一轮变异测试。新增守卫的流程固定为：写守卫 → 写触发用例 → 登记一行 → 本地跑一次 `check-invariants.ps1`。
 
 ## 7. CI
 

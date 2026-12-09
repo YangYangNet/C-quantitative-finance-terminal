@@ -355,6 +355,20 @@ struct TraderSdkAdapter::Impl final {
   // wait_until_ready/wait_queries_done 在 mu_ 下读 predicate、notify 却在锁外发，
   // 会出现"检查完还没睡、唤醒已经过去"的丢唤醒窗口（CI 偶发假超时）。
   void set_ready(bool value) noexcept {
+    // 运行期守卫：ready 置位的瞬间，状态必须已经发布为 Ready。
+    //
+    // 埋点必须在这里，不能放在调用点。放在 on_settlement_confirm 里紧跟
+    // publish(Ready) 之后是"恒真"的——那条检查只能证明"publish 刚刚执行过"，
+    // 而它声称要抓的缺陷恰恰是"publish 被挪到后面"。挪到后面时，那条检查
+    // 依然恒真，守卫等于不存在。
+    //
+    // 放进 set_ready：谁把 set_ready(true) 写在 publish 之前，这里就会看到
+    // 旧状态（通常是 Confirming）并立刻留证，与调用点顺序无关。
+    // 只有置位为 true 时才检查；断线/重连走 set_ready(false)，不该报违规。
+    if (value) {
+      QFT_ENSURE(state_.load(std::memory_order_acquire) == SessionState::Ready,
+                 "ready_publish_order");
+    }
     std::lock_guard<std::mutex> lock(mu_);
     ready_.store(value, std::memory_order_release);
     cv_.notify_all();
@@ -461,18 +475,14 @@ struct TraderSdkAdapter::Impl final {
       publish(SessionState::Failed, "结算单确认失败：" + std::string{message}, 0);
       return;
     }
-    // 先发布状态、再置 ready：wait_until_ready 被唤醒后立刻读 state()，
-    // 反过来就可能读到还没发布的旧状态，"会话就绪"断言会偶发失败。
-    // 顺序有讲究，注释集中放在前面（语句连成一段，变异测试才能整段替换）：
+    // 这里顺序有讲究，注释集中放在语句之前（语句必须连成一段，变异测试才能整段替换）：
     //   1) 先发布状态、再置 ready：wait_until_ready 被唤醒后立刻读 state()，
     //      反过来就可能读到还没发布的旧状态，"会话就绪"断言会偶发失败；
-    //   2) 运行期守卫：ready 必须先于状态发布被置位——这是"唤醒后读到的必须是
-    //      最新值"这条不变量的机器判据。顺序写反时线上能 grep 到 ready_publish_order；
+    //   2) ready_publish_order 守卫不在这里，而在 set_ready() 内部——放在调用点
+    //      会恒真（只能证明"publish 刚执行过"），恰恰抓不到"publish 被挪到后面"；
     //   3) 确定性调度点：状态已发布、ready 尚未置位。钩子可以在这里让等待线程
     //      跑一次并读 state()——顺序写反时这一步必然读到旧状态，问题从偶发变必现。
     publish(SessionState::Ready, "会话就绪", 0);
-    QFT_ENSURE(state_.load(std::memory_order_acquire) == SessionState::Ready,
-               "ready_publish_order");
     fire_schedule_hook("publish_before_ready");
     set_ready(true);
     stage_deadline_ms_.store(0, std::memory_order_release);

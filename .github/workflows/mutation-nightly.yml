@@ -1,0 +1,133 @@
+name: Mutation (nightly)
+
+# 变异测试为什么不在每次提交跑：
+# 每条变异都要"改源码 -> 重建 -> 只跑指定用例 -> 还原 -> 再重建"，11 条就是
+# 十几分钟起步。放进 push/PR 门禁会把反馈时间拖到不可用，最后大家会绕开它。
+# 它要回答的问题（"测试能不能发现破坏"）也不随每次提交变化——按天跑正好。
+#
+# 这个任务失败不阻塞合并，但必须有人看：它红了意味着**某条不变量已经没人守**，
+# 常见原因是重构后用例还在但断言被削弱（"跑过就算过"）。这类退化不会让 CI 变红。
+on:
+  schedule:
+    # UTC 19:17 = 北京时间次日 03:17。避开整点：GitHub 的定时任务在整点会排长队。
+    - cron: '17 19 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: mutation-nightly
+  cancel-in-progress: true
+
+env:
+  VCPKG_COMMIT: aa51188912cc6622d21fef9663697914f94e2855
+
+jobs:
+  mutation:
+    name: mutation-check (release-ctp)
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache/binary
+      VCPKG_DOWNLOADS: ${{ github.workspace }}/.vcpkg-cache/downloads
+      VCPKG_INSTALLED_DIR: C:/vcpkg-inst
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Prepare vcpkg cache directories
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DOWNLOADS | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_INSTALLED_DIR | Out-Null
+
+      - name: Cache vcpkg downloads and binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            .vcpkg-cache/binary
+            .vcpkg-cache/downloads
+          key: ${{ runner.os }}-vcpkg-${{ env.VCPKG_COMMIT }}-x64-windows-${{ hashFiles('vcpkg.json') }}
+          restore-keys: |
+            ${{ runner.os }}-vcpkg-${{ env.VCPKG_COMMIT }}-
+
+      - name: Checkout vcpkg at baseline commit
+        uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: ${{ env.VCPKG_COMMIT }}
+          path: vcpkg
+          fetch-depth: 1
+
+      - name: Bootstrap vcpkg
+        working-directory: vcpkg
+        run: .\bootstrap-vcpkg.bat -disableMetrics
+
+      - name: Cache Qt 6.12.1 (msvc2022_64)
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: Qt/6.12.1/msvc2022_64
+          key: ${{ runner.os }}-qt-6.12.1-msvc2022_64-202611180427-v1
+
+      - name: Install Qt 6.12.1 (msvc2022_64)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtRoot = "$env:GITHUB_WORKSPACE/Qt/6.12.1/msvc2022_64"
+          New-Item -ItemType Directory -Force -Path $qtRoot | Out-Null
+          $baseUrl = 'https://download.qt.io/online/qtsdkrepository/windows_x86/desktop/qt6_6121/qt6_6121_msvc2022_64/qt.qt6.6121.win64_msvc2022_64'
+          $stamp = '6.12.1-0-202611180427'
+          $archives = @(
+            'qtbase-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z',
+            'qtsvg-Windows-Windows_11_24H2-MSVC2022-Windows-Windows_11_24H2-X86_64.7z'
+          )
+          foreach ($archive in $archives) {
+            $url = "$baseUrl/$stamp$archive"
+            $out = Join-Path $env:RUNNER_TEMP $archive
+            Write-Host "Downloading $url"
+            Invoke-WebRequest -Uri $url -OutFile $out -MaximumRetryCount 5 -RetryIntervalSec 3
+            7z x $out "-o$qtRoot" -y | Out-Null
+          }
+
+      - name: Expose toolchain paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $qtRoot = "$env:GITHUB_WORKSPACE/Qt/6.12.1/msvc2022_64"
+          & "$qtRoot/bin/qmake.exe" -v
+          if ($LASTEXITCODE -ne 0) { throw 'Qt 缓存不完整：qmake 无法运行' }
+          "QT_ROOT=$qtRoot" >> $env:GITHUB_ENV
+          "VCPKG_ROOT=$env:GITHUB_WORKSPACE/vcpkg" >> $env:GITHUB_ENV
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      # 只建 release-ctp：登记表里的 SDK 侧用例（ready_publish_order / refresh_gap）
+      # 只在这条链上编译，且变异清单 11 条里有 4 条落在 SDK 适配器/domain 上。
+      - name: Configure / Build (release-ctp)
+        shell: pwsh
+        run: |
+          cmake --preset release-ctp "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR"
+          if ($LASTEXITCODE -ne 0) { throw 'release-ctp configure failed' }
+          cmake --build --preset release-ctp
+          if ($LASTEXITCODE -ne 0) { throw 'release-ctp build failed' }
+
+      # 每条变异必须被指定用例抓住；抓不住即报"测试没牙"并以非零码退出。
+      # 脚本自带还原（备份副本 + touch 源码 + 删 obj），中断也不会留下坏工作区。
+      - name: Run mutation checks
+        shell: pwsh
+        run: ./scripts/mutation-check.ps1 -Preset release-ctp
+
+      # 变异期间编出的产物是"被破坏的实现"，必须确认还原后全链仍绿——
+      # 否则这个任务会悄悄把坏二进制留在 runner 上（本地踩过这个坑）。
+      - name: Re-verify full suite after restore
+        shell: pwsh
+        run: |
+          ctest --preset release-ctp --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw '还原后全量测试失败：变异脚本可能没干净还原' }

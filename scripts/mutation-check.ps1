@@ -52,6 +52,34 @@ Set-Location $ProjectDir
 
 function Write-Step($message) { Write-Host "==> $message" -ForegroundColor Cyan }
 
+# 构建一次，只在"文件被占用"时重试。
+#
+# 为什么要重试：连续重建会让 exe/静态库被占用（杀毒软件扫描刚写完的二进制、
+# 索引服务、上一次 ctest 的进程还没完全退出），表现为 LNK1104 "cannot open file"
+# 或 PostBuild 的 "Error copying"。这类失败与变异质量无关，但会让"11 条全抓住"
+# 的脚本以非零码退出，读日志的人会误以为变异没被抓住。
+#
+# 关键是不能对所有失败都重试：编译错误（error C####）重试三次只是浪费时间，
+# 还会把"这条变异破坏了编译"这个有效信号淹没在重试日志里。所以只认锁类错误。
+function Invoke-Build([string]$PresetName, [int]$MaxAttempts = 3) {
+    $log = ''
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $oldPref = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
+        $log = cmake --build --preset $PresetName 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        $ErrorActionPreference = $oldPref
+        if ($code -eq 0) { return @{ Ok = $true; Log = $log } }
+        $locked = $log -match 'LNK1104|cannot open file|Error copying|being used by another process|另一个程序正在使用'
+        if (-not $locked -or $attempt -eq $MaxAttempts) {
+            return @{ Ok = $false; Log = $log }
+        }
+        Write-Host "    构建遇到文件占用（第 $attempt 次），3 秒后重试…" -ForegroundColor DarkYellow
+        Start-Sleep -Seconds 3
+    }
+    return @{ Ok = $false; Log = $log }
+}
+
 # 清单解析：字段用 | 分隔，find/replace 里不允许出现 |（换行用 \n 表达）。
 $entries = @()
 $lineNo = 0
@@ -150,15 +178,9 @@ foreach ($entry in $entries) {
         # （Write-Host 走 Information 流，重定向到变量里只剩 Write-Error 的消息），
         # 拿不到真正的编译错误行。MSVC 环境由 dev-build.ps1 事先探测并留在
         # 当前进程的环境里，所以直接调 cmake 也能找到编译器。
-        $buildFailed = $false
-        $buildLog = ''
-        try {
-            $buildLog = cmake --build --preset $Preset 2>&1 | Out-String
-            if ($LASTEXITCODE -ne 0) { $buildFailed = $true }
-        } catch {
-            $buildFailed = $true
-            $buildLog = $_.Exception.Message
-        }
+        $build = Invoke-Build -PresetName $Preset
+        $buildFailed = -not $build.Ok
+        $buildLog = $build.Log
         if ($buildFailed) {
             Write-Host "  变异后构建失败——这条变异可能破坏了编译，视为未验证" -ForegroundColor Yellow
             $logPath = Join-Path ([System.IO.Path]::GetTempPath()) ("qft_mutation_build_" + $entry.Id + ".log")
@@ -208,21 +230,28 @@ foreach ($entry in $entries) {
         # 只 touch 源码不够：静态库变了，链接它的可执行文件也必须重链。
         # 这里直接删掉该目标的对象文件，强制重编 + 重链。
         (Get-Item -LiteralPath $path).LastWriteTime = Get-Date
-        $objDir = Join-Path $ProjectDir ("build\" + $Preset + "\" + (Split-Path -Parent $entry.File) +
-                                        "\CMakeFiles")
-        if (Test-Path -LiteralPath $objDir) {
-            Get-ChildItem -LiteralPath $objDir -Recurse -Filter '*.obj' -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -like "*$(Split-Path -Leaf $entry.File)*" } |
-                Remove-Item -Force -ErrorAction SilentlyContinue
+        # MSVC 的 obj 名是 <源文件名>.obj，位置在
+        # build/<preset>/libs/<模块>/CMakeFiles/<target>.dir/<子目录>/。
+        # 不要按源文件路径拼目录——曾经拼成 build/.../libs/domain/src/CMakeFiles，
+        # 那里根本没有 obj，删除逻辑静默失效（看着做了防护，其实没做）。
+        # 按叶子名递归定位，与目标名无关。
+        $buildRoot = Join-Path $ProjectDir ("build\" + $Preset)
+        $leafObj = (Split-Path -Leaf $entry.File) + '.obj'
+        if (Test-Path -LiteralPath $buildRoot) {
+            # 必须走 ForEach-Object 显式取路径：`Get-ChildItem | Remove-Item -Force` 在
+            # 管道为空时仍会执行一次、把 $null 当路径，报 "Remove-Item: missing path operand"
+            # ——那会在 finally 里中断整轮变异测试（变异本身明明已经抓住了）。
+            Get-ChildItem -LiteralPath $buildRoot -Recurse -Filter $leafObj -ErrorAction SilentlyContinue |
+                ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
         }
     }
 }
 
 # 还原后重建一次，保证工作区的产物与源码一致（变异期间的产物是坏的）。
 Write-Step '还原后重建'
-$rebuildLog = & scripts\dev-build.ps1 -Preset $Preset -NoTest 6>&1 2>&1 | Out-String
-if ($LASTEXITCODE -ne 0) {
-    $rebuildLog -split "`r?`n" | Where-Object { $_ -match 'error' } |
+$rebuild = Invoke-Build -PresetName $Preset
+if (-not $rebuild.Ok) {
+    $rebuild.Log -split "`r?`n" | Where-Object { $_ -match 'error' } |
         Select-Object -First 8 | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
     Write-Error '还原后重建失败'
     exit 2

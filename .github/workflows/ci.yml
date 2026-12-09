@@ -28,6 +28,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # 校验 3（新增守卫是否漏登记）要 diff 到 main，浅克隆拿不到 base。
+          # 仓库不大，全量 clone 的代价远小于"漏登记查不出来"。
+          fetch-depth: 0
 
       # vcpkg 要求 VCPKG_DEFAULT_BINARY_CACHE / VCPKG_DOWNLOADS 指向的目录已存在，
       # 否则启动即报 "must be a directory"。缓存步骤可能未命中，因此无条件先建目录。
@@ -170,3 +174,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'release-ctp build failed' }
           ctest --preset release-ctp --output-on-failure
           if ($LASTEXITCODE -ne 0) { throw 'release-ctp test failed' }
+
+      # 运行期不变量登记表校验（ADR-038）。硬门禁，理由：守卫的失效是静默的——
+      # 写成 if (false) 会被编译器折叠、挪到恒真位置永不触发、被删掉毫无声响。
+      # 这里做两件机器判据：
+      #   1. 代码里的每个 QFT_ENSURE tag 与 scripts/invariants.txt 双向差集；
+      #      "新加守卫忘了登记"和"守卫被删没同步"都会失败。
+      #   2. 每条登记的用例必须能被 ctest -N 解析到、且实际执行通过；
+      #      触发用例（Guard.* 前缀）还要求四断言齐全，防止写空用例。
+      # 放在 release-ctp 之后：SDK 侧守卫的触发用例只在这条链上编译。
+      - name: Verify runtime invariants registry
+        shell: pwsh
+        run: ./scripts/check-invariants.ps1 -Preset release-ctp -Base origin/main

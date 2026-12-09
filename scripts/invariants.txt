@@ -1,0 +1,39 @@
+# 运行期不变量登记表：每条 QFT_ENSURE 守卫在代码里存在，就必须在这里登记。
+#
+# 为什么需要这张表：守卫是"线上第一次踩到就留证"的机制，它的失效是静默的——
+# 被写成 if (false) 会被编译器折叠，被挪到恒真位置会永远不触发，被删掉更是
+# 毫无声响。代码里有没有这条守卫，只有机器扫一遍才知道。
+#
+# 字段（TAB 分隔，4 列）：
+#   tag        守卫的稳定标签，必须与代码里 QFT_ENSURE(_MSG) 的第二个参数逐字相同
+#   test       验证这条守卫的 ctest 用例名（必须能被 ctest -N 解析到并执行通过）
+#   mutation   对应的变异编号（mutation-manifest.txt 的 id）；没有就写 -
+#   intent     这条守卫守的是什么不变量（一句话，写给半年后的人看）
+#
+# test 字段有两种形态，校验方式不同（见 check-invariants.ps1）：
+#   * Guard.<tag>_Fires  —— 触发用例。必须走真实代码路径让条件成立，并断言四件事：
+#                            记录数 +1、tag 精确匹配、degraded 变 true、进程没退出。
+#                            这是"守卫存在且没被优化掉"的唯一硬判据。
+#   * 其他用例名        —— 行为用例。用于两类守卫：
+#                            (a) 条件"几乎不可能成立"的防御性检查（例：gap 由 max
+#                                算出，天然 >= 阈值），正常路径触发不了，只能靠
+#                                变异证明"有人改坏计算时这条护栏还在"；
+#                            (b) 已踩过的 bug 反写成的守卫，但触发它需要构造 bug 本身
+#                                （例：ready 早于 publish），触发用例写不出来。
+#                            这类条目要求 mutation 必须填写——否则这条守卫既无法被
+#                            正常触发、又没有变异守护，等于没人守。
+#
+# 约定：
+#   1. 代码里新增守卫必须同步登记，漏登记由校验 1（双向差集）硬失败拦住。
+#   2. 删除守卫必须同步删登记，否则校验 1 会报"表里有、代码无"。
+#   3. 不要为了凑齐"每条都有触发用例"而写假用例。条件本来不成立的守卫，
+#      用行为用例 + 变异登记，比伪造一次 report_guard_violation 更有价值。
+#   4. tag `never_fires` 是负例探针（QFT_ENSURE(true, ...) 验证"通过时不记录"），
+#      不登记、由校验 1 豁免。
+
+# tag	test	mutation	intent
+cancel_on_terminal	Guard.cancel_on_terminal_Fires	cancel_terminal_guard	终态单不得再收到撤单命令
+command_on_terminal	Guard.command_on_terminal_Fires	command_terminal_guard	终态单不得再收到撤单以外的命令
+must_not_abort	Guard.must_not_abort_Fires	-	守卫触发后进程必须继续运行（守卫不是 assert）
+refresh_gap	TradeCtpSdkSession.AccountRefreshGapIsNotShorterThanThrottle	refresh_gap	两次资金/持仓查询间隔不得小于合并窗口
+ready_publish_order	TradeCtpSdkSession.StateIsPublishedBeforeReadyBecomesVisible	ready_order	ready 置位时状态必须已发布为 Ready
