@@ -85,14 +85,15 @@ Release 同样对告警致命；仓库里没有运行期 `assert()`，Release �
 下载源 `http://www.openctp.cn/download/CTPAPI/CTP/ctp_6.7.11.zip`；
 包内 `ThostFtdcUserApiDataType.h` 必须与本机金标 SHA-256 一致（6.7.11 官方头）。
 
-| preset | SDK | 用途 | 本机实测（2026-12-08） |
+| preset | SDK | 用途 | 本机实测（2026-12-09 Release） |
 |---|---|---|---|
-| `release` | OFF | 领域/存储/回测/桌面，交付验收 | 185 项 0 失败（1 项跳过） |
-| `release-ctp` | 仓库内严格桩 | 交易线桩 + 官方头 golden 对拍 | 216 项 0 失败（1 项跳过） |
-| `release-ctp-real` | 本机真 SDK | SimNow 联调；DLL 已 post-build 部署 | 185 项 0 失败（1 项跳过） |
+| `release` | OFF | 领域/存储/回测/桌面，交付验收 | 222 项 0 失败（1 项跳过） |
+| `release-ctp` | 仓库内严格桩 | 交易线桩 + 官方头 golden 对拍 | 267 项 0 失败（1 项跳过，含新增 `CliProbe`） |
+| `release-ctp-real` | 本机真 SDK | SimNow 联调；DLL 已 post-build 部署 | 222 项 0 失败（1 项跳过） |
 
-CI 没有厂商头（`QFT_CTP_HEADER_DIR` 未设），因此 CI 的 `release` / `release-ctp`
-分别是 184 / 215 项——少的正是那一项厂商头 golden 对拍，属环境差异，不是门禁缺失。
+CI 没有厂商头（`QFT_CTP_HEADER_DIR` 未设），因此 CI 的用例数比上表少一项——少的正是
+厂商头 golden 对拍，属环境差异，不是门禁缺失。具体项数以当日 CI run 为准，不要拿
+本地数字反推 CI。
 
 脚本自动探测厂商头目录（`D:/Tools/ctp-sdk-6.7.11/include`）并通过 preset 传给
 CMake，两条链的协议对拍口径因此一致；此前它只靠 CMakeCache 残留值生效，会出现
@@ -155,7 +156,42 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
   默认 0 意味着日报里的手续费是 0，不是"手续费为零"。
 - 已实现盈亏按开平 FIFO 配对；配不上的平仓量记 `unmatched_closing_qty`，不猜盈亏。
 
-## 7. 四步验收：一条命令
+## 7. 16:00 现场顺序：先探测，再四步
+
+### 7.1 单次登录探测（先跑，最多消耗 1 次登录）
+
+12/8 重置过密码，16:00 窗口一开先验证新密码是否生效。**不要一上来就跑四步**：
+四步要登录 6 次，密码错了就是连烧 6 次机会。探测只走到会话 `Ready` 就退出，
+不下单、不查单、不出日报，一次进程最多消耗 1 次登录，且脚本不会自动重试。
+
+```powershell
+& scripts/simnow_probe.ps1 `
+    -Exe build/release-ctp-real/apps/live/qft-trade.exe `
+    -Investor 283483 -Password '<交易密码>' `
+    -Front tcp://182.254.243.31:40001
+```
+
+脚本先做 TCP 预检（不消耗登录），再校验 InvestorID 是 6 位数字（手机号是网站
+登录名，不是 CTP 账号）。退出码带语义，现场直接看码不用猜：
+
+| 码 | 含义 | 下一步 |
+|---|---|---|
+| 0 | 通过，`trading_day` 与结算确认都拿到 | 可以跑下面的四步 |
+| 10 | 密码不合法 | 先看柜台剩余次数，别重试；必要时再重置 |
+| 11 | 用户不活跃 | 换 6 位 InvestorID，不是手机号 |
+| 12 | 结算结果未确认 | 查 `ReqSettlementInfoConfirm` |
+| 13 | 前置不通/登录超时 | 查网络与服务窗口，与密码无关 |
+| 14 | 运行期守卫降级 | 按 `[guard]` 现场定位，不许跳过 |
+| 15 | 未识别 | 看 `logs/simnow-probe-YYYYMMDD.log` |
+
+探测与四步的日志分开落盘，不要把 `simnow-probe-*.log` 当成四步已过的证据。
+
+**注意**：16:00 前必须重建真 SDK 产物——12/8 20:06 的 `qft-trade.exe` 里没有
+`f62ba5f` 的运行期守卫修复。构建命令见 §4，`--probe` 在 `--help` 里可查。
+
+### 7.2 四步验收
+
+探测通过后跑：
 
 ```powershell
 & scripts/simnow_smoke.ps1 `
@@ -170,6 +206,11 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
 2. **重启对账**：同 DB 再跑一次，`query_orders/query_trades` 零差异（覆盖 `priced_qty` 回放）；
 3. **撤单**：`--cancel-after-ms`，柜台接受（`ActionFlag='0'`），不能出现「撤单被拒」；
 4. **OrderRef 递增**：连续两次新 DB 开仓，第二次的 OrderRef 必须更大。
+
+口径对应关系：第 1、3 步的 `审计落库 N 条事件` 就是 `OnRtnOrder`（受理/状态回显）与
+`OnRtnTrade`（`FillEvent` 成交）进 OMS 的证据——不能只看"下单请求发出去"；第 2 步
+在同一次重启里跑 `ReqQryOrder` + `ReqQryTrade`，用 `QueryEvent` 与本地终态逐单核对。
+`OnRtnOrder` 的累计量只是回显，成交价只认 `OnRtnTrade`/`ReqQryTrade`。
 
 任一步失败立刻停，打印柜台错误原文；日志 `logs/simnow-YYYYMMDD.log`。
 先用桩验证脚本本身（不联网、不需账号）：
@@ -188,10 +229,11 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
 2. 四步联调全过；
 3. 风控接真实账户快照（已实现并经桩验证）。
 
-**当前状态**：第 1 条已满足（CI run #25/#26 在 Release 基线上全绿）；第 3 条已实现
-并经桩验证，但真实账户快照要到能登录柜台时才算真正验过；**第 2 条挂「待账号观察期
-结束」**——SimNow 的 7x24 环境对新注册账号有观察期，观察期内跑不了真实四步，
-这不是实现问题，是账号状态问题。
+**当前状态（2026-12-09 盘点）**：第 1 条已满足（CI run #25/#26 在 Release 基线上
+全绿，新增的 `Verify runtime invariants registry` 步骤另看后续 run）；第 3 条已实现
+并经桩验证，但真实账户快照要到能登录柜台时才算真正验过。**第 2 条仍是唯一堵点**：
+12/8 已重置密码，需在 12/9 16:00 窗口先跑 §7.1 的单次探测确认新密码生效，
+再跑 §7.2 四步。探测未过之前不宣称 M5 完成、不打 tag、不进 M6。
 
 三条之前，哪怕链路通了也只能叫「链路通了」，不能叫「可以交易」。
 合并顺序：先 `feat/m5-ctp`，再 `feat/m5-trade`，两个 tag 分开打（回滚粒度不同）。
