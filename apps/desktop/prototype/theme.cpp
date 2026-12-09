@@ -60,6 +60,7 @@ QLabel#dot[tone="warn"] { background: @warn@; }
 QLabel#dot[tone="bad"] { background: @danger@; }
 QLabel#dot[tone="accent"] { background: @accent@; }
 QLabel#tag { color: @text2@; background: @raised@; border: 1px solid @border2@; border-radius: 3px; padding: 0 5px; font-size: 9px; }
+QLabel#logo { background: @accent@; color: #FFFFFF; border-radius: 4px; font-weight: 700; }
 
 QLineEdit {
     background: @raised@;
@@ -103,6 +104,8 @@ QPushButton[chip="true"] { background: @raised@; border: 1px solid @border2@; bo
 QPushButton[chip="true"]:hover { background: @hover@; color: @text@; }
 QPushButton#icon { background: transparent; border: none; color: @muted@; padding: 0; }
 QPushButton#icon:hover { color: @text@; background: @hover@; }
+QToolButton[flat="true"] { background: transparent; border: none; color: @muted@; padding: 0; }
+QToolButton[flat="true"]:hover { background: @hover@; color: @text@; }
 
 QComboBox {
     background: @raised@;

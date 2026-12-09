@@ -227,7 +227,9 @@ DPI：100%–200% 全程可用；缩放在 125%/150% 时必须无截断（正文
 
 ### 6.7 状态栏
 
-左：`● 行情正常`、`CTP 已连接`、`队列 0`、`缺口 0`、`录制中`；右：`FPS 60`、`内存 412 MB`、时钟（等宽）。所有字段只在异常时变色（`warn`/`danger`），正常态一律 `muted`。
+左：`行情正常`、`CTP 已连接`、`队列 0`、`缺口 0`、`录制中`（各带一个 12px 语义图标，不用 `●` 字形）；右：`FPS 60`、`内存 412 MB`、时钟（等宽）。所有字段只在异常时变色（`warn`/`danger`），正常态一律 `muted`。
+
+字段表固定为上述五项，不引入“异常 0”等替代字段。队列/缺口为 0 时用 `muted` + `success` 图标，大于 0 才分别用 `warn` + `warning`、`danger` + `failure`；图标形状与颜色同时随状态切换，避免 0 值挂告警图标让用户分不清“真有事”和“常态”。
 
 ### 6.8 提示、确认与错误
 
@@ -309,6 +311,7 @@ apps/desktop/
     theme/tokens.hpp|.cpp  # ThemeTokens 与三套主题（dark / high-contrast / colorblind）
     theme/qss.cpp          # 由 tokens 生成 QSS 文本（唯一允许写选择器的地方）
     theme/apply_theme.cpp  # Fusion + QPalette + QSS
+    icons.hpp|.cpp         # SVG 图标加载器（currentColor 替换 + DPR 缓存）
     widgets/top_bar.*      # 顶栏与命令栏
     widgets/watchlist.*    # 自选列表（QAbstractTableModel + delegate）
     widgets/order_ticket.* # 下单面板
@@ -412,6 +415,8 @@ QPushButton[state="error"] { border-color: @danger@; }
 - [ ] 键盘可达：Tab 顺序完整，焦点可见，`F1` 帮助与命令注册表一致。
 - [ ] 图表重绘性能不低于 v0.1 基线（同数据集对比数据留档）。
 - [ ] release / release-ctp / release-ctp-real 三链测试与 invariants 门禁仍全绿。
+- [ ] 12 个语义名全部可加载，16px pixmap 非空非全黑，`currentColor` tint 替换生效（`--selftest` 覆盖）。
+- [ ] 图标资源目录与 `iconNames()` 登记表双向一致；业务代码无内联 `setStyleSheet`（grep 可证）。
 - [ ] 原型 `qfterm_proto --selftest` 通过，`scripts/ui-shot.ps1` 出的图与文档 token 一致。
 - [ ] 文档与配图同步（本文件 + `figures/ui-main-window.svg` + `figures/ui-prototype.png`）。
 

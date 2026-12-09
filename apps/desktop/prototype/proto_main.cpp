@@ -33,6 +33,7 @@
 #include <QToolButton>
 #include <QVBoxLayout>
 
+#include <QDir>
 #include <QImage>
 #include <QVector>
 
@@ -1027,7 +1028,6 @@ public:
         tabLayout->addSpacing(6);
         tabLayout->addWidget(cancelAll);
         tabLayout->addSpacing(8);
-        tabLayout->addWidget(toolIcon(QStringLiteral("cancel"), tokens.danger, QStringLiteral("撤单")));
         tabLayout->addWidget(toolIcon(QStringLiteral("close"), tokens.text2, QStringLiteral("关闭")));
         tabLayout->addWidget(toolIcon(QStringLiteral("float"), tokens.text2, QStringLiteral("浮动")));
         tabLayout->addWidget(toolIcon(QStringLiteral("expand"), tokens.text2, QStringLiteral("展开")));
@@ -1051,7 +1051,7 @@ private:
         button->setToolTip(tip);
         button->setFixedSize(24, 24);
         button->setCursor(Qt::PointingHandCursor);
-        button->setStyleSheet(QStringLiteral("border: none; background: transparent;"));
+        button->setProperty("flat", true);  // 样式见 theme.cpp 的 QToolButton[flat="true"]
         return button;
     }
 
@@ -1227,7 +1227,8 @@ public:
     explicit Chevron(const ThemeTokens& tokens, QWidget* parent = nullptr)
         : QLabel(parent) {
         setFixedSize(12, 12);
-        setPixmap(qft::ui::icon(QStringLiteral("collapse"), tokens.text2, 12).pixmap(12));
+        setPixmap(qft::ui::renderPixmap(QStringLiteral("collapse"), tokens.text2, 12,
+                                        qApp->devicePixelRatio()));
         setAlignment(Qt::AlignCenter);
     }
 };
@@ -1246,7 +1247,6 @@ public:
         logo->setObjectName(QStringLiteral("logo"));
         logo->setFixedSize(20, 20);
         logo->setAlignment(Qt::AlignCenter);
-        logo->setStyleSheet(QStringLiteral("background: #4C8DFF; color: #FFFFFF; border-radius: 4px; font-weight: 700;"));
 
         auto* workspace = new QPushButton(this);
         workspace->setObjectName(QStringLiteral("ws"));
@@ -1280,11 +1280,12 @@ public:
 
         auto* connIcon = new QLabel(this);
         connIcon->setFixedSize(12, 12);
-        connIcon->setPixmap(qft::ui::icon(QStringLiteral("connection"), tokens.down, 12).pixmap(12));
-        auto* feedPill = new QLabel(QStringLiteral("●  CTP 已连接"), this);
+        connIcon->setPixmap(qft::ui::renderPixmap(QStringLiteral("connection"), tokens.down, 12,
+                                                 qApp->devicePixelRatio()));
+        auto* feedPill = new QLabel(QStringLiteral("CTP 已连接"), this);
         feedPill->setObjectName(QStringLiteral("pill"));
         feedPill->setFixedHeight(22);
-        auto* latencyPill = new QLabel(QStringLiteral("●  行情 12ms"), this);
+        auto* latencyPill = new QLabel(QStringLiteral("行情 12ms"), this);
         latencyPill->setObjectName(QStringLiteral("pill"));
         latencyPill->setFixedHeight(22);
         auto* refreshBtn = new QToolButton(this);
@@ -1296,7 +1297,7 @@ public:
         for (QToolButton* btn : {refreshBtn, settingsBtn}) {
             btn->setFixedSize(24, 24);
             btn->setCursor(Qt::PointingHandCursor);
-            btn->setStyleSheet(QStringLiteral("border: none; background: transparent;"));
+            btn->setProperty("flat", true);  // 样式见 theme.cpp 的 QToolButton[flat="true"]
         }
 
         layout->addWidget(logo);
@@ -1327,14 +1328,24 @@ public:
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(12, 0, 12, 0);
         layout->setSpacing(14);
-        layout->addWidget(stateIcon(QStringLiteral("success"), m_t.down));
+        // 状态色跟数值走：正常一律 muted，只在异常时 warn/danger（文档 §6.7）。
+        const bool marketOk = true;
+        const bool ctpOk = true;
+        const int queueDepth = 0;
+        const int gapCount = 0;
+        layout->addWidget(stateIcon(marketOk ? QStringLiteral("success") : QStringLiteral("warning"),
+                                    marketOk ? m_t.muted : m_t.warn));
         layout->addWidget(makeLabel(QStringLiteral("行情正常"), "hint", this));
-        layout->addWidget(stateIcon(QStringLiteral("connection"), m_t.accent));
+        layout->addWidget(stateIcon(ctpOk ? QStringLiteral("connection") : QStringLiteral("failure"),
+                                    ctpOk ? m_t.muted : m_t.danger));
         layout->addWidget(makeLabel(QStringLiteral("CTP 已连接"), "hint", this));
-        layout->addWidget(stateIcon(QStringLiteral("warning"), m_t.warn));
-        layout->addWidget(makeLabel(QStringLiteral("缺口 0"), "hint", this));
-        layout->addWidget(stateIcon(QStringLiteral("failure"), m_t.danger));
-        layout->addWidget(makeLabel(QStringLiteral("异常 0"), "hint", this));
+        layout->addWidget(stateIcon(queueDepth == 0 ? QStringLiteral("success") : QStringLiteral("warning"),
+                                    queueDepth == 0 ? m_t.muted : m_t.warn));
+        layout->addWidget(makeLabel(QStringLiteral("队列 %1").arg(queueDepth), "hint", this));
+        layout->addWidget(stateIcon(gapCount == 0 ? QStringLiteral("success") : QStringLiteral("failure"),
+                                    gapCount == 0 ? m_t.muted : m_t.danger));
+        layout->addWidget(makeLabel(QStringLiteral("缺口 %1").arg(gapCount), "hint", this));
+        layout->addWidget(stateIcon(QStringLiteral("success"), m_t.muted));
         layout->addWidget(makeLabel(QStringLiteral("录制中"), "hint", this));
         layout->addStretch(1);
         layout->addWidget(makeLabel(QStringLiteral("FPS 60"), "hint", this));
@@ -1348,7 +1359,7 @@ private:
     QLabel* stateIcon(const QString& name, const QColor& tint) {
         auto* label = new QLabel(this);
         label->setFixedSize(12, 12);
-        label->setPixmap(qft::ui::icon(name, tint, 12).pixmap(12));
+        label->setPixmap(qft::ui::renderPixmap(name, tint, 12, qApp->devicePixelRatio()));
         return label;
     }
 
@@ -1477,6 +1488,21 @@ int main(int argc, char* argv[]) {
             }
         }
         check(allLoaded, "12 个语义名全部能 load");
+
+        // 资源目录 ↔ 登记表双向一致：新增 SVG 忘登记、删了资源忘改表都能挡住。
+        QStringList onDisk = QDir(QStringLiteral(":/icons")).entryList(
+            QStringList{QStringLiteral("*.svg")});
+        for (QString& entry : onDisk) {
+            entry.chop(4);  // 去掉 .svg
+        }
+        onDisk.sort();
+        QStringList registered = names;
+        registered.sort();
+        if (onDisk != registered) {
+            std::fprintf(stderr, "  resources=[%s] registered=[%s]\n",
+                         qPrintable(onDisk.join(',')), qPrintable(registered.join(',')));
+        }
+        check(onDisk == registered, "资源目录 ↔ 登记表双向一致");
 
         const QPixmap tinted = qft::ui::renderPixmap(
             QStringLiteral("close"), QColor(QStringLiteral("#FF0000")), 16, 1.0);
