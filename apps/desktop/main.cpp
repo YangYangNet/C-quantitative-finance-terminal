@@ -1,5 +1,7 @@
 #include "candle_widget.hpp"
 #include "live_feed_bridge.hpp"
+#include "ui/icons.hpp"
+#include "ui/theme/theme.hpp"
 
 #include <qft/market/binance_feed.hpp>
 #include <qft/market/binance.hpp>
@@ -13,6 +15,7 @@
 #include <QElapsedTimer>
 #include <QFuture>
 #include <QFutureWatcher>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
 #include <QItemSelectionModel>
@@ -25,6 +28,7 @@
 #include <QStandardPaths>
 #include <QStatusBar>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <QtConcurrent/QtConcurrentRun>
@@ -102,9 +106,11 @@ class MainWindow : public QMainWindow {
  public:
   MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
              bool bench_cycle = false, bool bench_paging = false,
-             const LiveOptions& live = {}, QWidget* parent = nullptr)
+             const LiveOptions& live = {}, const ThemeTokens& tokens = darkTheme(),
+             QWidget* parent = nullptr)
       : QMainWindow(parent),
         data_root_(data_root),
+        t_(tokens),
         bench_mode_(bench_mode),
         bench_lod_(bench_lod),
         bench_cycle_(bench_cycle),
@@ -112,11 +118,25 @@ class MainWindow : public QMainWindow {
     setWindowTitle(QStringLiteral("qfterm - 量化金融终端"));
     resize(1280, 760);
 
-    chart_ = new CandleWidget(this);
-    setCentralWidget(chart_);
+    // 顶栏与图表放中央列；两侧 dock 结构不动。
+    auto* central = new QWidget(this);
+    setCentralWidget(central);
+    auto* column = new QVBoxLayout(central);
+    column->setContentsMargins(0, 0, 0, 0);
+    column->setSpacing(0);
+    column->addWidget(buildTopBar(t_));
+    chart_ = new CandleWidget(t_, central);
+    column->addWidget(chart_, 1);
 
     // permanent widget 不会被 showMessage() 的临时提示覆盖，实时状态常驻。
+    // 图标只在异常时出现（§6.7），颜色由 QSS 的 state 属性驱动。
+    feed_icon_ = new QLabel(statusBar());
+    feed_icon_->setFixedSize(12, 28);
+    feed_icon_->hide();
+    statusBar()->addPermanentWidget(feed_icon_);
     live_status_ = new QLabel(QStringLiteral("feed=offline"), statusBar());
+    live_status_->setObjectName(QStringLiteral("feedStatus"));
+    live_status_->setProperty("state", QStringLiteral("warn"));
     statusBar()->addPermanentWidget(live_status_);
 
     auto* watch_dock = new QDockWidget(QStringLiteral("自选"), this);
@@ -230,6 +250,49 @@ class MainWindow : public QMainWindow {
     if (live.enabled) start_live(live.ws_base, data_root);
   }
 
+  // 顶栏：视觉令牌全部来自 ThemeTokens；搜索/命令面板属 P1，先只放工作区与连接态。
+  QWidget* buildTopBar(const ThemeTokens& t) {
+    auto* bar = new QWidget(this);
+    bar->setObjectName(QStringLiteral("topBar"));
+    bar->setFixedHeight(44);
+    auto* layout = new QHBoxLayout(bar);
+    layout->setContentsMargins(12, 0, 12, 0);
+    layout->setSpacing(10);
+
+    auto* logo = new QLabel(QStringLiteral("q"), bar);
+    logo->setObjectName(QStringLiteral("logo"));
+    logo->setFixedSize(20, 20);
+    logo->setAlignment(Qt::AlignCenter);
+    layout->addWidget(logo);
+
+    auto* workspace = new QLabel(QStringLiteral("日内交易"), bar);
+    workspace->setProperty("role", QStringLiteral("text2"));
+    layout->addWidget(workspace);
+    layout->addStretch(1);
+
+    auto* feed = new QLabel(QStringLiteral("BINANCE / CTP"), bar);
+    feed->setObjectName(QStringLiteral("pill"));
+    feed->setFixedHeight(22);
+    layout->addWidget(feed);
+
+    auto* conn = new QLabel(bar);
+    conn->setFixedSize(12, 12);
+    conn->setPixmap(qft::ui::renderPixmap(QStringLiteral("connection"), t.down, 12,
+                                          devicePixelRatioF()));
+    layout->addWidget(conn);
+
+    for (const char* name : {"refresh", "settings"}) {
+      auto* button = new QToolButton(bar);
+      button->setIcon(qft::ui::icon(QString::fromUtf8(name), t.text2, 16));
+      button->setToolTip(QString::fromUtf8(name));
+      button->setFixedSize(24, 24);
+      button->setCursor(Qt::PointingHandCursor);
+      button->setProperty("flat", true);
+      layout->addWidget(button);
+    }
+    return bar;
+  }
+
   void set_bench_symbol(const QString& symbol) { symbol_ = symbol; }
 
   void start_live(const std::string& ws_base, const std::filesystem::path& data_root) {
@@ -303,12 +366,23 @@ class MainWindow : public QMainWindow {
                                           sorted.size() * 99 / 100)];
     }
     // p99 > 1s 黄、> 5s 红（与 market-data.md §8.3 一致）。
-    if (p99 > 5000.0) {
-      live_status_->setStyleSheet(QStringLiteral("color:#ff6b6b"));
-    } else if (p99 > 1000.0) {
-      live_status_->setStyleSheet(QStringLiteral("color:#ffd166"));
-    } else {
-      live_status_->setStyleSheet({});
+    // 颜色只由主题 QSS 的 state 属性驱动，业务代码不写内联样式。
+    const QString state = p99 > 5000.0 ? QStringLiteral("bad")
+                        : (p99 > 1000.0 ? QStringLiteral("warn") : QStringLiteral("ok"));
+    if (live_status_->property("state").toString() != state) {
+      live_status_->setProperty("state", state);
+      live_status_->style()->unpolish(live_status_);
+      live_status_->style()->polish(live_status_);
+      live_status_->update();
+      if (state == QStringLiteral("ok")) {
+        feed_icon_->hide();  // 正常态只留文字（§6.7）
+      } else {
+        const bool bad = state == QStringLiteral("bad");
+        feed_icon_->setPixmap(qft::ui::renderPixmap(
+            bad ? QStringLiteral("failure") : QStringLiteral("warning"),
+            bad ? t_.danger : t_.warn, 12, devicePixelRatioF()));
+        feed_icon_->show();
+      }
     }
     live_status_->setText(
         QStringLiteral("feed=%1  延迟=%2ms p99=%3ms  msgs/s=%4  丢弃=%5  重连=%6  缺口=%7")
@@ -651,6 +725,7 @@ class MainWindow : public QMainWindow {
   }
 
   std::filesystem::path data_root_;
+  ThemeTokens t_;
   bool bench_mode_ = false;
   bool bench_lod_ = false;
   bool bench_cycle_ = false;
@@ -662,6 +737,7 @@ class MainWindow : public QMainWindow {
   QComboBox* timeframe_combo_ = nullptr;
   QLabel* info_label_ = nullptr;
   QLabel* live_status_ = nullptr;
+  QLabel* feed_icon_ = nullptr;
   QTimer* live_status_timer_ = nullptr;
   LiveFeedBridge* bridge_ = nullptr;  // QObject 子对象，由 Qt 析构
   std::deque<double> latencies_;
@@ -683,6 +759,8 @@ class MainWindow : public QMainWindow {
 
 int main(int argc, char* argv[]) {
   QApplication app(argc, argv);
+  const ThemeTokens theme = darkTheme();
+  applyTheme(app, theme);  // “启动即深色”的唯一开关
   QCoreApplication::setOrganizationName(QStringLiteral("qfterm"));
   QCoreApplication::setApplicationName(QStringLiteral("qfterm"));
 
@@ -715,7 +793,7 @@ int main(int argc, char* argv[]) {
   qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
 
   MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
-                     bench_cycle, bench_paging, live};
+                     bench_cycle, bench_paging, live, theme};
   if ((bench_paging || bench_lod || bench_cycle) && option_value("--symbol", "").size() > 0) {
     window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));
   }

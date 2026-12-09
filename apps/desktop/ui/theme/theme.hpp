@@ -20,10 +20,14 @@ struct ThemeTokens {
     QColor text2;
     QColor muted;
     QColor accent;
+    QColor onAccent;  // accent 背景上的前景色
     QColor up;
     QColor down;
     QColor warn;
     QColor danger;
+    QColor ma5;
+    QColor ma10;
+    QColor ma20;
 };
 
 ThemeTokens darkTheme();

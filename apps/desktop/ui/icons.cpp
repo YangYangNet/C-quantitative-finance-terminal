@@ -58,6 +58,11 @@ QPixmap renderPixmap(const QString& name, const QColor& tint, int px, qreal dpr)
     // QSvgRenderer 不解析 currentColor，直接加载一律画黑。渲染前把字符串替换
     // 成实际色值；图标是单色线性描边，这样就能继承主题文字色。
     svg.replace("currentColor", tint.name().toUtf8());
+    // 24 viewBox 的 1.5 描边缩到 12–16px 后有效线宽只有 0.75–1.0px，看着虚；
+    // 小尺寸加粗到 1.75，大尺寸保持设计令牌原值。
+    if (px <= 16) {
+        svg.replace("stroke-width=\"1.5\"", "stroke-width=\"1.75\"");
+    }
 
     QSvgRenderer renderer(svg);
     if (!renderer.isValid()) {

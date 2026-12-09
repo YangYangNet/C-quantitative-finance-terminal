@@ -6,7 +6,7 @@
 // 用法：
 //   qfterm_proto                正常启动
 //   qfterm_proto --shot out.png 离屏渲染一张窗口截图后退出（评审/回归用）
-#include "theme.hpp"
+#include "../ui/theme/theme.hpp"
 #include "../ui/icons.hpp"
 
 #include <QApplication>
@@ -732,7 +732,7 @@ public:
         auto* minus = new QPushButton(QStringLiteral("−"), this);
         auto* plus = new QPushButton(QStringLiteral("+"), this);
         for (QPushButton* button : {minus, plus}) {
-            button->setObjectName(QStringLiteral("icon"));
+            button->setObjectName(QStringLiteral("flat"));
             button->setFixedSize(26, 32);
         }
         priceRow->addWidget(m_priceEdit, 1);
@@ -1328,24 +1328,28 @@ public:
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(12, 0, 12, 0);
         layout->setSpacing(14);
-        // 状态色跟数值走：正常一律 muted，只在异常时 warn/danger（文档 §6.7）。
+        // 正常态只留文字（没有消息就是好消息），异常时才出现 warn/danger 图标（§6.7）。
         const bool marketOk = true;
         const bool ctpOk = true;
         const int queueDepth = 0;
         const int gapCount = 0;
-        layout->addWidget(stateIcon(marketOk ? QStringLiteral("success") : QStringLiteral("warning"),
-                                    marketOk ? m_t.muted : m_t.warn));
-        layout->addWidget(makeLabel(QStringLiteral("行情正常"), "hint", this));
-        layout->addWidget(stateIcon(ctpOk ? QStringLiteral("connection") : QStringLiteral("failure"),
-                                    ctpOk ? m_t.muted : m_t.danger));
-        layout->addWidget(makeLabel(QStringLiteral("CTP 已连接"), "hint", this));
-        layout->addWidget(stateIcon(queueDepth == 0 ? QStringLiteral("success") : QStringLiteral("warning"),
-                                    queueDepth == 0 ? m_t.muted : m_t.warn));
-        layout->addWidget(makeLabel(QStringLiteral("队列 %1").arg(queueDepth), "hint", this));
-        layout->addWidget(stateIcon(gapCount == 0 ? QStringLiteral("success") : QStringLiteral("failure"),
-                                    gapCount == 0 ? m_t.muted : m_t.danger));
-        layout->addWidget(makeLabel(QStringLiteral("缺口 %1").arg(gapCount), "hint", this));
-        layout->addWidget(stateIcon(QStringLiteral("success"), m_t.muted));
+        auto addStatus = [this, layout](bool ok, const QString& normal, const QString& abnormal,
+                                        const QString& iconName, const QColor& tint) {
+            if (!ok) {
+                layout->addWidget(stateIcon(iconName, tint));
+            }
+            layout->addWidget(makeLabel(ok ? normal : abnormal, "hint", this));
+        };
+        addStatus(marketOk, QStringLiteral("行情正常"), QStringLiteral("行情异常"),
+                  QStringLiteral("warning"), m_t.warn);
+        addStatus(ctpOk, QStringLiteral("CTP 已连接"), QStringLiteral("CTP 断开"),
+                  QStringLiteral("failure"), m_t.danger);
+        addStatus(queueDepth == 0, QStringLiteral("队列 0"),
+                  QStringLiteral("队列 %1").arg(queueDepth),
+                  QStringLiteral("warning"), m_t.warn);
+        addStatus(gapCount == 0, QStringLiteral("缺口 0"),
+                  QStringLiteral("缺口 %1").arg(gapCount),
+                  QStringLiteral("failure"), m_t.danger);
         layout->addWidget(makeLabel(QStringLiteral("录制中"), "hint", this));
         layout->addStretch(1);
         layout->addWidget(makeLabel(QStringLiteral("FPS 60"), "hint", this));

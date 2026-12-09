@@ -1,7 +1,7 @@
 # live_feed_bridge.hpp 带 Q_OBJECT，moc 必须在这个目标上开启。
 set(CMAKE_AUTOMOC ON)
 
-add_executable(qfterm main.cpp candle_widget.cpp live_feed_bridge.cpp ui/icons.cpp)
+add_executable(qfterm main.cpp candle_widget.cpp live_feed_bridge.cpp ui/icons.cpp ui/theme/theme.cpp)
 
 # 图标资源显式入构建：根 CMake 没调 qt_standard_project_setup()，不依赖 AUTORCC。
 # qt_add_resources 是 Qt6CoreMacros 提供的，直接调用更稳。

@@ -20,10 +20,14 @@ ThemeTokens darkTheme() {
     t.text2 = QColor("#A7B4C2");
     t.muted = QColor("#7D8B9A");
     t.accent = QColor("#4C8DFF");
+    t.onAccent = QColor("#FFFFFF");
     t.up = QColor("#E5484D");
     t.down = QColor("#2E9E5B");
     t.warn = QColor("#D29922");
     t.danger = QColor("#F85149");
+    t.ma5 = QColor("#F3C45E");
+    t.ma10 = QColor("#7EB0F6");
+    t.ma20 = QColor("#CB8AE2");
     return t;
 }
 
@@ -42,6 +46,8 @@ QWidget#watchPanel { background: @panel@; border-right: 1px solid @border@; }
 QWidget#ticketPanel { background: @panel@; border-left: 1px solid @border@; }
 QWidget#dock { background: @panel@; border-top: 1px solid @border@; }
 QWidget#statusBar { background: @chrome@; border-top: 1px solid @border@; }
+QDockWidget { background: @panel@; }
+QDockWidget::title { background: @chrome@; color: @text2@; padding: 4px 8px; border-bottom: 1px solid @border@; }
 QLabel { background: transparent; }
 QLabel[role="muted"] { color: @muted@; }
 QLabel[role="text2"] { color: @text2@; }
@@ -54,13 +60,11 @@ QLabel[role="mono-strong"] { color: @text@; font-family: "Cascadia Mono", Consol
 QLabel[role="up"] { color: @up@; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px; }
 QLabel[role="down"] { color: @down@; font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px; }
 QLabel#pill { background: @raised@; border: 1px solid @border2@; border-radius: 11px; padding: 0 10px; color: @text2@; font-size: 11px; }
-QLabel#dot { border-radius: 3px; min-width: 6px; max-width: 6px; min-height: 6px; max-height: 6px; }
-QLabel#dot[tone="ok"] { background: @down@; }
-QLabel#dot[tone="warn"] { background: @warn@; }
-QLabel#dot[tone="bad"] { background: @danger@; }
-QLabel#dot[tone="accent"] { background: @accent@; }
+QLabel#feedStatus { color: @muted@; font-size: 11px; }
+QLabel#feedStatus[state="warn"] { color: @warn@; }
+QLabel#feedStatus[state="bad"] { color: @danger@; }
 QLabel#tag { color: @text2@; background: @raised@; border: 1px solid @border2@; border-radius: 3px; padding: 0 5px; font-size: 9px; }
-QLabel#logo { background: @accent@; color: #FFFFFF; border-radius: 4px; font-weight: 700; }
+QLabel#logo { background: @accent@; color: @onAccent@; border-radius: 4px; font-weight: 700; }
 
 QLineEdit {
     background: @raised@;
@@ -102,8 +106,6 @@ QPushButton#flat { background: transparent; border: none; color: @text2@; paddin
 QPushButton#flat:hover { color: @text@; background: @hover@; }
 QPushButton[chip="true"] { background: @raised@; border: 1px solid @border2@; border-radius: 3px; padding: 0; color: @muted@; font-size: 10px; }
 QPushButton[chip="true"]:hover { background: @hover@; color: @text@; }
-QPushButton#icon { background: transparent; border: none; color: @muted@; padding: 0; }
-QPushButton#icon:hover { color: @text@; background: @hover@; }
 QToolButton[flat="true"] { background: transparent; border: none; color: @muted@; padding: 0; }
 QToolButton[flat="true"]:hover { background: @hover@; color: @text@; }
 
@@ -200,7 +202,9 @@ QToolTip { background: @raised@; color: @text@; border: 1px solid @border2@; pad
         {"@text2@", &ThemeTokens::text2},   {"@muted@", &ThemeTokens::muted},
         {"@accent@", &ThemeTokens::accent}, {"@up@", &ThemeTokens::up},
         {"@down@", &ThemeTokens::down},     {"@warn@", &ThemeTokens::warn},
-        {"@danger@", &ThemeTokens::danger},
+        {"@danger@", &ThemeTokens::danger},   {"@onAccent@", &ThemeTokens::onAccent},
+        {"@ma5@", &ThemeTokens::ma5},         {"@ma10@", &ThemeTokens::ma10},
+        {"@ma20@", &ThemeTokens::ma20},
     };
     for (const Sub& s : subs) {
         css.replace(QString::fromUtf8(s.key), (t.*(s.field)).name());

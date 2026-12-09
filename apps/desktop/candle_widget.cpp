@@ -39,17 +39,6 @@ constexpr std::size_t kMaShort = 5;
 constexpr std::size_t kMaMedium = 10;
 constexpr std::size_t kMaLong = 20;
 
-const QColor kBackground(18, 20, 26);
-const QColor kGrid(42, 48, 60);
-const QColor kText(176, 186, 202);
-const QColor kCrosshair(196, 204, 218);
-const QColor kTooltipText(226, 232, 240);
-const QColor kMa5Color(243, 196, 94);
-const QColor kMa10Color(126, 176, 246);
-const QColor kMa20Color(203, 138, 226);
-const QColor kUpColor(239, 75, 75);
-const QColor kDownColor(46, 199, 111);
-
 QString fixed_price(double raw) {
   return QString::number(raw / 100000000.0, 'f', 2);
 }
@@ -71,12 +60,20 @@ QString axis_time(qft::storage::TimestampNs ts, qft::storage::TimestampNs span_n
 
 }  // namespace
 
-CandleWidget::CandleWidget(QWidget* parent) : QWidget(parent) {
+CandleWidget::CandleWidget(QWidget* parent) : CandleWidget(darkTheme(), parent) {}
+
+CandleWidget::CandleWidget(const ThemeTokens& tokens, QWidget* parent)
+    : QWidget(parent), t_(tokens) {
   setMouseTracking(true);
   setCursor(Qt::CrossCursor);
   setFocusPolicy(Qt::StrongFocus);  // Home/End/0 需要键盘焦点
   setAttribute(Qt::WA_OpaquePaintEvent, true);
   setAutoFillBackground(false);
+}
+
+void CandleWidget::setTheme(const ThemeTokens& tokens) {
+  t_ = tokens;
+  update();
 }
 
 void CandleWidget::setEarlierBarsCallback(EarlierBarsCallback callback) {
@@ -291,7 +288,7 @@ void CandleWidget::clampView() noexcept {
 void CandleWidget::paintEvent(QPaintEvent*) {
   QPainter painter(this);
   painter.setRenderHint(QPainter::Antialiasing, false);
-  painter.fillRect(rect(), kBackground);
+  painter.fillRect(rect(), t_.canvas);
   if (bars_.empty()) {
     drawEmptyState(painter);
     drawLoadingState(painter);
@@ -337,7 +334,7 @@ void CandleWidget::paintEvent(QPaintEvent*) {
 }
 
 void CandleWidget::drawEmptyState(QPainter& painter) const {
-  painter.setPen(kText);
+  painter.setPen(t_.text2);
   painter.drawText(rect(), Qt::AlignCenter,
                    QStringLiteral("数据湖里还没有 K 线\n请先 qft-cli import csv ..."));
 }
@@ -348,13 +345,13 @@ void CandleWidget::drawLoadingState(QPainter& painter) const {
   painter.setPen(Qt::NoPen);
   painter.setBrush(QColor(30, 34, 43, 235));
   painter.drawRect(badge);
-  painter.setPen(kTooltipText);
+  painter.setPen(t_.text);
   painter.drawText(badge, Qt::AlignCenter, QStringLiteral("加载中…"));
 }
 
 void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_price,
                             double max_price, double max_volume) const {
-  QPen pen(kGrid);
+  QPen pen(t_.grid);
   pen.setWidth(1);
 
   for (int i = 0; i <= 4; ++i) {
@@ -364,7 +361,7 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
     painter.drawLine(box.left, y, box.left + box.width, y);
     const double price = max_price - ratio * (max_price - min_price);
     // 刻度文字必须用浅色画笔；沿用网格的深灰等于没画。
-    painter.setPen(kText);
+    painter.setPen(t_.text2);
     painter.drawText(QRectF(box.left + box.width + 6, y - 9, kMarginRight - 10, 18),
                      Qt::AlignLeft | Qt::AlignVCenter, fixed_price(price));
   }
@@ -372,7 +369,7 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
   const int volume_y = box.volume_top + box.volume_height;
   painter.setPen(pen);
   painter.drawLine(box.left, volume_y, box.left + box.width, volume_y);
-  painter.setPen(kText);
+  painter.setPen(t_.text2);
   painter.drawText(QRectF(box.left + 4, box.volume_top - 16, 160, 16), Qt::AlignLeft,
                    QStringLiteral("VOL"));
   painter.drawText(QRectF(box.left + box.width + 6, box.volume_top - 4, kMarginRight - 10, 18),
@@ -387,7 +384,7 @@ void CandleWidget::drawGrid(QPainter& painter, const PlotBox& box, double min_pr
     painter.drawLine(x, box.top, x, volume_y);
     const std::size_t index = std::min(first_ + static_cast<std::size_t>(ratio * visible_count_),
                                        bars_.size() - 1);
-    painter.setPen(kText);
+    painter.setPen(t_.text2);
     painter.drawText(QRectF(x - 52, volume_y + 4, 104, 18), Qt::AlignHCenter,
                      axis_time(bars_[index].ts, span_ns));
   }
@@ -451,7 +448,7 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
   for (std::size_t bucket = bucket_first; bucket < bucket_end; ++bucket) {
     const LodBar bar = lodBar(bucket * bucket_step, bucket_step);
     const bool up = bar.close >= bar.open;
-    const QColor color = up ? kUpColor : kDownColor;
+    const QColor color = up ? t_.up : t_.down;
     const double x = x_of_bucket(bucket);
     painter.setPen(QPen(color, 1));
     painter.drawLine(static_cast<int>(x), y_price(bar.high), static_cast<int>(x), y_price(bar.low));
@@ -472,7 +469,7 @@ void CandleWidget::drawCandles(QPainter& painter, const PlotBox& box, double min
 
   const std::array<std::size_t, 3> periods{kMaShort, kMaMedium, kMaLong};
   const std::array<std::pair<const MaSeries*, QColor>, 3> mas{{
-      {&ma5_, kMa5Color}, {&ma10_, kMa10Color}, {&ma20_, kMa20Color},
+      {&ma5_, t_.ma5}, {&ma10_, t_.ma10}, {&ma20_, t_.ma20},
   }};
   int legend_x = box.left + 6;
   for (std::size_t m = 0; m < mas.size(); ++m) {
@@ -516,7 +513,7 @@ void CandleWidget::drawCrosshair(QPainter& painter, const PlotBox& box, double m
   const int x = box.left + static_cast<int>((static_cast<double>(index - first_) + 0.5) * step);
   const auto& bar = bars_[index];
 
-  QPen cross(kCrosshair);
+  QPen cross(t_.text);
   cross.setStyle(Qt::DashLine);
   painter.setPen(cross);
   painter.drawLine(x, box.top, x, box.volume_top + box.volume_height);
@@ -540,7 +537,7 @@ void CandleWidget::drawCrosshair(QPainter& painter, const PlotBox& box, double m
   painter.setPen(Qt::NoPen);
   painter.setBrush(QColor(30, 34, 43, 235));
   painter.drawRect(QRect(px, py, box_width, box_height));
-  painter.setPen(kTooltipText);
+  painter.setPen(t_.text);
   for (int i = 0; i < 3; ++i) {
     painter.drawText(px + 10, py + 6 + (i + 1) * metrics.height(), lines[i]);
   }

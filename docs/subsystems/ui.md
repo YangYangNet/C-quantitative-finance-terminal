@@ -227,9 +227,9 @@ DPI：100%–200% 全程可用；缩放在 125%/150% 时必须无截断（正文
 
 ### 6.7 状态栏
 
-左：`行情正常`、`CTP 已连接`、`队列 0`、`缺口 0`、`录制中`（各带一个 12px 语义图标，不用 `●` 字形）；右：`FPS 60`、`内存 412 MB`、时钟（等宽）。所有字段只在异常时变色（`warn`/`danger`），正常态一律 `muted`。
+左：`行情正常`、`CTP 已连接`、`队列 0`、`缺口 0`、`录制中`（不用 `●` 字形）；右：`FPS 60`、`内存 412 MB`、时钟（等宽）。所有字段只在异常时变色（`warn`/`danger`），正常态一律 `muted`。
 
-字段表固定为上述五项，不引入“异常 0”等替代字段。队列/缺口为 0 时用 `muted` + `success` 图标，大于 0 才分别用 `warn` + `warning`、`danger` + `failure`；图标形状与颜色同时随状态切换，避免 0 值挂告警图标让用户分不清“真有事”和“常态”。
+字段表固定为上述五项，不引入“异常 0”等替代字段。**正常态不显示图标，只留文字**——状态栏里“勾”本身不携带信息，没有消息就是好消息；异常时才出现 `warn`/`danger` 图标（行情异常 `warning`、CTP 断开 `failure`、队列 > 0 `warning`、缺口 > 0 `failure`）。这样 0 值不会挂告警色，用户能分清“真有事”和“常态”。
 
 ### 6.8 提示、确认与错误
 
@@ -308,9 +308,7 @@ void applyTheme(QApplication& app, const ThemeTokens& t) {
 apps/desktop/
   main.cpp                 # 入口：解析参数、装配窗口、应用主题
   ui/
-    theme/tokens.hpp|.cpp  # ThemeTokens 与三套主题（dark / high-contrast / colorblind）
-    theme/qss.cpp          # 由 tokens 生成 QSS 文本（唯一允许写选择器的地方）
-    theme/apply_theme.cpp  # Fusion + QPalette + QSS
+    theme/theme.hpp|.cpp   # ThemeTokens + QSS 生成 + Fusion/Palette 应用（唯一写选择器处）
     icons.hpp|.cpp         # SVG 图标加载器（currentColor 替换 + DPR 缓存）
     widgets/top_bar.*      # 顶栏与命令栏
     widgets/watchlist.*    # 自选列表（QAbstractTableModel + delegate）
@@ -322,8 +320,7 @@ apps/desktop/
     delegates/price_delegate.*  # 右对齐、等宽、涨跌着色、闪烁
   assets/icons/*.svg
   prototype/                 # 本规格的可运行验证（见 9.8），不进发布产物
-    proto_main.cpp
-    theme.hpp|.cpp
+    proto_main.cpp           # 复用 ui/theme 与 ui/icons，不自带主题副本
 ```
 
 ### 9.3 主题与 QSS 生成

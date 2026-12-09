@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chart_math.hpp"
+#include "ui/theme/theme.hpp"
 
 #include <qft/storage/bar_store.hpp>
 
@@ -19,6 +20,10 @@
 class CandleWidget : public QWidget {
  public:
   explicit CandleWidget(QWidget* parent = nullptr);
+  explicit CandleWidget(const ThemeTokens& tokens, QWidget* parent = nullptr);
+
+  // 颜色由 ThemeTokens 驱动，图表模块不保留色值字面量。
+  void setTheme(const ThemeTokens& tokens);
 
   using EarlierBarsCallback =
       std::function<void(qft::storage::TimestampNs before_ns)>;
@@ -73,6 +78,8 @@ class CandleWidget : public QWidget {
   void resizeEvent(QResizeEvent* event) override;
 
  private:
+  ThemeTokens t_;
+
   struct PlotBox {
     int left = 0;
     int top = 0;

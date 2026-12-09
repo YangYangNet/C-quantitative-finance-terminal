@@ -3,7 +3,7 @@
 # 目的：把 docs/subsystems/ui.md 的视觉令牌与布局规格跑成真窗口，
 # 用 --shot 离屏渲染做评审与截图回归。它不连行情、不连 CTP、不写库，
 # 因此可以随手构建、随手删，不进入发布产物。
-add_executable(qfterm_proto proto_main.cpp theme.cpp ../ui/icons.cpp)
+add_executable(qfterm_proto proto_main.cpp ../ui/theme/theme.cpp ../ui/icons.cpp)
 
 # 原型与主程序共用同一套图标资源（同一 PREFIX，资源路径一致）。
 # 显式 qt_add_resources，不依赖 AUTORCC（根 CMake 没调 qt_standard_project_setup）。
