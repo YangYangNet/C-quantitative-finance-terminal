@@ -33,4 +33,11 @@
 - **对策**：Qt 用 Qt Online Installer 装到 `D:\Qt\6.12.x\msvc2022_64`，CMake 里用 `CMAKE_PREFIX_PATH` 指过去；其余依赖走 vcpkg manifest。
 - **范围**：Windows + MSVC。
 
+## 2026-12-09 Lucide 图标：ISC 许可与保留声明
+
+- **现象**：v1.0 UI 引入 12 个 Lucide 线性图标（`apps/desktop/assets/icons/`），分发时要带上许可。
+- **原因**：lucide-static v1.89.0 是 **ISC** 许可，可闭源商用，唯一义务是保留版权声明。
+- **对策**：每个 SVG 首行自带上游 `@license ... ISC` 注释；另存 `LICENSE-lucide.txt` 原文，并由 `scripts/package-desktop.ps1` 复制进安装包的 `licenses/` 目录随分发落盘（卸载时清理）。ISC 与 Qt 的 LGPLv3 义务相互独立，不替代动态链接要求。
+- **范围**：仅图标资产；字体仍用系统字体、不打包。
+
 > 返回 [踩坑与关键信息](README.md)

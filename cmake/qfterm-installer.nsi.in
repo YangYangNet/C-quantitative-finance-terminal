@@ -63,6 +63,8 @@ Section "Uninstall"
   RMDir /r "$INSTDIR\logs"
   Delete "$INSTDIR\*.dll"
   Delete "$INSTDIR\LICENSE.txt"
+  ; ISC 声明随分发落盘，卸载时一并清掉（用户数据仍在安装目录之外）。
+  RMDir /r "$INSTDIR\licenses"
   RMDir "$INSTDIR"
 
   DeleteRegKey HKCU "${APP_UNINST_KEY}"

@@ -110,6 +110,9 @@
 
 - 16×16 线性图标，stroke 1.5，圆角端点，单色（继承 `text2`，激活时 `text`）。
 - 自带 SVG 放在 `apps/desktop/assets/icons/`，通过 `Qt6::Svg` 加载并按 DPI 生成 1x/1.5x/2x 位图缓存。
+- 资源由 `qt_add_resources(... PREFIX "/icons" ...)` 打进 exe，代码里统一用 `:/icons/<语义名>.svg` 引用，不依赖运行时文件路径。
+- 位图缓存键是 `name|tint|px|dpr`（`QPixmapCache`）：四维缺一不可，少 tint 会串色，少 dpr 会让高 DPI 拿到低清图。
+- `QSvgRenderer` 不解析 `currentColor`，加载前把 `stroke="currentColor"` 替换成实际 `tint.name()` 再渲染，否则一律画黑。
 - 不用 emoji、不用字形符号（▲▼⚙ 在中文回退字体里尺寸不一致）。
 
 ### 4.7 动效

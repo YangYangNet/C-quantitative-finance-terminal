@@ -99,6 +99,11 @@ Copy-Runtime (Join-Path $root 'config/config.toml') (Join-Path $configDir 'confi
 # 5. 许可文件：README 里已声明 Qt LGPLv3 动态链接
 $license = Join-Path $staging 'LICENSE.txt'
 Copy-Runtime (Join-Path $root 'LICENSE') $license
+# ISC 要求版权声明随分发保留：Lucide 图标许可单独落到 licenses/ 目录。
+$licensesDir = Join-Path $staging 'licenses'
+New-Item -ItemType Directory -Path $licensesDir -Force | Out-Null
+Copy-Runtime (Join-Path $root 'apps/desktop/assets/icons/LICENSE-lucide.txt') `
+             (Join-Path $licensesDir 'LICENSE-lucide.txt')
 
 # 7. 产物清单（给用户核对，也是自测证据）
 Write-Host "=== 发布清单 ==="

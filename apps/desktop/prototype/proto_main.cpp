@@ -7,6 +7,7 @@
 //   qfterm_proto                正常启动
 //   qfterm_proto --shot out.png 离屏渲染一张窗口截图后退出（评审/回归用）
 #include "theme.hpp"
+#include "../ui/icons.hpp"
 
 #include <QApplication>
 #include <QAction>
@@ -29,7 +30,10 @@
 #include <QTabBar>
 #include <QTableWidget>
 #include <QTimer>
+#include <QToolButton>
 #include <QVBoxLayout>
+
+#include <QImage>
 #include <QVector>
 
 #include <algorithm>
@@ -1022,6 +1026,11 @@ public:
         tabLayout->addWidget(filter);
         tabLayout->addSpacing(6);
         tabLayout->addWidget(cancelAll);
+        tabLayout->addSpacing(8);
+        tabLayout->addWidget(toolIcon(QStringLiteral("cancel"), tokens.danger, QStringLiteral("撤单")));
+        tabLayout->addWidget(toolIcon(QStringLiteral("close"), tokens.text2, QStringLiteral("关闭")));
+        tabLayout->addWidget(toolIcon(QStringLiteral("float"), tokens.text2, QStringLiteral("浮动")));
+        tabLayout->addWidget(toolIcon(QStringLiteral("expand"), tokens.text2, QStringLiteral("展开")));
 
         m_stack = new QStackedWidget(this);
         m_stack->addWidget(buildOrderTable());
@@ -1036,6 +1045,16 @@ public:
     }
 
 private:
+    QToolButton* toolIcon(const QString& name, const QColor& tint, const QString& tip) {
+        auto* button = new QToolButton(this);
+        button->setIcon(qft::ui::icon(name, tint, 16));
+        button->setToolTip(tip);
+        button->setFixedSize(24, 24);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setStyleSheet(QStringLiteral("border: none; background: transparent;"));
+        return button;
+    }
+
     QWidget* buildOrderTable() {
         auto* table = makeTable(9, this);
         const QStringList headers = {QStringLiteral("时间"), QStringLiteral("合约"),
@@ -1202,26 +1221,15 @@ private:
 
 // ---------------------------------------------------------------- 顶栏 / 状态栏
 
-// 工作区切换按钮里的小箭头：用画笔而不是字符，避免字体缺字变豆腐块。
-class Chevron : public QWidget {
+// 工作区切换按钮里的小箭头：改用资源图标 collapse（文档 §4.6 不用字形符号）。
+class Chevron : public QLabel {
 public:
     explicit Chevron(const ThemeTokens& tokens, QWidget* parent = nullptr)
-        : QWidget(parent), m_t(tokens) {
-        setFixedSize(8, 6);
+        : QLabel(parent) {
+        setFixedSize(12, 12);
+        setPixmap(qft::ui::icon(QStringLiteral("collapse"), tokens.text2, 12).pixmap(12));
+        setAlignment(Qt::AlignCenter);
     }
-
-protected:
-    void paintEvent(QPaintEvent* event) override {
-        Q_UNUSED(event);
-        QPainter p(this);
-        p.setRenderHint(QPainter::Antialiasing, true);
-        p.setPen(QPen(m_t.text2, 1.4));
-        p.drawLine(QPointF(0.5, 0.5), QPointF(4.0, 4.0));
-        p.drawLine(QPointF(4.0, 4.0), QPointF(7.5, 0.5));
-    }
-
-private:
-    ThemeTokens m_t;
 };
 
 class TopBar : public QWidget {
@@ -1265,14 +1273,31 @@ public:
         search->setPlaceholderText(QStringLiteral("搜索合约 / 命令"));
         search->setFixedHeight(28);
         search->setFixedWidth(420);
+        auto* searchIcon = new QAction(qft::ui::icon(QStringLiteral("search"), tokens.text2, 16),
+                                       QString(), search);
+        search->addAction(searchIcon, QLineEdit::LeadingPosition);
         auto* shortcut = makeLabel(QStringLiteral("Ctrl K"), "key", this);
 
+        auto* connIcon = new QLabel(this);
+        connIcon->setFixedSize(12, 12);
+        connIcon->setPixmap(qft::ui::icon(QStringLiteral("connection"), tokens.down, 12).pixmap(12));
         auto* feedPill = new QLabel(QStringLiteral("●  CTP 已连接"), this);
         feedPill->setObjectName(QStringLiteral("pill"));
         feedPill->setFixedHeight(22);
         auto* latencyPill = new QLabel(QStringLiteral("●  行情 12ms"), this);
         latencyPill->setObjectName(QStringLiteral("pill"));
         latencyPill->setFixedHeight(22);
+        auto* refreshBtn = new QToolButton(this);
+        refreshBtn->setIcon(qft::ui::icon(QStringLiteral("refresh"), tokens.text2, 16));
+        refreshBtn->setToolTip(QStringLiteral("刷新"));
+        auto* settingsBtn = new QToolButton(this);
+        settingsBtn->setIcon(qft::ui::icon(QStringLiteral("settings"), tokens.text2, 16));
+        settingsBtn->setToolTip(QStringLiteral("设置"));
+        for (QToolButton* btn : {refreshBtn, settingsBtn}) {
+            btn->setFixedSize(24, 24);
+            btn->setCursor(Qt::PointingHandCursor);
+            btn->setStyleSheet(QStringLiteral("border: none; background: transparent;"));
+        }
 
         layout->addWidget(logo);
         layout->addSpacing(4);
@@ -1282,8 +1307,12 @@ public:
         layout->addSpacing(4);
         layout->addWidget(shortcut);
         layout->addStretch(1);
+        layout->addWidget(connIcon);
         layout->addWidget(feedPill);
         layout->addWidget(latencyPill);
+        layout->addSpacing(2);
+        layout->addWidget(refreshBtn);
+        layout->addWidget(settingsBtn);
     }
 
 private:
@@ -1298,12 +1327,14 @@ public:
         auto* layout = new QHBoxLayout(this);
         layout->setContentsMargins(12, 0, 12, 0);
         layout->setSpacing(14);
-        layout->addWidget(dot(m_t.down));
+        layout->addWidget(stateIcon(QStringLiteral("success"), m_t.down));
         layout->addWidget(makeLabel(QStringLiteral("行情正常"), "hint", this));
-        layout->addWidget(dot(m_t.down));
+        layout->addWidget(stateIcon(QStringLiteral("connection"), m_t.accent));
         layout->addWidget(makeLabel(QStringLiteral("CTP 已连接"), "hint", this));
-        layout->addWidget(makeLabel(QStringLiteral("队列 0"), "hint", this));
+        layout->addWidget(stateIcon(QStringLiteral("warning"), m_t.warn));
         layout->addWidget(makeLabel(QStringLiteral("缺口 0"), "hint", this));
+        layout->addWidget(stateIcon(QStringLiteral("failure"), m_t.danger));
+        layout->addWidget(makeLabel(QStringLiteral("异常 0"), "hint", this));
         layout->addWidget(makeLabel(QStringLiteral("录制中"), "hint", this));
         layout->addStretch(1);
         layout->addWidget(makeLabel(QStringLiteral("FPS 60"), "hint", this));
@@ -1314,11 +1345,10 @@ public:
     }
 
 private:
-    QLabel* dot(const QColor& color) {
+    QLabel* stateIcon(const QString& name, const QColor& tint) {
         auto* label = new QLabel(this);
-        label->setObjectName(QStringLiteral("dot"));
-        label->setProperty("tone", "ok");
-        label->setStyleSheet(QStringLiteral("background: %1; border-radius: 3px;").arg(color.name()));
+        label->setFixedSize(12, 12);
+        label->setPixmap(qft::ui::icon(name, tint, 12).pixmap(12));
         return label;
     }
 
@@ -1435,6 +1465,40 @@ int main(int argc, char* argv[]) {
               "卖出/平今/5 手 联动主按钮");
         window.debugChoose(99);
         check(window.debugChartCode() == QStringLiteral("au2602"), "越界点击不改合约");
+
+        // 图标自检：挡住"资源没打进 exe / currentColor 未替换 / 静默画黑"。
+        const QStringList names = qft::ui::iconNames();
+        check(names.size() == 12, "12 个语义名齐全");
+        bool allLoaded = true;
+        for (const QString& name : names) {
+            if (qft::ui::renderPixmap(name, tokens.text2, 16, 1.0).isNull()) {
+                std::fprintf(stderr, "FAIL icon load: %s\n", qPrintable(name));
+                allLoaded = false;
+            }
+        }
+        check(allLoaded, "12 个语义名全部能 load");
+
+        const QPixmap tinted = qft::ui::renderPixmap(
+            QStringLiteral("close"), QColor(QStringLiteral("#FF0000")), 16, 1.0);
+        check(!tinted.isNull() && tinted.size() == QSize(16, 16), "16px 渲染非空且尺寸正确");
+        const QImage tintedImage = tinted.toImage();
+        bool hasInk = false;
+        for (int yy = 0; yy < tintedImage.height() && !hasInk; ++yy) {
+            for (int xx = 0; xx < tintedImage.width(); ++xx) {
+                const QRgb pixel = tintedImage.pixel(xx, yy);
+                if (qAlpha(pixel) > 0 && (qRed(pixel) + qGreen(pixel) + qBlue(pixel)) > 30) {
+                    hasInk = true;
+                    break;
+                }
+            }
+        }
+        check(hasInk, "16px 渲染不是全黑");
+        // close 图标中心是两条线交叉点，tint 为纯红时该像素应明显偏红。
+        const QColor center = QColor(tintedImage.pixel(8, 8));
+        check(center.alpha() > 0 && center.red() > center.green() + 40 &&
+                  center.red() > center.blue() + 40,
+              "currentColor 替换生效（中心像素为 tint 红）");
+
         std::printf(failures == 0 ? "SELFTEST OK\n" : "SELFTEST FAILED\n");
         return failures == 0 ? 0 : 2;
     }

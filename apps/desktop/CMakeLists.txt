@@ -1,7 +1,17 @@
 # live_feed_bridge.hpp 带 Q_OBJECT，moc 必须在这个目标上开启。
 set(CMAKE_AUTOMOC ON)
 
-add_executable(qfterm main.cpp candle_widget.cpp live_feed_bridge.cpp)
+add_executable(qfterm main.cpp candle_widget.cpp live_feed_bridge.cpp ui/icons.cpp)
+
+# 图标资源显式入构建：根 CMake 没调 qt_standard_project_setup()，不依赖 AUTORCC。
+# qt_add_resources 是 Qt6CoreMacros 提供的，直接调用更稳。
+file(GLOB QFT_UI_ICON_SVGS CONFIGURE_DEPENDS
+     "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons/*.svg")
+qt_add_resources(qfterm "ui_icons"
+    PREFIX "/icons"
+    BASE "${CMAKE_CURRENT_SOURCE_DIR}/assets/icons"
+    FILES ${QFT_UI_ICON_SVGS}
+)
 
 # qfterm loads config, reference data and bars directly from the M1 storage layer.
 # Indicators are computed on the UI thread from the already-loaded bars.
