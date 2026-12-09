@@ -17,11 +17,17 @@ if(NOT DEFINED EXPECT)
   set(EXPECT 0)
 endif()
 
+# TIMEOUT 必须写在脚本内部：CTest 的 TIMEOUT 只约束外层 cmake -P，exe 挂住时
+# 外层会一直等；这里给子进程封顶 30 秒，失败时 RESULT_VARIABLE 是非数字字符串。
 execute_process(
   COMMAND "${EXE}" ${ARGS}
   RESULT_VARIABLE code
   OUTPUT_VARIABLE out
-  ERROR_VARIABLE err)
+  ERROR_VARIABLE err
+  TIMEOUT 30)
+if(NOT "${code}" MATCHES "^[0-9]+$")
+  message(FATAL_ERROR "子进程未正常退出（超时/信号），result=${code}")
+endif()
 message(STATUS "exit=${code}")
 if(out)
   message(STATUS "${out}")

@@ -169,7 +169,7 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
 # 历史里；但密码仍会作为子进程 argv 短暂可见——Get-CimInstance Win32_Process
 # 能查到 qft-trade 的 CommandLine。要彻底消除需 CLI 支持环境变量/stdin，
 # 当前版本尚未实现，别把"用了 PasswordFile"说成"进程列表里看不到"。
-# 文件只取第一行，去掉 BOM 与 CRLF；不要带引号，也不要留尾部空格之外的字符。
+# 第一行有效，行尾不要有空格或其它字符（文件不带 BOM）。
 & scripts/simnow_probe.ps1 `
     -Exe build/release-ctp-real/apps/live/qft-trade.exe `
     -Investor 283483 -PasswordFile 'C:\secret\simnow.txt' `
