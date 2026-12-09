@@ -574,21 +574,26 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   std::int64_t wait_ms = 30000;
   std::int64_t cancel_after_ms = 0;
   int cancel_timeout_ms = 3000;
+  // 单次登录探测：只走到会话 Ready 就退出，不下单、不查询、不出日报。
+  // 换密码/换环境后用一次登录确认凭据是否有效，不消耗额外的锁定次数。
+  const bool probe_only = has_flag(argc, argv, "--probe");
   // --equity/--available 是 sim 模式的假账户参数；ctp 模式必须从柜台查询真快照，
   // 手填参数不得进入实盘风控（否则保证金/持仓/价格三条检查形同虚设）。
   if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {
     std::cerr << "ctp 模式不接受 --equity/--available：权益与可用资金必须来自柜台查询\n";
     return 2;
   }
-  if (!required_price(argc, argv, price_raw) ||
-      !required_int(argc, argv, "--qty", qty, "必须指定手数") ||
-      !required_int(argc, argv, "--multiplier", multiplier, "合约乘数来自合约表") ||
-      !required_fixed_point_price(argc, argv, "--last-price", last_price_raw)) {
+  // --probe 只需要会话参数，交易参数留给真正的四步流程；其余模式必须显式给真值。
+  if (!probe_only &&
+      (!required_price(argc, argv, price_raw) ||
+       !required_int(argc, argv, "--qty", qty, "必须指定手数") ||
+       !required_int(argc, argv, "--multiplier", multiplier, "合约乘数来自合约表") ||
+       !required_fixed_point_price(argc, argv, "--last-price", last_price_raw))) {
     return 2;
   }
   // 最新价不属于交易 API 的回报字段（它是行情侧职责），ctp 模式仍由调用方显式
   // 提供，但必须注明来源；不提供则拒单，不用委托价冒充最新价。
-  if (last_price_raw <= 0) {
+  if (!probe_only && last_price_raw <= 0) {
     std::cerr << "ctp 模式 --last-price 必须为正数（来自行情快照）：" << last_price_raw << "\n";
     return 2;
   }
@@ -680,6 +685,14 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
     std::cerr << "CTP 认证/登录/结算确认未完成或超时，当前状态="
               << sdk::session_state_name(adapter.state()) << "\n";
     return 2;
+  }
+
+  if (probe_only) {
+    // start() 成功即证明认证、登录与结算确认都走完了；这一行是探测的唯一判据。
+    // 不查单、不下单，避免探测本身制造审计事件或产生"柜台多一笔"的假差异。
+    std::cout << "登录探测通过 trading_day=" << adapter.trading_day()
+              << " max_order_ref=" << adapter.max_order_ref() << "\n";
+    return 0;
   }
 
   std::string order_ref = option(argc, argv, "--order-ref");
@@ -895,6 +908,7 @@ int main(int argc, char** argv) {
                  "  --price/--last-price 都用定点解析（支持 3100.5）；--exchange 必填，不再默认 SHFE\n"
                  "  --strict：撤单未确认或对账告警时以退出码 3 失败（默认只告警不失败）\n"
                  "  --reconcile：只做结算对账与日报，不下单；有差异以退出码 4 停摆\n"
+                 "  --probe：只登录到 Ready 就退出，验证凭据是否有效；不下单、不查询，消耗 1 次登录\n"
                  "  --fee-rate <r>：单边费率（如 0.0005），日报手续费用，默认 0\n";
     return 0;
   }

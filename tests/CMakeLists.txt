@@ -202,6 +202,21 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
                 --price 3490 --qty 1 --multiplier 10 --last-price 3490 --wait-ms 100)
         set_tests_properties(TradeCtp.CliRequiresExchange PROPERTIES WILL_FAIL TRUE)
 
+        # 单次登录探测：到 Ready 就退出，不需要交易参数，输出必须带 trading_day。
+        # 探测是 16:00 验证新密码的唯一入口，不能只靠手工跑一遍就算数。
+        set(_ctp_probe_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_probe_orders.db")
+        add_test(NAME TradeCtp.CliProbeDbClean
+            COMMAND "${CMAKE_COMMAND}" -E rm -f "${_ctp_probe_db}")
+        set_tests_properties(TradeCtp.CliProbeDbClean PROPERTIES FIXTURES_SETUP ctp_probe_db)
+        add_test(NAME TradeCtp.CliProbe
+            COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_probe_db}"
+                --front tcp://stub:1 --broker 9999 --investor stub-user
+                --app-id stub_app --auth-code stub_code --instrument rb2610 --exchange SHFE
+                --probe)
+        set_tests_properties(TradeCtp.CliProbe PROPERTIES
+            FIXTURES_REQUIRED ctp_probe_db
+            PASS_REGULAR_EXPRESSION "登录探测通过 trading_day=")
+
         # 撤单三次都失败：非零退出，摘要里 cancel_unconfirmed 必须为 1。
         set(_ctp_cancel_fail_db "${CMAKE_CURRENT_BINARY_DIR}/ctp_cancel_fail_orders.db")
         add_test(NAME TradeCtp.CliCancelRetriesExhaustedDbClean
