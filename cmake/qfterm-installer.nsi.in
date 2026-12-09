@@ -1,0 +1,70 @@
+; qfterm 产品安装包（NSIS 3）。
+; 由 scripts/package-desktop.ps1 替换 @OUTPUT_EXE@ / @VERSION@ 后编译。
+; 手写而非 CPack 生成：CPack 的 EXTRA_INSTALL_COMMANDS 会把双引号替换成分号，
+; 直接写 NSI 完全可控。
+
+Name "qfterm 量化终端"
+OutFile "@OUTPUT_EXE@"
+; 本地优先、单人维护：默认装到用户目录，不需要管理员权限。
+; 命令行 /S /D=<path> 可覆盖（实测与静默安装配合稳定）。
+InstallDir "$LOCALAPPDATA\qfterm"
+InstallDirRegKey HKCU "Software\QFT\qfterm" "InstallDir"
+RequestExecutionLevel user
+; 不用 /SOLID lzma：大安装包在受限环境里静默解压容易失败，默认 zlib 更稳。
+SetCompressor zlib
+
+!define APP_NAME "qfterm"
+!define APP_VERSION "@VERSION@"
+!define APP_PUBLISHER "QFT"
+!define APP_UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\qfterm"
+
+Section "-Core installation"
+  SetOutPath "$INSTDIR"
+  ; staging 只含运行时文件，整目录递归拷贝
+  ; 必须用相对路径：工作区在 D:\Visual Studio\... 含空格，NSIS 的 File /r 对
+  ; 带空格的绝对路径会 "no files found" 静默失败，打出空包。installer.nsi 自身排除。
+  File /r /x installer.nsi *.*
+
+  ; 写卸载信息：出现在"添加/删除程序"里
+  WriteRegStr HKCU "${APP_UNINST_KEY}" "DisplayName" "qfterm 量化终端"
+  WriteRegStr HKCU "${APP_UNINST_KEY}" "DisplayVersion" "${APP_VERSION}"
+  WriteRegStr HKCU "${APP_UNINST_KEY}" "Publisher" "${APP_PUBLISHER}"
+  WriteRegStr HKCU "${APP_UNINST_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${APP_UNINST_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegDWORD HKCU "${APP_UNINST_KEY}" "NoRepair" 1
+  WriteRegDWORD HKCU "${APP_UNINST_KEY}" "NoModify" 1
+
+  ; 快捷方式：工作目录必须是 $INSTDIR —— qfterm 用相对路径 config/config.toml。
+  SetOutPath "$INSTDIR"
+  CreateDirectory "$SMPROGRAMS\qfterm"
+  CreateShortCut "$SMPROGRAMS\qfterm\qfterm.lnk" "$INSTDIR\qfterm.exe" "" "$INSTDIR\qfterm.exe" 0 SW_SHOWNORMAL "" "" "qfterm 量化终端"
+  CreateShortCut "$DESKTOP\qfterm.lnk" "$INSTDIR\qfterm.exe" "" "$INSTDIR\qfterm.exe" 0 SW_SHOWNORMAL "" "" "qfterm 量化终端"
+  CreateShortCut "$SMPROGRAMS\qfterm\卸载 qfterm.lnk" "$INSTDIR\Uninstall.exe"
+
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+SectionEnd
+
+Section "Uninstall"
+  Delete "$SMPROGRAMS\qfterm\qfterm.lnk"
+  Delete "$SMPROGRAMS\qfterm\卸载 qfterm.lnk"
+  RMDir "$SMPROGRAMS\qfterm"
+  Delete "$DESKTOP\qfterm.lnk"
+
+  ; 只删安装目录内的程序文件，绝不碰用户数据（默认 D:\qfterm-data）。
+  Delete "$INSTDIR\qfterm.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  RMDir /r "$INSTDIR\platforms"
+  RMDir /r "$INSTDIR\styles"
+  RMDir /r "$INSTDIR\imageformats"
+  RMDir /r "$INSTDIR\tls"
+  RMDir /r "$INSTDIR\networkinformation"
+  RMDir /r "$INSTDIR\config"
+  ; logs/ 是 qfterm 运行期生成的，也属程序目录，一并清掉。
+  RMDir /r "$INSTDIR\logs"
+  Delete "$INSTDIR\*.dll"
+  Delete "$INSTDIR\LICENSE.txt"
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "${APP_UNINST_KEY}"
+  MessageBox MB_OK "qfterm 已卸载。$\r$\n用户数据（默认 D:\qfterm-data）与配置不会被删除。"
+SectionEnd

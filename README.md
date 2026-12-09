@@ -207,14 +207,40 @@ cmake --build --preset core-only
 ctest --preset core-only
 ```
 
-## 安装与调试
+## 安装与启动（产品包）
+
+面向使用者的交付是 `dist\qfterm-setup-<version>-x64.exe`，和线上产品同一套路子：
+
+```powershell
+# 1) 生成安装包（需先构建 release；NSIS 通过 winget install --id NSIS.NSIS 安装）
+.\scripts\package-desktop.ps1
+
+# 2) 双击 dist\qfterm-setup-<version>-x64.exe 安装
+#    默认装到 %LOCALAPPDATA%\qfterm，不需要管理员权限
+#    静默安装/卸载：setup.exe /S [/D=<目录>]；Uninstall.exe /S
+
+# 3) 启动：桌面「qfterm」图标、开始菜单「qfterm\qfterm」，或命令行：
+.\scripts\start.ps1 -Installed
+```
+
+安装包只含运行时：`qfterm.exe`、Release 版 Qt/duckdb/fmt/spdlog/tomlplusplus DLL、
+Qt 插件（platforms/styles/imageformats/tls/networkinformation）、`config\config.toml` 与许可。
+**快捷方式的工作目录设为安装根**——qfterm 用相对路径 `load_config("config/config.toml")`，
+工作目录错了就找不到配置。
+
+卸载通过「设置 → 应用 → 已安装的应用 → qfterm」或开始菜单的「卸载 qfterm」。
+**卸载只删程序，用户数据不删**：数据目录由 `config.toml` 的 `general.data_dir` 决定
+（默认 `D:\qfterm-data`），在安装目录之外，卸载不会碰它。
+
+### 开发安装（含头文件与静态库，不是产品包）
 
 ```powershell
 cmake --install build\release --prefix D:\qfterm-install
 ```
 
-安装目录包含两个可执行文件、`qft_core` 静态库、公共头文件、默认配置，以及 Qt 运行时 DLL
-与 `platforms`、`styles`、`imageformats` 插件。
+安装目录包含可执行文件、`qft_core` 静态库、公共头文件、默认配置，以及 Qt 运行时 DLL
+与插件。从构建目录直接启动时用 `.\scripts\start.ps1`（它把工作目录设为仓库根，
+确保相对路径的配置能加载）。
 
 用 Visual Studio 打开本目录后，`.vs\launch.vs.json` 已配置 `qfterm` 与 `qft-cli` 的启动项、
 工作目录和调试环境变量；启动项目默认为 `qfterm`。
