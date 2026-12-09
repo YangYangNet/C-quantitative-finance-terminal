@@ -548,6 +548,13 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   // 单次登录探测：只走到会话 Ready 就退出，不下单、不查询、不出日报。
   // 换密码/换环境后用一次登录确认凭据是否有效，不消耗额外的锁定次数。
   const bool probe_only = has_flag(argc, argv, "--probe");
+  // --equity/--available 是 sim 模式的假账户参数；ctp 模式必须从柜台查询真快照，
+  // 手填参数不得进入实盘风控。拦截必须先于探测早退：否则 --probe --equity 会被
+  // 静默接受，让人误以为探测走过了完整校验。
+  if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {
+    std::cerr << "ctp 模式不接受 --equity/--available：权益与可用资金必须来自柜台查询\n";
+    return 2;
+  }
   // 不提供过期合约/价格的假默认值：实盘必须显式指定交易标的、交易所与报价。
   // --exchange 不能默认 SHFE：rb 是 SHFE、i 是 DCE、IF 是 CFFEX，猜错会被柜台拒单。
   if (config.front_address.empty() || config.broker_id.empty() || config.investor_id.empty() ||
@@ -602,12 +609,6 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
   std::int64_t wait_ms = 30000;
   std::int64_t cancel_after_ms = 0;
   int cancel_timeout_ms = 3000;
-  // --equity/--available 是 sim 模式的假账户参数；ctp 模式必须从柜台查询真快照，
-  // 手填参数不得进入实盘风控（否则保证金/持仓/价格三条检查形同虚设）。
-  if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {
-    std::cerr << "ctp 模式不接受 --equity/--available：权益与可用资金必须来自柜台查询\n";
-    return 2;
-  }
   // 交易参数必须显式给真值。!probe_only 是纵深防御：探测已在上游早退，走到这里
   // 恒为非探测；若有人误把早退块下移，这一条仍能避免探测被交易参数校验挡住。
   if (!probe_only &&

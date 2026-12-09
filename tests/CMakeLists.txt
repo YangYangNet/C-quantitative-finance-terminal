@@ -220,15 +220,27 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
             FAIL_REGULAR_EXPRESSION "审计落库")
 
         # --probe 只能用于 ctp：sim 没有 CTP 会话，静默忽略会让人误以为密码验过了。
+        # 用 check_exit_code 同时锁 exit=2 与拒绝提示：CTest 的 WILL_FAIL 组合
+        # 在 exit 非 0 时提示文本不匹配也会 PASS，挡不住"提示删了照样绿"。
         add_test(NAME TradeCtp.CliProbeRejectsSim
-            COMMAND "$<TARGET_FILE:qft_trade>" --feed sim --probe
-                --db "${CMAKE_CURRENT_BINARY_DIR}/ctp_probe_reject_sim.db")
-        # WILL_FAIL 会把"基础结果"反转；要让"输出含拒绝信息"算通过，必须用
-        # FAIL_REGULAR_EXPRESSION 让正则匹配产生基础失败，再反转成 PASS。
-        # 若跟 PASS_REGULAR_EXPRESSION 配 WILL_FAIL，匹配成功反而变 FAIL。
-        set_tests_properties(TradeCtp.CliProbeRejectsSim PROPERTIES
-            WILL_FAIL TRUE
-            FAIL_REGULAR_EXPRESSION "--probe 只允许 --feed ctp")
+            COMMAND "${CMAKE_COMMAND}"
+                "-DEXE=$<TARGET_FILE:qft_trade>"
+                "-DARGS=--feed;sim;--probe;--db;${CMAKE_CURRENT_BINARY_DIR}/ctp_probe_reject_sim.db"
+                "-DEXPECT=2"
+                # 正则只用 ASCII：exe 写 GBK、CMake 脚本按 UTF-8 传参，中文逐字节对不上。
+                "-DREGEX=--probe.*--feed ctp"
+                -P "${CMAKE_SOURCE_DIR}/tests/check_exit_code.cmake")
+
+        # sim-only 参数必须在探测早退之前被拒绝：否则 --probe --equity 会 exit 0，
+        # 让人误以为探测走过了完整校验。
+        add_test(NAME TradeCtp.CliProbeRejectsEquity
+            COMMAND "${CMAKE_COMMAND}"
+                "-DEXE=$<TARGET_FILE:qft_trade>"
+                "-DARGS=--feed;ctp;--probe;--equity;100;--db;${CMAKE_CURRENT_BINARY_DIR}/ctp_probe_reject_equity.db;--front;tcp://stub:1;--broker;9999;--investor;stub-user;--app-id;stub_app;--auth-code;stub_code;--instrument;rb2610;--exchange;SHFE"
+                "-DEXPECT=2"
+                # 同上：只有 ASCII 片段在 GBK→UTF-8 混编下仍然逐字节稳定。
+                "-DREGEX=ctp.*--equity/--available"
+                -P "${CMAKE_SOURCE_DIR}/tests/check_exit_code.cmake")
 
         # 探测必须先于账本打开：用 sim 写入一张 ctp 入口不认识的种子单，再拿同一个库
         # 跑 --probe。若早退被挪到 recover_orders 之后，会因"不认识的订单"return 2。
@@ -240,7 +252,9 @@ if(TARGET qft_trade_ctp_sdk AND QFT_CTP_SDK_STUB)
             COMMAND "$<TARGET_FILE:qft_trade>" --feed sim --db "${_ctp_probe_reuse_db}")
         set_tests_properties(TradeCtp.CliProbeReuseDbSeed PROPERTIES
             FIXTURES_REQUIRED ctp_probe_reuse_db
-            FIXTURES_SETUP ctp_probe_seeded)
+            FIXTURES_SETUP ctp_probe_seeded
+            # 正向断言：sim 若不再写种子单，这条会退化成"空库探测"而静默通过。
+            PASS_REGULAR_EXPRESSION "写入 [0-9]+ 条事件")
         add_test(NAME TradeCtp.CliProbeReuseDb
             COMMAND "$<TARGET_FILE:qft_trade>" --feed ctp --db "${_ctp_probe_reuse_db}"
                 --front tcp://stub:1 --broker 9999 --investor stub-user

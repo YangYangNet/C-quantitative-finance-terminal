@@ -36,3 +36,4 @@ cancel_terminal_guard	libs/domain/src/order.cpp	QFT_ENSURE_MSG(!cancel_to_termin
 command_terminal_guard	libs/domain/src/order.cpp	QFT_ENSURE_MSG(!command_to_terminal, "command_on_terminal",	QFT_ENSURE_MSG(command_to_terminal, "command_on_terminal",	Guard.command_on_terminal_Fires	终态单收到非撤单命令不再留证：条件写反使守卫恒不触发
 cancel_action_table	libs/domain/src/order.cpp	if (is_terminal(status)) return CancelAction::Skip;	if (is_terminal(status)) return CancelAction::Send;	DomainOrderMatrix.CancelActionIsDefinedForEveryState	命令表不再把终态判成跳过：往终态单打撤单会变成真发出去
 probe_early_exit	apps/live/trade_main.cpp	if (probe_only) {	if (false) {	TradeCtp.CliProbe	探测早退块被移除：probe 落到交易参数校验被拒，输出不再有"登录探测通过"，正向断言必须报红
+probe_rejects_equity	apps/live/trade_main.cpp	if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {	if (false) {	TradeCtp.CliProbeRejectsEquity	去掉 sim-only 参数拦截：--probe --equity 被静默接受，退出码从 2 变 0，回归用例必须报红

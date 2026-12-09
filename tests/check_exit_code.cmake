@@ -32,3 +32,12 @@ endif()
 if(NOT code EQUAL EXPECT)
   message(FATAL_ERROR "期望退出码 ${EXPECT}，实际 ${code}")
 endif()
+
+# 可选：同时断言输出文本。不要改用 CTest 的 WILL_FAIL + FAIL_REGULAR_EXPRESSION：
+# 实测在退出码非 0 时，那种组合无论提示文本是否出现都会 PASS，等于没有断言。
+if(DEFINED REGEX AND NOT "${REGEX}" STREQUAL "")
+  set(_all_output "${out}${err}")
+  if(NOT _all_output MATCHES "${REGEX}")
+    message(FATAL_ERROR "输出未匹配：${REGEX}\n实际输出：${_all_output}")
+  endif()
+endif()
