@@ -54,7 +54,7 @@
 
 具体模块：`Qt6::Core`、`Qt6::Gui`、`Qt6::Widgets`、`Qt6::Network`、`Qt6::Svg`、`Qt6::Concurrent`（仅用于 worker 调度）、`Qt6::Test`（测试）。
 
-**不用 Qt Charts、Qt Graphs、Qt Data Visualization**：这些模块是 GPLv3 或商业许可，不是 LGPL。图表自绘，见 [界面](../subsystems/ui.md#4-图表引擎)。
+**不用 Qt Charts、Qt Graphs、Qt Data Visualization**：这些模块是 GPLv3 或商业许可，不是 LGPL。图表自绘，见 [界面](../subsystems/ui.md#7-图表视觉规范)。
 
 ### 3.1 LGPLv3 合规清单
 
