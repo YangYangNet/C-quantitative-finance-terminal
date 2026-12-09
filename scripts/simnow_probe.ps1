@@ -10,6 +10,11 @@
   logs/simnow-probe-YYYYMMDD.log。
 
 .EXAMPLE
+  # 推荐：密码走文件，不进进程列表/PowerShell 历史
+  .\scripts\simnow_probe.ps1 -Exe build\release-ctp-real\apps\live\qft-trade.exe `
+      -Investor 283483 -PasswordFile 'C:\secret\simnow.txt'
+
+.EXAMPLE
   .\scripts\simnow_probe.ps1 -Exe build\release-ctp-real\apps\live\qft-trade.exe `
       -Investor 283483 -Password '<交易密码>'
 
@@ -22,6 +27,9 @@ param(
     [string]$Broker = '9999',
     [string]$Investor = '',
     [string]$Password = '',
+    # 密码走文件，避免明文出现在进程列表与 PowerShell 历史里。
+    # 与 -Password 二选一；同时给出视为用法错误，不静默偏向其中一个。
+    [string]$PasswordFile = '',
     [string]$AppId = 'simnow_client_test',
     [string]$AuthCode = '0000000000000000',
     [string]$Instrument = 'rb2610',
@@ -62,7 +70,17 @@ try {
         if ($Investor -notmatch '^\d{6}$') {
             Finish 15 "InvestorID 必须是 6 位纯数字，收到 '$Investor'（手机号不是交易账号）"
         }
-        if (-not $Password) { Finish 15 '必须提供 -Password（交易密码）' }
+        if ($Password -and $PasswordFile) {
+            Finish 15 '-Password 与 -PasswordFile 只能给一个（同时给出不静默偏向）'
+        }
+        if ($PasswordFile) {
+            if (-not (Test-Path -LiteralPath $PasswordFile -PathType Leaf)) {
+                Finish 15 "密码文件不存在: $PasswordFile"
+            }
+            # 只取第一行并去掉 BOM/CRLF/前后空白；不要 Trim 密码内部字符。
+            $Password = [IO.File]::ReadAllLines($PasswordFile)[0].Trim("`r", "`n").TrimStart([char]0xFEFF)
+        }
+        if (-not $Password) { Finish 15 '必须提供 -Password 或 -PasswordFile（交易密码）' }
 
         # TCP 预检不消耗登录次数。连不通就别把失败算到密码头上。
         $endpoint = $Front -replace '^tcp://', ''
@@ -94,7 +112,7 @@ try {
     $flow = Join-Path $dataDir "ctp_probe_flow_$stamp"
     New-Item -ItemType Directory -Force -Path $flow | Out-Null
 
-    $args = @(
+    $cliArgs = @(
         '--feed', 'ctp', '--db', $db,
         '--flow', $flow,
         '--front', $Front, '--broker', $Broker, '--investor', $Investor,
@@ -107,7 +125,7 @@ try {
     $oldPref = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'  # 原生 exe 写 stderr 是正常回报，不是脚本异常
     try {
-        $output = & $exePath @args 2>&1 | Out-String
+        $output = & $exePath @cliArgs 2>&1 | Out-String
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $oldPref

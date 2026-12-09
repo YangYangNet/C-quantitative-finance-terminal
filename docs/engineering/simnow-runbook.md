@@ -88,7 +88,7 @@ Release 同样对告警致命；仓库里没有运行期 `assert()`，Release �
 | preset | SDK | 用途 | 本机实测（2026-12-09 Release） |
 |---|---|---|---|
 | `release` | OFF | 领域/存储/回测/桌面，交付验收 | 222 项 0 失败（1 项跳过） |
-| `release-ctp` | 仓库内严格桩 | 交易线桩 + 官方头 golden 对拍 | 267 项 0 失败（1 项跳过，含新增 `CliProbe`） |
+| `release-ctp` | 仓库内严格桩 | 交易线桩 + 官方头 golden 对拍 | 271 项 0 失败（1 项跳过，含 6 条 `CliProbe*` 用例） |
 | `release-ctp-real` | 本机真 SDK | SimNow 联调；DLL 已 post-build 部署 | 222 项 0 失败（1 项跳过） |
 
 CI 没有厂商头（`QFT_CTP_HEADER_DIR` 未设），因此 CI 的用例数比上表少一项——少的正是
@@ -165,14 +165,24 @@ SDK 在成交/部分成交/撤单完成/拒单终态事件上自行置账户刷�
 不下单、不查单、不出日报，一次进程最多消耗 1 次登录，且脚本不会自动重试。
 
 ```powershell
+# 推荐：密码写进一个仅当前用户可读的文件，不进进程列表/PowerShell 历史。
+# 文件只取第一行，去掉 BOM 与 CRLF；不要带引号，也不要留尾部空格之外的字符。
 & scripts/simnow_probe.ps1 `
     -Exe build/release-ctp-real/apps/live/qft-trade.exe `
-    -Investor 283483 -Password '<交易密码>' `
+    -Investor 283483 -PasswordFile 'C:\secret\simnow.txt' `
     -Front tcp://182.254.243.31:40001
+
+# 临时手输也可以，但密码会在进程列表与 PS 历史里短暂可见：
+#   -Password '<交易密码>'
 ```
 
+`-Password` 与 `-PasswordFile` 二选一，同时给出脚本以退出码 15 拒绝，不静默偏向。
 脚本先做 TCP 预检（不消耗登录），再校验 InvestorID 是 6 位数字（手机号是网站
 登录名，不是 CTP 账号）。退出码带语义，现场直接看码不用猜：
+
+`--probe` 在 CTP 入口里先于审计库打开就早退：探测只验凭据，即便 `--db` 指向真库、
+里面有别的入口写的订单，也不会走账本恢复而误报"不认识的订单"。`--feed sim --probe`
+会被显式拒绝（sim 没有 CTP 会话），避免把"跑完了"误当成"密码验过了"。
 
 | 码 | 含义 | 下一步 |
 |---|---|---|
