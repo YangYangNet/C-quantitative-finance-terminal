@@ -395,6 +395,8 @@ QPushButton[state="error"] { border-color: @danger@; }
 
 ### 9.10 已落地状态（v1.1）
 
+![正式版主窗口（1453×936 逻辑像素，192 DPI 截图）](figures/ui-implemented.png)
+
 P0（主题地基）与 UI 装配层已按本规格重写完成，`main.cpp` 只剩参数解析、数据加载与信号接线：
 
 - **装配**：`TopBar` → `QSplitter`（自选 | 图表 | 下单）→ `BottomDock` → `StatusBar`，全部由 `ui/widgets/` 的部件组成；`main.cpp` 不再有 `setStyleSheet`、不再有 dock 内联布局。
@@ -403,6 +405,7 @@ P0（主题地基）与 UI 装配层已按本规格重写完成，`main.cpp` 只
 - **交易诚实性**：桌面端当前只连行情。下单面板整区 `setEnabled(false)` 并标「未接入」，主按钮为禁用态灰，不做成假可点；持仓为空态。订单/成交/持仓的 model 与 delegate 留给 M6（见 10 的 P1/P2）。
 - **自选**：`QTableView` + `QAbstractTableModel`，行高 28、数字列等宽、涨跌用 `priceColor`；分组页签来自合约元数据的交易所，只有一组时隐藏。
 - **回归**：`release` 222/222、`release-ctp` 272/272；`--bench`（含 `--bench-cycle`）仍走 GUI 真实绘制路径，`--symbol` 在 bench 中也生效（先 `set_bench_symbol()` 再 `run_bench()`）。
+
 ## 10. 实施计划
 
 | 阶段 | 内容 | 产出 | 验收 |
