@@ -20,7 +20,9 @@
     以免丢掉使用者尚未提交的改动。
 
 .PARAMETER Preset
-    构建预设。默认 release（只编 Release 是本项目的验收口径，ADR-035）。
+    构建预设。默认 release-ctp（只编 Release 是本项目的验收口径，ADR-035）。
+    清单里有 4 条变异针对 TradeCtpSdkSession.*，这些用例只在桩链编译；
+    用 release 默认跑会得到 NO_MATCH，那是跑错了链，不是"测试没牙"。
 
 .PARAMETER Only
     只跑指定 id 的变异（可多选）。不指定则跑全部。
@@ -33,7 +35,7 @@
     powershell -ExecutionPolicy Bypass -File scripts\mutation-check.ps1 -Only refresh_gap
 #>
 param(
-    [string]$Preset = 'release',
+    [string]$Preset = 'release-ctp',
     [string[]]$Only = @(),
     [string]$Manifest = ''
 )
