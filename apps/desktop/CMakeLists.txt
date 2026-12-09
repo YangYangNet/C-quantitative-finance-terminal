@@ -60,3 +60,6 @@ set_target_properties(qfterm PROPERTIES
     VS_DEBUGGER_ENVIRONMENT "QT_QPA_PLATFORM=windows"
 )
 set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" PROPERTY VS_STARTUP_PROJECT qfterm)
+
+# UI 原型（docs/subsystems/ui.md 的可运行验证），不打进发布产物。
+add_subdirectory(prototype)

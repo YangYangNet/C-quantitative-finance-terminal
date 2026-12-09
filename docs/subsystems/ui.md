@@ -315,6 +315,9 @@ apps/desktop/
     models/order_model.*|trade_model.*|position_model.*
     delegates/price_delegate.*  # 右对齐、等宽、涨跌着色、闪烁
   assets/icons/*.svg
+  prototype/                 # 本规格的可运行验证（见 9.8），不进发布产物
+    proto_main.cpp
+    theme.hpp|.cpp
 ```
 
 ### 9.3 主题与 QSS 生成
@@ -360,7 +363,23 @@ QPushButton[state="error"] { border-color: @danger@; }
 - 提供 `qfterm --shot out.png [--scene main|ticket|blotter]`：`QWidget::grab()` 在离屏渲染，配合固定数据夹具（现有 `tests/fixtures`）产出基准图。
 - CI 只在 `release` 预设跑"能截图且尺寸正确"的冒烟；像素比对留在本地（阈值 SSIM ≥ 0.995），避免 CI 字体差异误报。
 
-### 9.8 与现状的迁移映射
+### 9.8 可运行原型（qfterm_proto）
+
+`apps/desktop/prototype/` 是上面这套规格的最小可运行验证，不是产品代码：不连行情、不连 CTP、不写数据库，数据全部进程内合成，坏了大不了删掉重来。
+
+- 结构：`proto_main.cpp` 里是 `TopBar` / `WatchlistPanel` / `ChartWidget` / `OrderTicket` / `BottomDock` / `StatusBar` 六个控件加 `ProtoWindow` 装配；`theme.hpp|.cpp` 提供 `ThemeTokens`、模板化 QSS 与 Fusion + Palette 应用。
+- 交互：点自选切换图表与下单面板；买/卖、开仓/平今/平昨、数量联动主按钮文案与保证金预估；主按钮点击给 800ms 的"已提交"反馈。
+- 两个自检入口，都不需要人工点：
+  - `qfterm_proto --selftest`：断言默认主按钮文案、切换合约、切换后状态保持、卖出/平今/5 手联动、越界点击保护，共 5 条，退出码 0 为通过。
+  - `qfterm_proto --shot out.png`：在 `QApplication` 之前设 `QT_QPA_PLATFORM=offscreen`，600ms 后 `window.grab()` 出图。离屏平台不读系统字体，必须先设 `QT_QPA_FONTDIR=C:/Windows/Fonts`，否则整窗是豆腐块（这是本项目最容易踩的坑之一）。
+- 一条命令重新出图：`scripts/ui-shot.ps1`（构建 release 预设 → selftest → 截图到 `docs/subsystems/figures/ui-prototype.png`）。
+
+![原型截图](figures/ui-prototype.png)
+
+- 原型已经验证的规格：五区尺寸（左 248 / 右 300 / 底 172 / 顶 44 / 状态 28）、表格行高 28px 与表头 26px、字号 12/11/10/9 四档、等宽数字、红涨绿跌 + 符号双编码、状态胶囊、主按钮随方向换色、图表现价虚线 + 轴内价格标签、十字光标与时间标签。
+- 原型不覆盖：命令面板、Toast、危险操作二次确认、多主题切换、DPI 缩放适配、1000 行滚动性能、真实数据接入。这些按 §10 的 P1–P3 落地，落地时以本原型为视觉基准。
+
+### 9.9 与现状的迁移映射
 
 | 现状 | 迁移动作 |
 | --- | --- |
@@ -390,7 +409,8 @@ QPushButton[state="error"] { border-color: @danger@; }
 - [ ] 键盘可达：Tab 顺序完整，焦点可见，`F1` 帮助与命令注册表一致。
 - [ ] 图表重绘性能不低于 v0.1 基线（同数据集对比数据留档）。
 - [ ] release / release-ctp / release-ctp-real 三链测试与 invariants 门禁仍全绿。
-- [ ] 文档与配图同步（本文件 + `figures/ui-main-window.svg`）。
+- [ ] 原型 `qfterm_proto --selftest` 通过，`scripts/ui-shot.ps1` 出的图与文档 token 一致。
+- [ ] 文档与配图同步（本文件 + `figures/ui-main-window.svg` + `figures/ui-prototype.png`）。
 
 ## 12. 可访问性与国际化
 

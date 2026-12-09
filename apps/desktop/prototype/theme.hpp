@@ -1,0 +1,35 @@
+#pragma once
+
+#include <QColor>
+#include <QString>
+
+class QApplication;
+
+// 视觉令牌的唯一来源：控件不写字面量颜色，QSS 由这里的值生成。
+struct ThemeTokens {
+    QColor bg;
+    QColor canvas;
+    QColor chrome;
+    QColor panel;
+    QColor raised;
+    QColor hover;
+    QColor border;
+    QColor border2;
+    QColor grid;
+    QColor text;
+    QColor text2;
+    QColor muted;
+    QColor accent;
+    QColor up;
+    QColor down;
+    QColor warn;
+    QColor danger;
+};
+
+ThemeTokens darkTheme();
+
+// 生成全局 QSS。占位符以 @name@ 写在模板里，运行时替换。
+QString styleSheet(const ThemeTokens& t);
+
+// Fusion + QPalette + QSS，一次装好。
+void applyTheme(QApplication& app, const ThemeTokens& t);
