@@ -318,6 +318,7 @@ apps/desktop/
     widgets/chart_panel.*  # 图表容器：头栏（OHLC/MA）+ 工具栏（周期/MA/VOL）+ CandleWidget
     widgets/trade_panel.*  # 下单/持仓/数据；交易未接入时整区禁用
     widgets/bottom_dock.*  # 委托/成交/持仓/日志四页
+    widgets/audit_models.* # 四页的 model/delegate + 审计库只读投影
     widgets/status_bar.*   # 状态栏：行情态、队列、缺口、录制、信息、时钟
   assets/icons/*.svg
   prototype/                 # 本规格的可运行验证（见 9.8），不进发布产物
@@ -402,9 +403,10 @@ P0（主题地基）与 UI 装配层已按本规格重写完成，`main.cpp` 只
 - **装配**：`TopBar` → `QSplitter`（自选 | 图表 | 下单）→ `BottomDock` → `StatusBar`，全部由 `ui/widgets/` 的部件组成；`main.cpp` 不再有 `setStyleSheet`、不再有 dock 内联布局。
 - **样式**：色值只在 `theme.cpp` 的 token 定义处出现；绘制用 `ThemeTokens`，控件用 `objectName`/`role` 动态属性。所有带背景的容器都设了 `Qt::WA_StyledBackground`（纯 `QWidget` 不加这条 QSS 背景不生效）。
 - **图表**：头栏显示 OHLC 与 MA5/10/20 数值后，画布内图例关闭（`setLegendVisible(false)`），避免同一组数字出现两次；新增最新价虚线 + 价格轴标签（`drawLastPrice`）。
-- **交易诚实性**：桌面端当前只连行情。下单面板整区 `setEnabled(false)` 并标「未接入」，主按钮为禁用态灰，不做成假可点；持仓为空态。订单/成交/持仓的 model 与 delegate 留给 M6（见 10 的 P1/P2）。
+- **交易诚实性**：桌面端只连行情，下单面板整区 `setEnabled(false)` 并标「未接入」，主按钮为禁用态灰，不做成假可点。底部四页已于 2026-12-10 接真账：委托读 `orders` 快照，成交读 `order_events` 的 FillEvent 增量投影，持仓读日报里的柜台快照，日志 = 运行期消息 + 审计事件。老库没有方向/开平/数量/限价时显示「未记录」，不拿 0 冒充价格或方向；撤单行标「撤单（P2）」，不做假可点。
+- **底部四表（P1）**：`QTableView` + `QAbstractTableModel` + 统一 delegate，行高 28/表头 26、数字列等宽右对齐、状态色从 token 取；空态按“未找到审计库 / 还没有成交 / 柜台持仓未落库”分别说明。`--audit-db <path>` 指向 `qft-trade --db` 的同一本 SQLite（默认 `data/orders.db`），每秒只读重放一次；`--audit-dump` 把投影打到 stdout，`DesktopUi.AuditDumpReadsSimLedger` 用它做端到端判据。
 - **自选**：`QTableView` + `QAbstractTableModel`，行高 28、数字列等宽、涨跌用 `priceColor`；分组页签来自合约元数据的交易所，只有一组时隐藏。
-- **回归**：`release` 222/222、`release-ctp` 272/272；`--bench`（含 `--bench-cycle`）仍走 GUI 真实绘制路径，`--symbol` 在 bench 中也生效（先 `set_bench_symbol()` 再 `run_bench()`）。
+- **回归**：`release` 225/225、`release-ctp` 275/275、`release-ctp-real` 225/225（各 1 项 kline 夹具跳过）；`--bench`（含 `--bench-cycle`）仍走 GUI 真实绘制路径，`--symbol` 在 bench 中也生效（先 `set_bench_symbol()` 再 `run_bench()`）。`--shot` 现在也支持正式版 `qfterm`（离屏需调用方设置插件路径与字体目录）。
 
 ## 10. 实施计划
 
@@ -414,6 +416,8 @@ P0（主题地基）与 UI 装配层已按本规格重写完成，`main.cpp` 只
 | P1 表格与底部（2–3 天） | 委托/成交/持仓/日志四页、行高与 delegate、撤单链接、空态 | 底部面板替换现有"视图"dock | 1000 行滚动 60fps；状态色全部走 token |
 | P2 下单与命令（3–4 天） | 下单面板、命令面板、快捷键注册表、危险确认、Toast | 右侧完整交易票 | `Ctrl K` 可搜合约并切换；`Ctrl Enter` 提交受二次确认约束 |
 | P3 打磨（2 天） | 高对比/色觉主题、图表注入 token、截图基线、文档与配图定稿 | 三套主题 + 基准图 | 主题切换 < 150ms；对比度逐项达标 |
+
+P1 已于 2026-12-10 落地：四张表全部替换为 model/delegate，数据源是 `qft-trade` 写的同一本审计库（委托/成交/持仓/日志各自注明来源），并新增 14 条变异中的 `trade_fill_delta` 守住成交增量口径。命令面板与行内撤单按约定放到 **M6 之后**的 P2，不在本轮伪装成可用。
 
 不做（本版本）：任意拖拽网格、插件化面板、脚本化 UI、远程主题、浅色主题（列为 P4，若真需要再给 token 表）。
 
@@ -430,6 +434,8 @@ P0（主题地基）与 UI 装配层已按本规格重写完成，`main.cpp` 只
 - [ ] 图标资源目录与 `iconNames()` 登记表双向一致；业务代码无内联 `setStyleSheet`（grep 可证）。
 - [ ] 原型 `qfterm_proto --selftest` 通过，`scripts/ui-shot.ps1` 出的图与文档 token 一致。
 - [ ] 文档与配图同步（本文件 + `figures/ui-main-window.svg` + `figures/ui-prototype.png`）。
+
+P1 的四张表按 §9.4 上限保留最近 1000 行，端到端读数由 `DesktopUi.AuditDumpReadsSimLedger` 守住；**1000 行滚动的 60fps 尚未单独量化**，因此该条仍留空，不把“模型能装 1000 行”写成“帧率达标”。
 
 ## 12. 可访问性与国际化
 

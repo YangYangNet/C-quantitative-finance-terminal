@@ -2,6 +2,7 @@
 #include "live_feed_bridge.hpp"
 #include "ui/icons.hpp"
 #include "ui/theme/theme.hpp"
+#include "ui/widgets/audit_models.hpp"
 #include "ui/widgets/bottom_dock.hpp"
 #include "ui/widgets/chart_panel.hpp"
 #include "ui/widgets/status_bar.hpp"
@@ -22,6 +23,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QImage>
+#include <QPixmap>
 #include <QItemSelectionModel>
 #include <QLabel>
 #include <QMainWindow>
@@ -42,6 +44,7 @@
 #include <qft/core/result.hpp>
 #include <qft/core/version.hpp>
 #include <qft/storage/bar_store.hpp>
+#include <qft/storage/order_store.hpp>
 #include <qft/storage/reference_data.hpp>
 
 #include <algorithm>
@@ -124,7 +127,7 @@ class MainWindow : public QMainWindow {
   MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
              bool bench_cycle = false, bool bench_paging = false,
              const LiveOptions& live = {}, const ThemeTokens& tokens = darkTheme(),
-             QWidget* parent = nullptr)
+             const std::filesystem::path& audit_db = {}, QWidget* parent = nullptr)
       : QMainWindow(parent),
         data_root_(data_root),
         t_(tokens),
@@ -169,6 +172,13 @@ class MainWindow : public QMainWindow {
     bottom_dock_->setMinimumHeight(120);
     bottom_dock_->setMaximumHeight(320);
     column->addWidget(bottom_dock_, 0);
+
+    // 审计库只读接入：qft-trade 写 SQLite，qfterm 每秒重读一次快照。
+    // 文件还没生成时不创建空库，底部表格保持明确空态。
+    audit_db_ = audit_db.empty() ? std::filesystem::path{"data/orders.db"} : audit_db;
+    refresh_audit();
+    connect(&audit_timer_, &QTimer::timeout, this, &MainWindow::refresh_audit);
+    audit_timer_.start(1000);
 
     // 自绘状态栏替代原生 QStatusBar：原生控件会带 sunken 边框与默认高度。
     status_bar_ = new qft::ui::StatusBar(t_, this);
@@ -481,6 +491,29 @@ class MainWindow : public QMainWindow {
     return it == instruments_.end() ? QString() : it->second.name;
   }
 
+  void refresh_audit() {
+    const auto snapshot = qft::ui::loadAuditSnapshot(audit_db_);
+    QString signature = QStringLiteral("%1/%2/%3/%4|%5")
+                            .arg(static_cast<qulonglong>(snapshot.orders.size()))
+                            .arg(static_cast<qulonglong>(snapshot.trades.size()))
+                            .arg(static_cast<qulonglong>(snapshot.positions.size()))
+                            .arg(static_cast<qulonglong>(snapshot.events.size()))
+                            .arg(snapshot.warning);
+    if (!snapshot.orders.empty()) {
+      signature += QStringLiteral("|o%1").arg(snapshot.orders.back().ts_ns);
+    }
+    if (!snapshot.trades.empty()) {
+      signature += QStringLiteral("|t%1").arg(snapshot.trades.back().ts_ns);
+    }
+    if (!snapshot.events.empty()) {
+      signature += QStringLiteral("|e%1").arg(snapshot.events.back().seq);
+    }
+    signature += QLatin1Char('|') + snapshot.trading_day;
+    if (signature == last_audit_signature_) return;
+    last_audit_signature_ = signature;
+    bottom_dock_->setAuditSnapshot(snapshot);
+  }
+
   [[nodiscard]] QuerySpec make_query(qft::storage::TimestampNs before_ns) const {
     QuerySpec spec;
     const auto symbol = symbol_.toStdString();
@@ -711,6 +744,9 @@ class MainWindow : public QMainWindow {
   CandleWidget* chart_ = nullptr;
   QTimer tick_timer_;
   QTimer live_status_timer_;
+  QTimer audit_timer_;
+  std::filesystem::path audit_db_;
+  QString last_audit_signature_;
   LiveFeedBridge* bridge_ = nullptr;  // QObject 子对象，由 Qt 析构
   std::deque<std::int64_t> latencies_;
   QElapsedTimer msgs_timer_;
@@ -758,6 +794,42 @@ int main(int argc, char* argv[]) {
   live.enabled = has_flag("--live") && !bench_mode;
   live.symbol = QString::fromStdString(option_value("--live-symbol", "BTCUSDT"));
   live.ws_base = option_value("--ws-base", "");
+  const std::filesystem::path audit_db{option_value("--audit-db", "data/orders.db")};
+
+  // 机器自检：不打开窗口，直接把只读投影打到 stdout。M6 联调时可以用它
+  // 确认界面读到的是 qft-trade 刚写的那本账，而不是空表或合成数据。
+  if (has_flag("--audit-dump")) {
+    const auto snapshot = qft::ui::loadAuditSnapshot(audit_db);
+    std::cout << "AUDIT-DUMP orders=" << snapshot.orders.size()
+              << " trades=" << snapshot.trades.size()
+              << " positions=" << snapshot.positions.size()
+              << " events=" << snapshot.events.size()
+              << " day=" << snapshot.trading_day.toStdString() << '\n';
+    if (!snapshot.warning.isEmpty()) {
+      std::cout << "AUDIT-DUMP warning=" << snapshot.warning.toStdString() << '\n';
+    }
+    for (std::size_t i = 0; i < snapshot.orders.size() && i < 3; ++i) {
+      const auto& row = snapshot.orders[i];
+      std::cout << "ORDER|" << row.time.toStdString() << '|' << row.instrument.toStdString()
+                << '|' << row.side.toStdString() << '|' << row.offset.toStdString() << '|'
+                << row.price.toStdString() << '|' << row.qty.toStdString() << '|'
+                << row.filled.toStdString() << '|' << row.status_text.toStdString() << '|'
+                << row.order_no.toStdString() << '\n';
+    }
+    for (std::size_t i = 0; i < snapshot.trades.size() && i < 3; ++i) {
+      const auto& row = snapshot.trades[i];
+      std::cout << "TRADE|" << row.time.toStdString() << '|' << row.instrument.toStdString()
+                << '|' << row.side.toStdString() << '|' << row.price.toStdString() << '|'
+                << row.qty.toStdString() << '|' << row.trade_id.toStdString() << '|'
+                << row.order_no.toStdString() << '\n';
+    }
+    for (const auto& row : snapshot.positions) {
+      std::cout << "POSITION|" << row.instrument.toStdString() << '|' << row.qty << '|'
+                << row.trading_day.toStdString() << '\n';
+    }
+    qft::core::shutdown_log();
+    return 0;
+  }
 
   const auto config_result = qft::core::load_config("config/config.toml");
   const qft::core::Config defaults{};
@@ -766,9 +838,27 @@ int main(int argc, char* argv[]) {
   qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
 
   MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
-                     bench_cycle, bench_paging, live, theme};
+                     bench_cycle, bench_paging, live, theme, audit_db};
   if (bench_mode && option_value("--symbol", "").size() > 0) {
     window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));
+  }
+  if (has_flag("--shot")) {
+    // 视觉回归用：离屏平台需由调用方设置 QT_QPA_PLATFORM_PLUGIN_PATH 与
+    // QT_QPA_FONTDIR（见 scripts/ui-shot.ps1 的注释）。
+    const QString output = QString::fromStdString(option_value("--shot", "ui.png"));
+    window.show();
+    QCoreApplication::processEvents();
+    QTimer::singleShot(600, [&window, output]() {
+      if (!window.grab().save(output)) {
+        std::cerr << "SHOT failed: " << output.toStdString() << '\n';
+      } else {
+        std::cout << "SHOT " << output.toStdString() << '\n';
+      }
+      QCoreApplication::quit();
+    });
+    const int shot_code = app.exec();
+    qft::core::shutdown_log();
+    return shot_code;
   }
   if (bench_paging) {
     // 真实 GUI：窗口必须 show() 且进入事件循环后才是有效绘制路径。

@@ -12,6 +12,7 @@ add_executable(qfterm
     ui/widgets/chart_panel.cpp
     ui/widgets/watchlist_panel.cpp
     ui/widgets/trade_panel.cpp
+    ui/widgets/audit_models.cpp
     ui/widgets/status_bar.cpp
     ui/widgets/bottom_dock.cpp
 )
