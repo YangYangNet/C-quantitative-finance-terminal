@@ -37,3 +37,4 @@ command_terminal_guard	libs/domain/src/order.cpp	QFT_ENSURE_MSG(!command_to_term
 cancel_action_table	libs/domain/src/order.cpp	if (is_terminal(status)) return CancelAction::Skip;	if (is_terminal(status)) return CancelAction::Send;	DomainOrderMatrix.CancelActionIsDefinedForEveryState	命令表不再把终态判成跳过：往终态单打撤单会变成真发出去
 probe_early_exit	apps/live/trade_main.cpp	if (probe_only) {	if (false) {	TradeCtp.CliProbe	探测早退块被移除：probe 落到交易参数校验被拒，输出不再有"登录探测通过"，正向断言必须报红
 probe_rejects_equity	apps/live/trade_main.cpp	if (has_flag(argc, argv, "--equity") || has_flag(argc, argv, "--available")) {	if (false) {	TradeCtp.CliProbeRejectsEquity	去掉 sim-only 参数拦截：--probe --equity 被静默接受，退出码从 2 变 0，回归用例必须报红
+trade_fill_delta	storage/src/trade_store.cpp	last_cumulative[event.order_id] = fill->cumulative_qty.v;	last_cumulative[event.order_id] = previous;	TradeStore.ProjectsFillDeltasByOrderAndMergesRepeatedTradeId	累计量不推进：同一 TradeID 的重复回报被反复累加，成交表手数翻倍

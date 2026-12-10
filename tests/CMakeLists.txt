@@ -482,3 +482,13 @@ if(WIN32 AND TARGET duckdb)
     endif()
 endif()
 qft_gtest_discover(qft_storage_tests)
+
+# P1 桌面底表：真写一本 sim 审计库，再让 qfterm 的只读投影读它。
+# 只依赖两个 exe 的 CLI，不需要 GUI 交互，release/release-ctp 两条链都能跑。
+if(TARGET qfterm AND TARGET qft_trade)
+    add_test(NAME DesktopUi.AuditDumpReadsSimLedger
+        COMMAND "${CMAKE_COMMAND}"
+            "-DTRADE_EXE=$<TARGET_FILE:qft_trade>"
+            "-DTERM_EXE=$<TARGET_FILE:qfterm>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/check_audit_dump.cmake")
+endif()

@@ -7,6 +7,7 @@
 #include <qft/domain/risk_gate.hpp>
 #include <qft/core/result.hpp>
 #include <qft/storage/order_store.hpp>
+#include <qft/storage/trade_store.hpp>
 
 #include <gtest/gtest.h>
 
@@ -430,6 +431,91 @@ TEST(OrderStore, EventPayloadRoundTripAndCorruption) {
   EXPECT_FALSE(qft::storage::decode_event_payload(truncated).has_value());
   const std::vector<std::uint8_t> unknown{99};
   EXPECT_FALSE(qft::storage::decode_event_payload(unknown).has_value());
+}
+
+// P1 对账表需要方向/开平/数量/限价/创建时间；这些字段以前只在内存 Order 里，
+// 重启后界面只能显示“未记录”。写库必须留下真值，老库留 NULL 也不能伪造。
+TEST(OrderStore, SnapshotKeepsUiFieldsAndLatestDailyReport) {
+  TempDb db;
+  auto opened = OrderStore::open(db.path);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message;
+  OrderStore store = std::move(*opened);
+
+  const Timestamp ts{std::chrono::nanoseconds{1000000000}};
+  Order order = make_order(7001, ClientOrderId{"ui-1"}, InstrumentId{42}, Side::Sell,
+                           Offset::CloseToday, OrderType::Limit, Qty{5},
+                           Price{Decimal::from_raw(3500 * Decimal::kScale)}, ts);
+  order.filled.v = 2;
+  order.status = OrderStatus::PartiallyFilled;
+  order.last_update_ts = ts;
+  const OrderEvent fill{1, order.id, ts,
+                        FillEvent{Qty{2}, Price{Decimal::from_raw(3501 * Decimal::kScale)},
+                                  "trade-ui-1", 1}};
+  auto written = store.write_batch({fill}, {order});
+  ASSERT_TRUE(written.has_value()) << written.error().message;
+
+  auto rows = store.load_order_rows();
+  ASSERT_TRUE(rows.has_value()) << rows.error().message;
+  ASSERT_EQ(rows->size(), 1U);
+  ASSERT_TRUE(rows->front().side.has_value());
+  EXPECT_EQ(*rows->front().side, static_cast<std::int64_t>(Side::Sell));
+  ASSERT_TRUE(rows->front().offset.has_value());
+  EXPECT_EQ(*rows->front().offset, static_cast<std::int64_t>(Offset::CloseToday));
+  ASSERT_TRUE(rows->front().qty.has_value());
+  EXPECT_EQ(*rows->front().qty, 5);
+  ASSERT_TRUE(rows->front().limit_price_raw.has_value());
+  EXPECT_EQ(*rows->front().limit_price_raw, order.price.v.raw());
+  ASSERT_TRUE(rows->front().created_ts_ns.has_value());
+  EXPECT_EQ(*rows->front().created_ts_ns, 1000000000);
+
+  auto latest = store.load_latest_daily_report();
+  ASSERT_TRUE(latest.has_value()) << latest.error().message;
+  EXPECT_FALSE(latest->has_value());
+  auto saved = store.save_daily_report("20261210", "{\"positions\":[]}");
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+  latest = store.load_latest_daily_report();
+  ASSERT_TRUE(latest.has_value()) << latest.error().message;
+  ASSERT_TRUE(latest->has_value());
+  EXPECT_EQ(latest->value().trading_day, "20261210");
+  EXPECT_EQ(latest->value().payload, "{\"positions\":[]}");
+}
+
+TEST(TradeStore, ProjectsFillDeltasByOrderAndMergesRepeatedTradeId) {
+  TempDb db;
+  auto opened = OrderStore::open(db.path);
+  ASSERT_TRUE(opened.has_value()) << opened.error().message;
+  OrderStore store = std::move(*opened);
+
+  const Timestamp ts{std::chrono::nanoseconds{2000000000}};
+  Order order = make_order(7101, ClientOrderId{"trade-1"}, InstrumentId{43}, Side::Buy,
+                           Offset::Open, OrderType::Limit, Qty{9},
+                           Price{Decimal::from_raw(4000 * Decimal::kScale)}, ts);
+  order.status = OrderStatus::Filled;
+  order.filled.v = 6;
+  order.last_update_ts = ts;
+  const auto price = Price{Decimal::from_raw(4001 * Decimal::kScale)};
+  const std::vector<OrderEvent> events{
+      {1, order.id, ts, FillEvent{Qty{2}, price, "t-1", 1}},
+      {2, order.id, ts, FillEvent{Qty{4}, price, "t-1", 1}},  // 同一 TradeID 累计量增长
+      {3, order.id, ts, FillEvent{Qty{4}, price, "t-1", 1}},  // 迟到重复，无新成交
+      {4, order.id, ts, FillEvent{Qty{6}, price, "t-2", 1}},
+      {5, order.id, ts, FillEvent{Qty{5}, price, "t-3", 1}},  // 累计量倒退，拒绝
+  };
+  auto written = store.write_batch(events, {order});
+  ASSERT_TRUE(written.has_value()) << written.error().message;
+
+  auto trades = qft::storage::load_trades(store);
+  ASSERT_TRUE(trades.has_value()) << trades.error().message;
+  ASSERT_EQ(trades->size(), 2U);
+  EXPECT_EQ((*trades)[0].broker_trade_id, "t-1");
+  EXPECT_EQ((*trades)[0].qty, 4);
+  EXPECT_EQ((*trades)[0].cumulative_qty, 4);
+  EXPECT_EQ((*trades)[0].instrument, "43");
+  ASSERT_TRUE((*trades)[0].side.has_value());
+  EXPECT_EQ(*(*trades)[0].side, static_cast<std::int64_t>(Side::Buy));
+  EXPECT_EQ((*trades)[1].broker_trade_id, "t-2");
+  EXPECT_EQ((*trades)[1].qty, 2);
+  EXPECT_EQ((*trades)[1].price_raw, price.v.raw());
 }
 
 // 验收 B 的第二半（B'）：新进程语义——空 OMS、从 SQLite 事件表按 seq 重建、

@@ -45,7 +45,13 @@ CREATE TABLE orders (
   status        INTEGER NOT NULL,
   filled        INTEGER NOT NULL,
   avg_price     INTEGER NOT NULL,
-  updated_ts_ns INTEGER NOT NULL
+  priced_qty    INTEGER NOT NULL DEFAULT 0,
+  updated_ts_ns INTEGER NOT NULL,
+  side          INTEGER,               -- 可空：老库没有，UI 显示“未记录”
+  offset_kind   INTEGER,
+  order_qty     INTEGER,
+  limit_price_raw INTEGER,
+  created_ts_ns INTEGER
 );
 CREATE TABLE order_events (
   event_seq   INTEGER PRIMARY KEY,   -- INSERT OR IGNORE 的幂等键
@@ -61,6 +67,7 @@ CREATE INDEX idx_order_events_ref ON order_events(order_ref, event_seq);
 - `payload` 是 `OrderEventData` 的定长/长度前缀二进制编码，解码失败返回错误，不静默跳过。
 - 恢复：`SELECT * FROM order_events ORDER BY event_seq` → 按 ref 分组 → `replay_events(make_order(...))` → 与 `orders` 快照逐字段比对；任一不符计 `inconsistent_recovery` 并**拒绝启动**，不静默带病运行。
 - 依赖方向：`qft_simtrade` 不引用 SQLite；存储是 simtrade 的消费者，恢复所需的下单请求由调用方提供（测试里来自剧本）。
+- UI 只读投影：`storage/trade_store.hpp` 把 `FillEvent` 按“订单级累计量增长”折成逐笔成交（TradeID 去重，同一 TradeID 的重复回报并回原行），不另开库、不改账；老库缺方向/开平等字段时返回 `nullopt`，界面必须显示「未记录」。恢复比对里新字段只在非空时参与，避免老库一升级就被误判成带病账本。
 
 ## 5. 已知限制：库内异常
 

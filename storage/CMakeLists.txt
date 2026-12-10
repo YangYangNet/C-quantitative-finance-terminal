@@ -4,6 +4,7 @@ add_library(qft_storage STATIC
     src/dataset.cpp
     src/reference_data.cpp
     src/order_store.cpp
+    src/trade_store.cpp
 )
 
 target_include_directories(qft_storage PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

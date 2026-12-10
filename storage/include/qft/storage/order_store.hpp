@@ -10,6 +10,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -36,6 +37,19 @@ struct StoredOrderRow {
   // 已定价成交量也参与恢复比对：重放必须和快照一致，否则重启后会用错误的
   // 定价进度给后到的成交补价。单调量，不从 filled 反推。
   std::int64_t priced_qty{0};
+  std::int64_t updated_ts_ns{0};
+  // UI 对账所需的可选字段：老库没有这些列，读出来是 nullopt，界面必须显示
+  // “未记录”，不能用默认值伪造方向/开平/价格。新库由 write_batch 逐笔写入。
+  std::optional<std::int64_t> side;
+  std::optional<std::int64_t> offset;
+  std::optional<std::int64_t> qty;
+  std::optional<std::int64_t> limit_price_raw;
+  std::optional<std::int64_t> created_ts_ns;
+};
+
+struct StoredDailyReport {
+  std::string trading_day;
+  std::string payload;
   std::int64_t updated_ts_ns{0};
 };
 
@@ -83,6 +97,9 @@ class OrderStore {
   [[nodiscard]] qft::core::Result<void> save_daily_report(std::string_view trading_day,
                                                            std::string_view payload);
   [[nodiscard]] qft::core::Result<std::size_t> daily_report_count() const;
+  // 最近一次写入的日报（按 updated_ts_ns 取最新）。storage 不解析 payload，
+  // 结构由 trade_ctp 定义；UI 用它展示柜台持仓快照与交易日。
+  [[nodiscard]] qft::core::Result<std::optional<StoredDailyReport>> load_latest_daily_report() const;
 
  private:
   struct Impl;

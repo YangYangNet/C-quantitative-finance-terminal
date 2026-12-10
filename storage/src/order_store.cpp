@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -207,6 +208,28 @@ std::string column_text(sqlite3_stmt* stmt, int index) {
   return text == nullptr ? std::string{} : std::string{text};
 }
 
+std::optional<std::int64_t> optional_i64(sqlite3_stmt* stmt, int index) {
+  if (sqlite3_column_type(stmt, index) == SQLITE_NULL) return std::nullopt;
+  return sqlite3_column_int64(stmt, index);
+}
+
+// 老库的 orders 表只有恢复所需字段；UI 对账需要的方向/开平/数量/限价/创建时间
+// 用可空列补上。留 NULL 表示“老库未记录”，不能填 0 假装买入/open 或价格 0。
+Result<void> ensure_order_meta_columns(sqlite3* db) {
+  static constexpr const char* kColumns[] = {"side", "offset_kind", "order_qty",
+                                             "limit_price_raw", "created_ts_ns"};
+  for (const char* name : kColumns) {
+    auto exists = has_order_column(db, name);
+    if (!exists) return exists.error();
+    if (!*exists) {
+      const std::string sql = std::string{"ALTER TABLE orders ADD COLUMN "} + name + " INTEGER;";
+      auto added = exec(db, sql.c_str());
+      if (!added) return added.error();
+    }
+  }
+  return Result<void>::ok();
+}
+
 std::string to_dec_string(std::int64_t ns) { return std::to_string(ns); }
 
 std::string snapshot_problem(OrderId ref, std::string_view field, std::string_view expected,
@@ -370,7 +393,12 @@ CREATE TABLE IF NOT EXISTS orders (
   filled        INTEGER NOT NULL,
   avg_price     INTEGER NOT NULL,
   priced_qty      INTEGER NOT NULL DEFAULT 0,
-  updated_ts_ns INTEGER NOT NULL
+  updated_ts_ns INTEGER NOT NULL,
+  side INTEGER,
+  offset_kind INTEGER,
+  order_qty INTEGER,
+  limit_price_raw INTEGER,
+  created_ts_ns INTEGER
 );
 CREATE TABLE IF NOT EXISTS order_events (
   event_seq   INTEGER PRIMARY KEY,
@@ -385,6 +413,8 @@ CREATE TABLE IF NOT EXISTS daily_reports (trading_day TEXT PRIMARY KEY, payload 
   if (!schema) return Result<OrderStore>::fail(schema.error());
   auto migrated = ensure_priced_qty_column(raw);
   if (!migrated) return Result<OrderStore>::fail(migrated.error());
+  auto meta = ensure_order_meta_columns(raw);
+  if (!meta) return Result<OrderStore>::fail(meta.error());
   return Result<OrderStore>::ok(OrderStore{std::move(impl)});
 }
 
@@ -403,12 +433,15 @@ Result<void> OrderStore::write_batch(const std::vector<OrderEvent>& events,
   }
   auto order_stmt = Statement::prepare(db,
       "INSERT INTO orders(order_ref, client_tag, instrument, status, filled, avg_price, "
-      "priced_qty, updated_ts_ns) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
+      "priced_qty, updated_ts_ns, side, offset_kind, order_qty, limit_price_raw, created_ts_ns) "
+      "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
       "ON CONFLICT(order_ref) DO UPDATE SET "
       "client_tag=excluded.client_tag, instrument=excluded.instrument, status=excluded.status, "
       "filled=excluded.filled, avg_price=excluded.avg_price, "
       "priced_qty=excluded.priced_qty, "
-      "updated_ts_ns=excluded.updated_ts_ns;");
+      "updated_ts_ns=excluded.updated_ts_ns, side=excluded.side, "
+      "offset_kind=excluded.offset_kind, order_qty=excluded.order_qty, "
+      "limit_price_raw=excluded.limit_price_raw, created_ts_ns=excluded.created_ts_ns;");
   if (!order_stmt) {
     (void)exec(db, "ROLLBACK;");
     return order_stmt.error();
@@ -447,14 +480,22 @@ Result<void> OrderStore::write_batch(const std::vector<OrderEvent>& events,
     auto r6 = bind_i64(*order_stmt, 6, order.avg_fill_price.raw());
     auto r7 = bind_i64(*order_stmt, 7, order.priced_qty.v);
     auto r8 = bind_i64(*order_stmt, 8, order.last_update_ts.time_since_epoch().count());
-    if (!r1 || !r2 || !r3 || !r4 || !r5 || !r6 || !r7 || !r8) {
+    auto r9 = bind_i64(*order_stmt, 9, static_cast<std::int64_t>(order.side));
+    auto r10 = bind_i64(*order_stmt, 10, static_cast<std::int64_t>(order.offset));
+    auto r11 = bind_i64(*order_stmt, 11, order.qty.v);
+    auto r12 = bind_i64(*order_stmt, 12, order.price.v.raw());
+    auto r13 = bind_i64(*order_stmt, 13, order.created_ts.time_since_epoch().count());
+    const Result<void>* first_error = nullptr;
+    for (const Result<void>* result : {&r1, &r2, &r3, &r4, &r5, &r6, &r7,
+                                       &r8, &r9, &r10, &r11, &r12, &r13}) {
+      if (!*result) {
+        first_error = result;
+        break;
+      }
+    }
+    if (first_error != nullptr) {
       (void)exec(db, "ROLLBACK;");
-      return !r1 ? r1.error()
-                 : !r2 ? r2.error()
-                       : !r3 ? r3.error()
-                             : !r4 ? r4.error()
-                                   : !r5 ? r5.error()
-                                         : !r6 ? r6.error() : !r7 ? r7.error() : r8.error();
+      return first_error->error();
     }
     auto write = done(*order_stmt);
     if (!write) {
@@ -502,7 +543,8 @@ Result<std::vector<StoredEventRow>> OrderStore::load_event_rows() const {
 Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows() const {
   auto stmt = Statement::prepare(impl_->db,
       "SELECT order_ref, client_tag, instrument, status, filled, avg_price, priced_qty, "
-      "updated_ts_ns FROM orders ORDER BY order_ref;");
+      "updated_ts_ns, side, offset_kind, order_qty, limit_price_raw, created_ts_ns "
+      "FROM orders ORDER BY order_ref;");
   if (!stmt) return Result<std::vector<StoredOrderRow>>::fail(stmt.error());
   std::vector<StoredOrderRow> rows;
   while (true) {
@@ -521,6 +563,11 @@ Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows() const {
     row.avg_price = sqlite3_column_int64(stmt->get(), 5);
     row.priced_qty = sqlite3_column_int64(stmt->get(), 6);
     row.updated_ts_ns = sqlite3_column_int64(stmt->get(), 7);
+    row.side = optional_i64(stmt->get(), 8);
+    row.offset = optional_i64(stmt->get(), 9);
+    row.qty = optional_i64(stmt->get(), 10);
+    row.limit_price_raw = optional_i64(stmt->get(), 11);
+    row.created_ts_ns = optional_i64(stmt->get(), 12);
     rows.push_back(std::move(row));
   }
   return Result<std::vector<StoredOrderRow>>::ok(std::move(rows));
@@ -585,6 +632,25 @@ Result<std::size_t> OrderStore::daily_report_count() const {
                    std::string{"统计日报失败: "} + sqlite3_errmsg(impl_->db)));
   }
   return Result<std::size_t>::ok(static_cast<std::size_t>(sqlite3_column_int64(stmt->get(), 0)));
+}
+
+Result<std::optional<StoredDailyReport>> OrderStore::load_latest_daily_report() const {
+  auto stmt = Statement::prepare(
+      impl_->db,
+      "SELECT trading_day, payload, updated_ts_ns FROM daily_reports "
+      "ORDER BY updated_ts_ns DESC, trading_day DESC LIMIT 1;");
+  if (!stmt) return Result<std::optional<StoredDailyReport>>::fail(stmt.error());
+  const int rc = sqlite3_step(stmt->get());
+  if (rc == SQLITE_DONE) return Result<std::optional<StoredDailyReport>>::ok(std::nullopt);
+  if (rc != SQLITE_ROW) {
+    return Result<std::optional<StoredDailyReport>>::fail(make_error(
+        Status::internal_error, std::string{"读取日报失败: "} + sqlite3_errmsg(impl_->db)));
+  }
+  StoredDailyReport report;
+  report.trading_day = column_text(stmt->get(), 0);
+  report.payload = column_text(stmt->get(), 1);
+  report.updated_ts_ns = sqlite3_column_int64(stmt->get(), 2);
+  return Result<std::optional<StoredDailyReport>>::ok(std::move(report));
 }
 
 Result<RecoveryResult> recover_orders(const OrderStore& store, const SeedFactory& seed) {
@@ -657,6 +723,20 @@ Result<RecoveryResult> recover_orders(const OrderStore& store, const SeedFactory
     if (updated_ns != row.updated_ts_ns) {
       report(ref, "updated_ts_ns", std::to_string(row.updated_ts_ns), std::to_string(updated_ns));
     }
+    // 新增的 UI 字段在老库里是 NULL，跳过比对；新库写了就必须逐字段一致。
+    auto check_meta = [&report, ref, &row](const char* field,
+                                           const std::optional<std::int64_t>& stored,
+                                           std::int64_t restored_value) {
+      if (stored.has_value() && *stored != restored_value) {
+        report(ref, field, std::to_string(*stored), std::to_string(restored_value));
+      }
+    };
+    check_meta("side", row.side, static_cast<std::int64_t>(restored.side));
+    check_meta("offset", row.offset, static_cast<std::int64_t>(restored.offset));
+    check_meta("qty", row.qty, restored.qty.v);
+    check_meta("limit_price_raw", row.limit_price_raw, restored.price.v.raw());
+    check_meta("created_ts_ns", row.created_ts_ns,
+               restored.created_ts.time_since_epoch().count());
   }
   // 反向也要查：事件表多出的订单会凭空回放出一张账本，若快照缺行且无人报错，
   // 等于审计表少写一行也照常启动，后续对账失去参照。
