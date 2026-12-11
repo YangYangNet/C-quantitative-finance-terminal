@@ -61,6 +61,11 @@ CREATE TABLE order_events (
   ts_ns       INTEGER NOT NULL
 );
 CREATE INDEX idx_order_events_ref ON order_events(order_ref, event_seq);
+CREATE TABLE IF NOT EXISTS instrument_refs (
+  instrument_id INTEGER PRIMARY KEY,
+  symbol        TEXT NOT NULL,
+  exchange      TEXT NOT NULL DEFAULT ''
+);
 ```
 
 - 写入：每 tick 攒一批、单事务提交；WAL + `synchronous=NORMAL`；`event_seq` 冲突直接忽略，所以同一批事件写两次行数不变。
@@ -68,6 +73,8 @@ CREATE INDEX idx_order_events_ref ON order_events(order_ref, event_seq);
 - 恢复：`SELECT * FROM order_events ORDER BY event_seq` → 按 ref 分组 → `replay_events(make_order(...))` → 与 `orders` 快照逐字段比对；任一不符计 `inconsistent_recovery` 并**拒绝启动**，不静默带病运行。
 - 依赖方向：`qft_simtrade` 不引用 SQLite；存储是 simtrade 的消费者，恢复所需的下单请求由调用方提供（测试里来自剧本）。
 - UI 只读投影：`storage/trade_store.hpp` 把 `FillEvent` 按“订单级累计量增长”折成逐笔成交（TradeID 去重，同一 TradeID 的重复回报并回原行），不另开库、不改账；老库缺方向/开平等字段时返回 `nullopt`，界面必须显示「未记录」。恢复比对里新字段只在非空时参与，避免老库一升级就被误判成带病账本。
+- 合约代码：`qft-trade` 在写入侧登记 `instrument_refs`（sim 夹具用可读代码，CTP 用 `--instrument` 真值）；`orders.instrument` 仍是内部 id，供恢复比对使用。界面只读 `instrument_refs`，没登记时显示 `#<id>`，不把数字当代码。
+- 消费者必须走 `OrderStore::open_read_only()`：不建表、不开 WAL、不迁移，配合 SQL 层 `ORDER BY ... DESC LIMIT` 与 `MAX(event_seq)` 水位，避免 UI 每秒抢写锁或全表扫描。老库缺列时由消费者显式迁移一次，之后仍走只读路径。
 
 ## 5. 已知限制：库内异常
 

@@ -45,6 +45,9 @@ struct StoredOrderRow {
   std::optional<std::int64_t> qty;
   std::optional<std::int64_t> limit_price_raw;
   std::optional<std::int64_t> created_ts_ns;
+  // instrument_refs 里登记的可读合约代码；老库或没登记时为 nullopt，
+  // 界面显示 #<id>，不把内部数字 id 当成合约代码。
+  std::optional<std::string> instrument_symbol;
 };
 
 struct StoredDailyReport {
@@ -78,15 +81,32 @@ class OrderStore {
 
   // 打开（不存在则创建）数据库、建表并启用 WAL + synchronous=NORMAL。
   [[nodiscard]] static qft::core::Result<OrderStore> open(const std::filesystem::path& path);
+  // 严格只读：不建表、不开 WAL、不迁移。用于 UI/自检等消费者，避免每秒
+  // 对 qft-trade 的写连接抢锁。老库缺列时这里会失败，调用方先迁移再用。
+  [[nodiscard]] static qft::core::Result<OrderStore> open_read_only(
+      const std::filesystem::path& path);
 
   // 一批事件 + 订单快照在单个事务里提交；event_seq 冲突 INSERT OR IGNORE。
   [[nodiscard]] qft::core::Result<void> write_batch(const std::vector<OrderEvent>& events,
                                                     const std::vector<Order>& orders);
 
   // 原始行（含 payload），供幂等/行数断言；事件按 event_seq 升序。
-  [[nodiscard]] qft::core::Result<std::vector<StoredEventRow>> load_event_rows() const;
-  [[nodiscard]] qft::core::Result<std::vector<StoredOrderRow>> load_order_rows() const;
+  // limit=0 表示全量；>0 时 SQL 层先 LIMIT 再取，避免上万事件先全读进内存。
+  [[nodiscard]] qft::core::Result<std::vector<StoredEventRow>> load_event_rows(
+      std::size_t limit = 0, std::string_view event_type = {}) const;
+  // 取 order_ref 在 before_seq 之前最后一条指定类型事件，作为增量投影的基线。
+  [[nodiscard]] qft::core::Result<std::optional<StoredEventRow>> load_event_row_before(
+      OrderId order_ref, qft::domain::EventSeq before_seq, std::string_view event_type) const;
+  [[nodiscard]] qft::core::Result<std::vector<StoredOrderRow>> load_order_rows(
+      std::size_t limit = 0) const;
   [[nodiscard]] qft::core::Result<std::size_t> event_count() const;
+  [[nodiscard]] qft::core::Result<qft::domain::EventSeq> max_event_seq() const;
+
+  // 内部 InstrumentId -> 交易所合约代码。写入侧（qft-trade）在启动时登记一次；
+  // 审计表是给人看的，不能把数字 id 直接当合约代码展示。
+  [[nodiscard]] qft::core::Result<void> save_instrument_ref(qft::domain::InstrumentId instrument_id,
+                                                             std::string_view symbol,
+                                                             std::string_view exchange);
 
   // 解码后的事件，按 event_seq 升序；解码失败直接返回错误。
   [[nodiscard]] qft::core::Result<std::vector<OrderEvent>> load_events() const;

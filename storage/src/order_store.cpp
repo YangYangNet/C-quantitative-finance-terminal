@@ -213,8 +213,25 @@ std::optional<std::int64_t> optional_i64(sqlite3_stmt* stmt, int index) {
   return sqlite3_column_int64(stmt, index);
 }
 
+std::optional<std::string> optional_text(sqlite3_stmt* stmt, int index) {
+  if (sqlite3_column_type(stmt, index) == SQLITE_NULL) return std::nullopt;
+  return column_text(stmt, index);
+}
+
 // 老库的 orders 表只有恢复所需字段；UI 对账需要的方向/开平/数量/限价/创建时间
 // 用可空列补上。留 NULL 表示“老库未记录”，不能填 0 假装买入/open 或价格 0。
+Result<StoredEventRow> read_event_row(sqlite3_stmt* stmt) {
+  StoredEventRow row;
+  row.event_seq = sqlite3_column_int64(stmt, 0);
+  row.order_ref = sqlite3_column_int64(stmt, 1);
+  row.event_type = column_text(stmt, 2);
+  const auto* blob = static_cast<const std::uint8_t*>(sqlite3_column_blob(stmt, 3));
+  const int bytes = sqlite3_column_bytes(stmt, 3);
+  if (blob != nullptr && bytes > 0) row.payload.assign(blob, blob + bytes);
+  row.ts_ns = sqlite3_column_int64(stmt, 4);
+  return Result<StoredEventRow>::ok(std::move(row));
+}
+
 Result<void> ensure_order_meta_columns(sqlite3* db) {
   static constexpr const char* kColumns[] = {"side", "offset_kind", "order_qty",
                                              "limit_price_raw", "created_ts_ns"};
@@ -408,6 +425,11 @@ CREATE TABLE IF NOT EXISTS order_events (
   ts_ns       INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_order_events_ref ON order_events(order_ref, event_seq);
+CREATE TABLE IF NOT EXISTS instrument_refs (
+  instrument_id INTEGER PRIMARY KEY,
+  symbol        TEXT NOT NULL,
+  exchange      TEXT NOT NULL DEFAULT ''
+);
 CREATE TABLE IF NOT EXISTS daily_reports (trading_day TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_ts_ns INTEGER NOT NULL);
 )SQL");
   if (!schema) return Result<OrderStore>::fail(schema.error());
@@ -416,6 +438,21 @@ CREATE TABLE IF NOT EXISTS daily_reports (trading_day TEXT PRIMARY KEY, payload 
   auto meta = ensure_order_meta_columns(raw);
   if (!meta) return Result<OrderStore>::fail(meta.error());
   return Result<OrderStore>::ok(OrderStore{std::move(impl)});
+}
+
+Result<OrderStore> OrderStore::open_read_only(const std::filesystem::path& path) {
+  sqlite3* raw = nullptr;
+  const auto u8_path = path.u8string();
+  const std::string utf8_path{reinterpret_cast<const char*>(u8_path.data()), u8_path.size()};
+  const int rc = sqlite3_open_v2(utf8_path.c_str(), &raw, SQLITE_OPEN_READONLY, nullptr);
+  if (rc != SQLITE_OK) {
+    const std::string message = raw != nullptr ? sqlite3_errmsg(raw) : "无法分配只读连接";
+    if (raw != nullptr) sqlite3_close(raw);
+    return Result<OrderStore>::fail(
+        make_error(Status::internal_error, "只读打开订单库失败: " + message));
+  }
+  // 不执行 PRAGMA journal_mode / CREATE TABLE：那两句会抢写锁，UI 只读不该碰。
+  return Result<OrderStore>::ok(OrderStore{std::unique_ptr<Impl>{new Impl{raw}}});
 }
 
 Result<void> OrderStore::write_batch(const std::vector<OrderEvent>& events,
@@ -514,11 +551,24 @@ Result<void> OrderStore::write_batch(const std::vector<OrderEvent>& events,
   return Result<void>::ok();
 }
 
-Result<std::vector<StoredEventRow>> OrderStore::load_event_rows() const {
-  auto stmt = Statement::prepare(impl_->db,
-      "SELECT event_seq, order_ref, event_type, payload, ts_ns "
-      "FROM order_events ORDER BY event_seq;");
+Result<std::vector<StoredEventRow>> OrderStore::load_event_rows(std::size_t limit,
+                                                                std::string_view event_type) const {
+  std::string sql = "SELECT event_seq, order_ref, event_type, payload, ts_ns FROM order_events";
+  if (!event_type.empty()) sql += " WHERE event_type=?";
+  // 全量路径必须保持 ASC（恢复依赖）；带 limit 的 UI 路径先 DESC LIMIT，
+  // 再由调用方反转，避免把上万条事件先读进内存再截断。
+  sql += limit > 0 ? " ORDER BY event_seq DESC LIMIT ?;" : " ORDER BY event_seq;";
+  auto stmt = Statement::prepare(impl_->db, sql.c_str());
   if (!stmt) return Result<std::vector<StoredEventRow>>::fail(stmt.error());
+  int bound = 1;
+  if (!event_type.empty()) {
+    auto typed = bind_text(*stmt, bound++, event_type);
+    if (!typed) return Result<std::vector<StoredEventRow>>::fail(typed.error());
+  }
+  if (limit > 0) {
+    auto sized = bind_i64(*stmt, bound, static_cast<std::int64_t>(limit));
+    if (!sized) return Result<std::vector<StoredEventRow>>::fail(sized.error());
+  }
   std::vector<StoredEventRow> rows;
   while (true) {
     const int rc = sqlite3_step(stmt->get());
@@ -527,25 +577,52 @@ Result<std::vector<StoredEventRow>> OrderStore::load_event_rows() const {
       return Result<std::vector<StoredEventRow>>::fail(make_error(
           Status::internal_error, std::string{"读取事件表失败: "} + sqlite3_errmsg(impl_->db)));
     }
-    StoredEventRow row;
-    row.event_seq = sqlite3_column_int64(stmt->get(), 0);
-    row.order_ref = sqlite3_column_int64(stmt->get(), 1);
-    row.event_type = column_text(stmt->get(), 2);
-    const auto* blob = static_cast<const std::uint8_t*>(sqlite3_column_blob(stmt->get(), 3));
-    const int bytes = sqlite3_column_bytes(stmt->get(), 3);
-    if (blob != nullptr && bytes > 0) row.payload.assign(blob, blob + bytes);
-    row.ts_ns = sqlite3_column_int64(stmt->get(), 4);
-    rows.push_back(std::move(row));
+    auto row = read_event_row(stmt->get());
+    if (!row) return Result<std::vector<StoredEventRow>>::fail(row.error());
+    rows.push_back(std::move(*row));
   }
+  if (limit > 0) std::reverse(rows.begin(), rows.end());
   return Result<std::vector<StoredEventRow>>::ok(std::move(rows));
 }
 
-Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows() const {
-  auto stmt = Statement::prepare(impl_->db,
-      "SELECT order_ref, client_tag, instrument, status, filled, avg_price, priced_qty, "
-      "updated_ts_ns, side, offset_kind, order_qty, limit_price_raw, created_ts_ns "
-      "FROM orders ORDER BY order_ref;");
+Result<std::optional<StoredEventRow>> OrderStore::load_event_row_before(
+    OrderId order_ref, qft::domain::EventSeq before_seq, std::string_view event_type) const {
+  auto stmt = Statement::prepare(
+      impl_->db,
+      "SELECT event_seq, order_ref, event_type, payload, ts_ns FROM order_events "
+      "WHERE order_ref=? AND event_seq<? AND event_type=? ORDER BY event_seq DESC LIMIT 1;");
+  if (!stmt) return Result<std::optional<StoredEventRow>>::fail(stmt.error());
+  auto r1 = bind_i64(*stmt, 1, static_cast<std::int64_t>(order_ref));
+  auto r2 = bind_i64(*stmt, 2, static_cast<std::int64_t>(before_seq));
+  auto r3 = bind_text(*stmt, 3, event_type);
+  if (!r1) return Result<std::optional<StoredEventRow>>::fail(r1.error());
+  if (!r2) return Result<std::optional<StoredEventRow>>::fail(r2.error());
+  if (!r3) return Result<std::optional<StoredEventRow>>::fail(r3.error());
+  const int rc = sqlite3_step(stmt->get());
+  if (rc == SQLITE_DONE) return Result<std::optional<StoredEventRow>>::ok(std::nullopt);
+  if (rc != SQLITE_ROW) {
+    return Result<std::optional<StoredEventRow>>::fail(make_error(
+        Status::internal_error, std::string{"读取事件基线失败: "} + sqlite3_errmsg(impl_->db)));
+  }
+  auto row = read_event_row(stmt->get());
+  if (!row) return Result<std::optional<StoredEventRow>>::fail(row.error());
+  return Result<std::optional<StoredEventRow>>::ok(std::move(*row));
+}
+
+Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows(std::size_t limit) const {
+  std::string sql =
+      "SELECT o.order_ref, o.client_tag, o.instrument, o.status, o.filled, o.avg_price, "
+      "o.priced_qty, o.updated_ts_ns, o.side, o.offset_kind, o.order_qty, o.limit_price_raw, "
+      "o.created_ts_ns, r.symbol "
+      "FROM orders o LEFT JOIN instrument_refs r "
+      "ON r.instrument_id = CAST(o.instrument AS INTEGER) ";
+  sql += limit > 0 ? "ORDER BY o.updated_ts_ns DESC LIMIT ?;" : "ORDER BY o.order_ref;";
+  auto stmt = Statement::prepare(impl_->db, sql.c_str());
   if (!stmt) return Result<std::vector<StoredOrderRow>>::fail(stmt.error());
+  if (limit > 0) {
+    auto sized = bind_i64(*stmt, 1, static_cast<std::int64_t>(limit));
+    if (!sized) return Result<std::vector<StoredOrderRow>>::fail(sized.error());
+  }
   std::vector<StoredOrderRow> rows;
   while (true) {
     const int rc = sqlite3_step(stmt->get());
@@ -568,6 +645,7 @@ Result<std::vector<StoredOrderRow>> OrderStore::load_order_rows() const {
     row.qty = optional_i64(stmt->get(), 10);
     row.limit_price_raw = optional_i64(stmt->get(), 11);
     row.created_ts_ns = optional_i64(stmt->get(), 12);
+    row.instrument_symbol = optional_text(stmt->get(), 13);
     rows.push_back(std::move(row));
   }
   return Result<std::vector<StoredOrderRow>>::ok(std::move(rows));
@@ -581,6 +659,35 @@ Result<std::size_t> OrderStore::event_count() const {
         make_error(Status::internal_error, std::string{"统计事件失败: "} + sqlite3_errmsg(impl_->db)));
   }
   return Result<std::size_t>::ok(static_cast<std::size_t>(sqlite3_column_int64(stmt->get(), 0)));
+}
+
+Result<qft::domain::EventSeq> OrderStore::max_event_seq() const {
+  auto stmt = Statement::prepare(impl_->db, "SELECT COALESCE(MAX(event_seq), 0) FROM order_events;");
+  if (!stmt) return Result<qft::domain::EventSeq>::fail(stmt.error());
+  if (sqlite3_step(stmt->get()) != SQLITE_ROW) {
+    return Result<qft::domain::EventSeq>::fail(make_error(
+        Status::internal_error, std::string{"统计事件水位失败: "} + sqlite3_errmsg(impl_->db)));
+  }
+  return Result<qft::domain::EventSeq>::ok(
+      static_cast<qft::domain::EventSeq>(sqlite3_column_int64(stmt->get(), 0)));
+}
+
+Result<void> OrderStore::save_instrument_ref(qft::domain::InstrumentId instrument_id,
+                                             std::string_view symbol,
+                                             std::string_view exchange) {
+  auto stmt = Statement::prepare(
+      impl_->db,
+      "INSERT INTO instrument_refs(instrument_id, symbol, exchange) VALUES (?, ?, ?) "
+      "ON CONFLICT(instrument_id) DO UPDATE SET symbol=excluded.symbol, "
+      "exchange=excluded.exchange;");
+  if (!stmt) return stmt.error();
+  auto r1 = bind_i64(*stmt, 1, static_cast<std::int64_t>(instrument_id));
+  auto r2 = bind_text(*stmt, 2, symbol);
+  auto r3 = bind_text(*stmt, 3, exchange);
+  if (!r1) return r1.error();
+  if (!r2) return r2.error();
+  if (!r3) return r3.error();
+  return done(*stmt);
 }
 
 Result<std::vector<OrderEvent>> OrderStore::load_events() const {

@@ -138,6 +138,17 @@ bool required_price(int argc, char** argv, std::int64_t& raw) {
   return required_fixed_point_price(argc, argv, "--price", raw);
 }
 
+// sim 剧本里的 InstrumentId 是夹具编号，不是合约代码。审计表要给人看，
+// 启动时必须把 id -> 可读代码登记进 instrument_refs；实盘用 --instrument 真值。
+struct DemoInstrumentRef {
+  qft::domain::InstrumentId id;
+  const char* symbol;
+  const char* exchange;
+};
+
+constexpr DemoInstrumentRef kDemoInstrumentRefs[]{
+    {1, "rb2610", "SHFE"}, {2, "IF2610", "CFFEX"}, {3, "cu2610", "SHFE"}};
+
 Scenario demo_scenario() {
   Scenario scenario;
   scenario.seed = 20261207;
@@ -183,6 +194,13 @@ int run_sim(const std::filesystem::path& db_path) {
     return 2;
   }
   OrderStore store = std::move(*opened);
+  for (const DemoInstrumentRef& ref : kDemoInstrumentRefs) {
+    auto saved_ref = store.save_instrument_ref(ref.id, ref.symbol, ref.exchange);
+    if (!saved_ref) {
+      std::cerr << "登记合约代码失败: " << saved_ref.error().message << "\n";
+      return 2;
+    }
+  }
   const Scenario scenario = demo_scenario();
   const auto catalog = requests_by_tag(scenario);
 
@@ -656,6 +674,11 @@ int run_ctp(int argc, char** argv, const std::filesystem::path& db_path) {
       qft::domain::Side::Buy, qft::domain::Offset::Open, qft::domain::OrderType::Limit,
       qft::domain::Qty{qty}, qft::domain::Price{qft::domain::Decimal::from_raw(price_raw)},
       demo_ts());  // 种子时间必须跨重启稳定，否则回放与快照的 updated_ts 不符
+  auto saved_ref = store.save_instrument_ref(seed.instrument, instrument, exchange);
+  if (!saved_ref) {
+    std::cerr << "登记合约代码失败: " << saved_ref.error().message << "\n";
+    return 2;
+  }
   const auto seed_factory = [&seed, &client_tag, &instrument](OrderId id, std::string_view tag,
                                                               std::string_view ins)
       -> qft::core::Result<Order> {

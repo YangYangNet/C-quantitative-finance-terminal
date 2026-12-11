@@ -453,6 +453,8 @@ TEST(OrderStore, SnapshotKeepsUiFieldsAndLatestDailyReport) {
                                   "trade-ui-1", 1}};
   auto written = store.write_batch({fill}, {order});
   ASSERT_TRUE(written.has_value()) << written.error().message;
+  auto ref_saved = store.save_instrument_ref(order.instrument, "rb2610", "SHFE");
+  ASSERT_TRUE(ref_saved.has_value()) << ref_saved.error().message;
 
   auto rows = store.load_order_rows();
   ASSERT_TRUE(rows.has_value()) << rows.error().message;
@@ -467,6 +469,8 @@ TEST(OrderStore, SnapshotKeepsUiFieldsAndLatestDailyReport) {
   EXPECT_EQ(*rows->front().limit_price_raw, order.price.v.raw());
   ASSERT_TRUE(rows->front().created_ts_ns.has_value());
   EXPECT_EQ(*rows->front().created_ts_ns, 1000000000);
+  ASSERT_TRUE(rows->front().instrument_symbol.has_value());
+  EXPECT_EQ(*rows->front().instrument_symbol, "rb2610");
 
   auto latest = store.load_latest_daily_report();
   ASSERT_TRUE(latest.has_value()) << latest.error().message;
@@ -516,6 +520,22 @@ TEST(TradeStore, ProjectsFillDeltasByOrderAndMergesRepeatedTradeId) {
   EXPECT_EQ((*trades)[1].broker_trade_id, "t-2");
   EXPECT_EQ((*trades)[1].qty, 2);
   EXPECT_EQ((*trades)[1].price_raw, price.v.raw());
+
+  // 窗口查询必须用窗口前的累计量做基线，否则第一笔可见成交的手数会翻倍。
+  auto recent = qft::storage::load_recent_trades(store, 2);
+  ASSERT_TRUE(recent.has_value()) << recent.error().message;
+  ASSERT_EQ(recent->size(), 1U);
+  EXPECT_EQ(recent->front().broker_trade_id, "t-2");
+  EXPECT_EQ(recent->front().qty, 2);
+}
+
+TEST(OrderStore, ReadOnlyOpenNeverCreatesDatabase) {
+  TempDb db;
+  std::error_code ec;
+  EXPECT_FALSE(std::filesystem::exists(db.path, ec));
+  auto opened = OrderStore::open_read_only(db.path);
+  EXPECT_FALSE(opened.has_value());
+  EXPECT_FALSE(std::filesystem::exists(db.path, ec)) << "只读打开竟然创建了数据库文件";
 }
 
 // 验收 B 的第二半（B'）：新进程语义——空 OMS、从 SQLite 事件表按 seq 重建、
