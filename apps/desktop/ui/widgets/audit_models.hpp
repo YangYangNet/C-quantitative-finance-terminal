@@ -30,6 +30,7 @@ struct OrderViewRow {
     QString time;
     QString instrument;
     QString side;
+    AuditTone side_tone{AuditTone::Normal};
     QString offset;
     QString price;
     QString qty;
@@ -45,6 +46,7 @@ struct TradeViewRow {
     QString time;
     QString instrument;
     QString side;
+    AuditTone side_tone{AuditTone::Normal};
     QString offset;
     QString price;
     QString qty;
@@ -67,6 +69,12 @@ struct LogViewRow {
     AuditTone tone{AuditTone::Muted};
 };
 
+// 增量水位：事件 seq 单调，日报按 updated_ts_ns 覆盖写，两侧都要看。
+struct AuditWatermark {
+    qft::domain::EventSeq event_seq{0};
+    std::int64_t report_updated_ts_ns{0};
+};
+
 struct AuditSnapshot {
     std::vector<OrderViewRow> orders;
     std::vector<TradeViewRow> trades;
@@ -74,11 +82,28 @@ struct AuditSnapshot {
     std::vector<LogViewRow> events;
     QString trading_day;
     QString warning;  // 数据源异常：界面必须显示，不得伪装成“空数据”
+    std::int64_t report_updated_ts_ns{0};  // 日报水位（覆盖写，不带 event_seq）
+};
+
+struct AuditLoadResult {
+    AuditSnapshot snapshot;
+    AuditWatermark watermark;
+    bool changed{false};
 };
 
 // 只读加载审计库。文件不存在时返回空快照 + warning，不新建数据库、不编造数据。
 // 每张表只保留最近 1000 行（§9.4 的全量模型上限）。
 [[nodiscard]] AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db);
+
+// 增量刷新签名：orders/trades 是按时间倒序返回的，必须取 front()；
+// events 是按 seq 升序返回的，取 back()。取反会用最旧一行当水位，
+// “行数不变但状态变了”将永远刷不出来。
+[[nodiscard]] QString auditSnapshotSignature(const AuditSnapshot& snapshot);
+
+// 增量入口：先用只读连接查 MAX(event_seq) 与日报时间，水位没动就不做快照，
+// 供后台线程每秒调用；有变化才重新构造四张表的数据。
+[[nodiscard]] AuditLoadResult loadAuditSnapshotIfChanged(
+    const std::filesystem::path& audit_db, const AuditWatermark& watermark);
 
 class TableModelBase : public QAbstractTableModel {
     Q_OBJECT

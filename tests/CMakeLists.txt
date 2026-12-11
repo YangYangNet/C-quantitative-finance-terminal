@@ -483,6 +483,21 @@ if(WIN32 AND TARGET duckdb)
 endif()
 qft_gtest_discover(qft_storage_tests)
 
+# 桌面只读投影的纯逻辑判据：中文状态/合约代码/方向色/刷新签名。
+if(TARGET qfterm)
+    add_executable(qft_audit_models_tests
+        test_audit_models.cpp
+        "${CMAKE_SOURCE_DIR}/apps/desktop/ui/widgets/audit_models.cpp"
+    )
+    set_target_properties(qft_audit_models_tests PROPERTIES AUTOMOC ON)
+    target_include_directories(qft_audit_models_tests PRIVATE "${CMAKE_SOURCE_DIR}/apps/desktop")
+    target_link_libraries(qft_audit_models_tests PRIVATE qft_storage qft_domain Qt6::Widgets
+                          GTest::gtest GTest::gtest_main)
+    include("${CMAKE_SOURCE_DIR}/cmake/qft_deploy.cmake")
+    qft_deploy_qt_runtime(qft_audit_models_tests Widgets Gui Core)
+    qft_gtest_discover(qft_audit_models_tests)
+endif()
+
 # P1 桌面底表：真写一本 sim 审计库，再让 qfterm 的只读投影读它。
 # 只依赖两个 exe 的 CLI，不需要 GUI 交互，release/release-ctp 两条链都能跑。
 if(TARGET qfterm AND TARGET qft_trade)

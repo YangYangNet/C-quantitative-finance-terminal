@@ -61,6 +61,15 @@ namespace {
 using BarsResult = qft::core::Result<std::vector<qft::storage::BarRow>>;
 using SharedBarsResult = std::shared_ptr<BarsResult>;
 
+using SharedAuditLoad = std::shared_ptr<qft::ui::AuditLoadResult>;
+
+SharedAuditLoad fetch_audit(const std::filesystem::path& audit_db,
+                            const qft::ui::AuditWatermark& watermark) {
+    auto result = std::make_shared<qft::ui::AuditLoadResult>();
+    *result = qft::ui::loadAuditSnapshotIfChanged(audit_db, watermark);
+    return result;
+}
+
 // 派生周期按这个顺序排在下拉框前面，数据湖里实际不存在的不列。
 const std::vector<QString> kPreferredTimeframes{"1m", "5m", "15m", "30m", "1h", "4h", "1d"};
 
@@ -176,8 +185,9 @@ class MainWindow : public QMainWindow {
     // 审计库只读接入：qft-trade 写 SQLite，qfterm 每秒重读一次快照。
     // 文件还没生成时不创建空库，底部表格保持明确空态。
     audit_db_ = audit_db.empty() ? std::filesystem::path{"data/orders.db"} : audit_db;
-    refresh_audit();
-    connect(&audit_timer_, &QTimer::timeout, this, &MainWindow::refresh_audit);
+    audit_watcher_ = new QFutureWatcher<SharedAuditLoad>(this);
+    launch_audit_refresh();
+    connect(&audit_timer_, &QTimer::timeout, this, &MainWindow::launch_audit_refresh);
     audit_timer_.start(1000);
 
     // 自绘状态栏替代原生 QStatusBar：原生控件会带 sunken 边框与默认高度。
@@ -420,6 +430,11 @@ class MainWindow : public QMainWindow {
     settings_->setValue(QStringLiteral("view/symbol"), symbol_);
     settings_->setValue(QStringLiteral("view/timeframe"), timeframe_);
     settings_->sync();
+    if (audit_watcher_ != nullptr) {
+      QObject::disconnect(audit_watcher_, nullptr, this, nullptr);
+      audit_timer_.stop();
+      audit_watcher_->cancel();
+    }
     if (bridge_) bridge_->stop();  // 停端口 + 排空队列 + 吐末根，避免实时数据丢在内存里
     QMainWindow::closeEvent(event);
   }
@@ -491,27 +506,25 @@ class MainWindow : public QMainWindow {
     return it == instruments_.end() ? QString() : it->second.name;
   }
 
-  void refresh_audit() {
-    const auto snapshot = qft::ui::loadAuditSnapshot(audit_db_);
-    QString signature = QStringLiteral("%1/%2/%3/%4|%5")
-                            .arg(static_cast<qulonglong>(snapshot.orders.size()))
-                            .arg(static_cast<qulonglong>(snapshot.trades.size()))
-                            .arg(static_cast<qulonglong>(snapshot.positions.size()))
-                            .arg(static_cast<qulonglong>(snapshot.events.size()))
-                            .arg(snapshot.warning);
-    if (!snapshot.orders.empty()) {
-      signature += QStringLiteral("|o%1").arg(snapshot.orders.back().ts_ns);
-    }
-    if (!snapshot.trades.empty()) {
-      signature += QStringLiteral("|t%1").arg(snapshot.trades.back().ts_ns);
-    }
-    if (!snapshot.events.empty()) {
-      signature += QStringLiteral("|e%1").arg(snapshot.events.back().seq);
-    }
-    signature += QLatin1Char('|') + snapshot.trading_day;
+  // SQLite 只读查询在线程池里跑；UI 线程只收结果并换 model，不再每秒阻塞。
+  void launch_audit_refresh() {
+    if (audit_watcher_ == nullptr || audit_watcher_->isRunning()) return;
+    QObject::disconnect(audit_watcher_, nullptr, this, nullptr);
+    connect(audit_watcher_, &QFutureWatcher<SharedAuditLoad>::finished, this,
+            &MainWindow::on_audit_finished);
+    audit_watcher_->setFuture(
+        QtConcurrent::run(fetch_audit, audit_db_, audit_watermark_));
+  }
+
+  void on_audit_finished() {
+    if (audit_watcher_ == nullptr || audit_watcher_->future().isCanceled()) return;
+    const auto result = audit_watcher_->future().result();
+    if (!result || !result->changed) return;
+    const QString signature = qft::ui::auditSnapshotSignature(result->snapshot);
     if (signature == last_audit_signature_) return;
     last_audit_signature_ = signature;
-    bottom_dock_->setAuditSnapshot(snapshot);
+    audit_watermark_ = result->watermark;
+    bottom_dock_->setAuditSnapshot(result->snapshot);
   }
 
   [[nodiscard]] QuerySpec make_query(qft::storage::TimestampNs before_ns) const {
@@ -747,6 +760,8 @@ class MainWindow : public QMainWindow {
   QTimer audit_timer_;
   std::filesystem::path audit_db_;
   QString last_audit_signature_;
+  qft::ui::AuditWatermark audit_watermark_;
+  QFutureWatcher<SharedAuditLoad>* audit_watcher_ = nullptr;
   LiveFeedBridge* bridge_ = nullptr;  // QObject 子对象，由 Qt 析构
   std::deque<std::int64_t> latencies_;
   QElapsedTimer msgs_timer_;
@@ -794,7 +809,16 @@ int main(int argc, char* argv[]) {
   live.enabled = has_flag("--live") && !bench_mode;
   live.symbol = QString::fromStdString(option_value("--live-symbol", "BTCUSDT"));
   live.ws_base = option_value("--ws-base", "");
-  const std::filesystem::path audit_db{option_value("--audit-db", "data/orders.db")};
+  // 配置必须先加载：审计库默认与 Bars 共用 data_dir，不能依赖进程 cwd。
+  const auto config_result = qft::core::load_config("config/config.toml");
+  const qft::core::Config defaults{};
+  const auto& config = config_result ? config_result.value() : defaults;
+  qft::core::init_log(config.logging.dir, config.logging.level);
+  qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
+  const std::filesystem::path data_root{config.general.data_dir};
+  const std::string audit_option = option_value("--audit-db", "");
+  const std::filesystem::path audit_db =
+      audit_option.empty() ? (data_root / "orders.db") : std::filesystem::path{audit_option};
 
   // 机器自检：不打开窗口，直接把只读投影打到 stdout。M6 联调时可以用它
   // 确认界面读到的是 qft-trade 刚写的那本账，而不是空表或合成数据。
@@ -831,13 +855,7 @@ int main(int argc, char* argv[]) {
     return 0;
   }
 
-  const auto config_result = qft::core::load_config("config/config.toml");
-  const qft::core::Config defaults{};
-  const auto& config = config_result ? config_result.value() : defaults;
-  qft::core::init_log(config.logging.dir, config.logging.level);
-  qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
-
-  MainWindow window{std::filesystem::path{config.general.data_dir}, bench_mode, bench_lod,
+  MainWindow window{data_root, bench_mode, bench_lod,
                      bench_cycle, bench_paging, live, theme, audit_db};
   if (bench_mode && option_value("--symbol", "").size() > 0) {
     window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));

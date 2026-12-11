@@ -40,9 +40,7 @@ QString fixed8(std::int64_t raw, int decimals = 2) {
 
 QString format_time(std::int64_t ns) {
     const qint64 seconds = static_cast<qint64>(ns / 1000000000LL);
-    const int millis = static_cast<int>((ns % 1000000000LL) / 1000000LL);
-    return QDateTime::fromSecsSinceEpoch(seconds).toString(QStringLiteral("HH:mm:ss")) +
-           QStringLiteral(".%1").arg(millis, 3, 10, QLatin1Char('0'));
+    return QDateTime::fromSecsSinceEpoch(seconds).toString(QStringLiteral("HH:mm:ss"));
 }
 
 QString side_text(const std::optional<std::int64_t>& side, AuditTone* tone) {
@@ -96,9 +94,23 @@ AuditTone status_tone(qft::domain::OrderStatus status) {
     return AuditTone::Normal;
 }
 
-QString status_text(qft::domain::OrderStatus status) {
-    const std::string_view name = qft::domain::order_status_name(status);
-    return QString::fromUtf8(name.data(), static_cast<qsizetype>(name.size()));
+// 界面中文映射；domain 的英文字符串是线上/审计格式，不能改。
+QString status_text_cn(qft::domain::OrderStatus status) {
+    using qft::domain::OrderStatus;
+    switch (status) {
+        case OrderStatus::Created: return QStringLiteral("未提交");
+        case OrderStatus::PendingSubmit: return QStringLiteral("待提交");
+        case OrderStatus::Submitted: return QStringLiteral("已发送");
+        case OrderStatus::Accepted: return QStringLiteral("已报");
+        case OrderStatus::PartiallyFilled: return QStringLiteral("部分成交");
+        case OrderStatus::PendingCancel: return QStringLiteral("撤单中");
+        case OrderStatus::Unknown: return QStringLiteral("未知");
+        case OrderStatus::Filled: return QStringLiteral("已成");
+        case OrderStatus::Canceled: return QStringLiteral("已撤");
+        case OrderStatus::Rejected: return QStringLiteral("已拒");
+        case OrderStatus::Expired: return QStringLiteral("已过期");
+    }
+    return QStringLiteral("未知");
 }
 
 AuditTone event_tone(const qft::domain::OrderEventData& data) {
@@ -139,6 +151,7 @@ void append_warning(AuditSnapshot* snapshot, const QString& text) {
 }
 
 void load_positions(AuditSnapshot* snapshot, const qft::storage::StoredDailyReport& report) {
+    snapshot->report_updated_ts_ns = report.updated_ts_ns;
     QJsonParseError parse_error{};
     const QJsonDocument document =
         QJsonDocument::fromJson(QByteArray::fromStdString(report.payload), &parse_error);
@@ -169,31 +182,34 @@ AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db) {
         return snapshot;
     }
 
-    auto opened = qft::storage::OrderStore::open(audit_db);
+    auto opened = qft::storage::OrderStore::open_read_only(audit_db);
     if (!opened) {
-        snapshot.warning = QStringLiteral("打开审计库失败：%1")
-                               .arg(QString::fromStdString(opened.error().message));
-        return snapshot;
+        // 老库缺新列时只读打开会失败：迁移一次，之后仍按只读路径访问。
+        auto migrated = qft::storage::OrderStore::open(audit_db);
+        if (!migrated) {
+            snapshot.warning = QStringLiteral("打开审计库失败：%1")
+                                   .arg(QString::fromStdString(opened.error().message));
+            return snapshot;
+        }
+        opened = std::move(*migrated);
+        append_warning(&snapshot, QStringLiteral("审计库已升级到当前 schema（补建只读列）"));
     }
     qft::storage::OrderStore store = std::move(*opened);
 
-    auto order_rows = store.load_order_rows();
+    auto order_rows = store.load_order_rows(kMaxRows);
     if (!order_rows) {
         append_warning(&snapshot, QStringLiteral("读取订单快照失败：%1")
                                       .arg(QString::fromStdString(order_rows.error().message)));
     } else {
-        std::sort(order_rows->begin(), order_rows->end(),
-                  [](const qft::storage::StoredOrderRow& left,
-                     const qft::storage::StoredOrderRow& right) {
-                      return left.updated_ts_ns > right.updated_ts_ns;
-                  });
-        for (std::size_t i = 0; i < order_rows->size() && i < kMaxRows; ++i) {
-            const qft::storage::StoredOrderRow& row = (*order_rows)[i];
+        for (const qft::storage::StoredOrderRow& row : *order_rows) {
             OrderViewRow view;
             view.ts_ns = row.updated_ts_ns;
             view.time = format_time(row.updated_ts_ns);
-            view.instrument = QString::fromStdString(row.instrument);
-            view.side = side_text(row.side, nullptr);
+            view.instrument =
+                row.instrument_symbol.has_value()
+                    ? QString::fromStdString(*row.instrument_symbol)
+                    : QStringLiteral("#%1").arg(QString::fromStdString(row.instrument));
+            view.side = side_text(row.side, &view.side_tone);
             view.offset = offset_text(row.offset);
             view.price = row.limit_price_raw.has_value() ? fixed8(*row.limit_price_raw)
                                                          : QStringLiteral("未记录");
@@ -201,7 +217,7 @@ AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db) {
                                            : QStringLiteral("未记录");
             view.filled = QString::number(row.filled);
             view.status = static_cast<qft::domain::OrderStatus>(row.status);
-            view.status_text = status_text(view.status);
+            view.status_text = status_text_cn(view.status);
             view.order_no = QString::number(row.order_ref);
             view.client_tag = QString::fromStdString(row.client_tag);
             view.cancellable = qft::domain::cancel_action_for(view.status) ==
@@ -210,22 +226,21 @@ AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db) {
         }
     }
 
-    auto trades = qft::storage::load_trades(store);
+    auto trades = qft::storage::load_recent_trades(store, kMaxRows);
     if (!trades) {
         append_warning(&snapshot, QStringLiteral("读取成交投影失败：%1")
                                       .arg(QString::fromStdString(trades.error().message)));
     } else {
-        std::sort(trades->begin(), trades->end(),
-                  [](const qft::storage::TradeRow& left, const qft::storage::TradeRow& right) {
-                      return left.ts_ns > right.ts_ns;
-                  });
-        for (std::size_t i = 0; i < trades->size() && i < kMaxRows; ++i) {
-            const qft::storage::TradeRow& row = (*trades)[i];
+        for (const qft::storage::TradeRow& row : *trades) {
             TradeViewRow view;
             view.ts_ns = row.ts_ns;
             view.time = format_time(row.ts_ns);
-            view.instrument = QString::fromStdString(row.instrument);
-            view.side = side_text(row.side, nullptr);
+            view.instrument =
+                row.instrument_symbol.has_value()
+                    ? QString::fromStdString(*row.instrument_symbol)
+                    : (row.instrument.empty() ? QStringLiteral("—")
+                                              : QStringLiteral("#%1").arg(QString::fromStdString(row.instrument)));
+            view.side = side_text(row.side, &view.side_tone);
             view.offset = offset_text(row.offset);
             view.price = fixed8(row.price_raw);
             view.qty = QString::number(row.qty);
@@ -236,7 +251,7 @@ AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db) {
         }
     }
 
-    auto events = store.load_event_rows();
+    auto events = store.load_event_rows(kMaxRows);
     if (!events) {
         append_warning(&snapshot, QStringLiteral("读取审计事件失败：%1")
                                       .arg(QString::fromStdString(events.error().message)));
@@ -257,10 +272,6 @@ AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db) {
             view.tone = event_tone(*decoded);
             snapshot.events.push_back(std::move(view));
         }
-        if (snapshot.events.size() > kMaxRows) {
-            snapshot.events.erase(snapshot.events.begin(),
-                                  snapshot.events.end() - static_cast<std::ptrdiff_t>(kMaxRows));
-        }
     }
 
     auto report = store.load_latest_daily_report();
@@ -271,6 +282,59 @@ AuditSnapshot loadAuditSnapshot(const std::filesystem::path& audit_db) {
         load_positions(&snapshot, report->value());
     }
     return snapshot;
+}
+
+AuditLoadResult loadAuditSnapshotIfChanged(const std::filesystem::path& audit_db,
+                                           const AuditWatermark& watermark) {
+    AuditLoadResult result;
+    auto store = qft::storage::OrderStore::open_read_only(audit_db);
+    if (!store) {
+        // 缺库/老库都交给全量路径处理：它有明确的 warning 与一次性迁移兜底。
+        result.changed = true;
+        result.snapshot = loadAuditSnapshot(audit_db);
+        return result;
+    }
+    auto max_seq = store->max_event_seq();
+    auto report = store->load_latest_daily_report();
+    if (!max_seq || !report) {
+        result.changed = true;
+        result.snapshot = loadAuditSnapshot(audit_db);
+        return result;
+    }
+    result.watermark.event_seq = *max_seq;
+    result.watermark.report_updated_ts_ns =
+        report->has_value() ? report->value().updated_ts_ns : 0;
+    if (*max_seq <= watermark.event_seq &&
+        result.watermark.report_updated_ts_ns == watermark.report_updated_ts_ns) {
+        return result;  // changed=false：UI 连 model reset 都不做
+    }
+    result.snapshot = loadAuditSnapshot(audit_db);
+    result.changed = true;
+    return result;
+}
+
+QString auditSnapshotSignature(const AuditSnapshot& snapshot) {
+    QString signature = QStringLiteral("%1/%2/%3/%4|%5|%6")
+                            .arg(static_cast<qulonglong>(snapshot.orders.size()))
+                            .arg(static_cast<qulonglong>(snapshot.trades.size()))
+                            .arg(static_cast<qulonglong>(snapshot.positions.size()))
+                            .arg(static_cast<qulonglong>(snapshot.events.size()))
+                            .arg(snapshot.warning)
+                            .arg(snapshot.trading_day);
+    // orders/trades 由 SQL DESC LIMIT 返回，front() 才是最新一行；
+    // events 按 seq 升序，back() 才是最新一条。
+    if (!snapshot.orders.empty()) {
+        signature += QStringLiteral("|o%1|%2")
+                         .arg(snapshot.orders.front().ts_ns)
+                         .arg(snapshot.orders.front().status_text);
+    }
+    if (!snapshot.trades.empty()) {
+        signature += QStringLiteral("|t%1").arg(snapshot.trades.front().ts_ns);
+    }
+    if (!snapshot.events.empty()) {
+        signature += QStringLiteral("|e%1").arg(snapshot.events.back().seq);
+    }
+    return signature;
 }
 
 void TableModelBase::setFilter(const QString& text) {
@@ -323,8 +387,7 @@ QVariant OrderTableModel::data(const QModelIndex& index, int role) const {
     if (role == ToneRole) {
         switch (index.column()) {
             case 2:
-                return row.side == QStringLiteral("买") ? static_cast<int>(AuditTone::Up)
-                                                        : static_cast<int>(AuditTone::Down);
+                return static_cast<int>(row.side_tone);
             case 7:
                 return static_cast<int>(status_tone(row.status));
             case 9:
@@ -393,10 +456,7 @@ QVariant TradeTableModel::data(const QModelIndex& index, int role) const {
     const TradeViewRow& row = rows_[static_cast<std::size_t>(index.row())];
     if (role == MonoRole) return index.column() == 0 || index.column() >= 4;
     if (role == ToneRole) {
-        if (index.column() == 3) {
-            return row.side == QStringLiteral("买") ? static_cast<int>(AuditTone::Up)
-                                                    : static_cast<int>(AuditTone::Down);
-        }
+        if (index.column() == 2) return static_cast<int>(row.side_tone);
         return static_cast<int>(AuditTone::Normal);
     }
     if (role == Qt::TextAlignmentRole) {

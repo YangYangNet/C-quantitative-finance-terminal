@@ -40,8 +40,30 @@ endif()
 if(NOT "${dump_out}" MATCHES "ORDER\\|")
   message(FATAL_ERROR "委托表没有真实订单行：${dump_out}")
 endif()
+if(NOT "${dump_out}" MATCHES "\\|rb2610\\|")
+  message(FATAL_ERROR "委托表没有显示合约代码，仍是内部数字 id：${dump_out}")
+endif()
 if(NOT "${dump_out}" MATCHES "TRADE\\|")
   message(FATAL_ERROR "成交表没有真实成交行：${dump_out}")
+endif()
+
+# 缺库是正常空态，不是错误：自检仍应 exit 0 并明确说明没找到库。
+set(_missing "${_db}-missing")
+execute_process(
+  COMMAND "${TERM_EXE}" --audit-dump --audit-db "${_missing}"
+  RESULT_VARIABLE missing_code
+  OUTPUT_VARIABLE missing_out
+  ERROR_VARIABLE missing_err
+  TIMEOUT 30)
+if(NOT "${missing_code}" STREQUAL "0")
+  message(FATAL_ERROR "缺失审计库时 --audit-dump 不应报错 code=${missing_code}")
+endif()
+string(REGEX MATCH "AUDIT-DUMP orders=([0-9]+)" _missing_match "${missing_out}")
+if(NOT "${CMAKE_MATCH_1}" STREQUAL "0")
+  message(FATAL_ERROR "缺失审计库没有返回空快照：${missing_out}")
+endif()
+if(NOT "${missing_out}" MATCHES "warning=")
+  message(FATAL_ERROR "缺失审计库没有给出显式告警：${missing_out}")
 endif()
 
 file(REMOVE "${_db}" "${_db}-wal" "${_db}-shm")
