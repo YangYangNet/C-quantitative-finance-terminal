@@ -30,7 +30,7 @@ struct BinanceConfig {
 // 最优买价/买量/卖价/卖量，全部转 1e-8 定点。买价 >= 卖价视为异常快照。
 // 注意：期货 bookTicker 带 E；Spot 的 <symbol>@bookTicker 没有 E/e/T（只有
 // u/s/b/B/a/A）。本解析器要求 E，Spot bookTicker 会进 decode_errors——这是
-// 已知的跨端点限制，见 docs/subsystems/market-data.md。
+// 已知的跨端点限制，见 docs/子系统/行情数据.md。
 [[nodiscard]] std::optional<MarketTick> parse_book_ticker(std::string_view json,
                                                           std::string* error = nullptr);
 

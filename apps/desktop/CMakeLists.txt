@@ -12,7 +12,6 @@ add_executable(qfterm
     ui/widgets/chart_panel.cpp
     ui/widgets/watchlist_panel.cpp
     ui/widgets/trade_panel.cpp
-    ui/widgets/audit_models.cpp
     ui/widgets/status_bar.cpp
     ui/widgets/bottom_dock.cpp
 )
@@ -89,5 +88,5 @@ set_target_properties(qfterm PROPERTIES
 )
 set_property(DIRECTORY "${CMAKE_SOURCE_DIR}" PROPERTY VS_STARTUP_PROJECT qfterm)
 
-# UI 原型（docs/subsystems/ui.md 的可运行验证），不打进发布产物。
+# UI 原型（docs/子系统/用户界面.md 的可运行验证），不打进发布产物。
 add_subdirectory(prototype)

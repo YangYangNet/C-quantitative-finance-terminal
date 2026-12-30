@@ -1,6 +1,6 @@
 # qfterm UI 原型：只依赖 Qt Widgets，不链接业务库。
 #
-# 目的：把 docs/subsystems/ui.md 的视觉令牌与布局规格跑成真窗口，
+# 目的：把 docs/子系统/用户界面.md 的视觉令牌与布局规格跑成真窗口，
 # 用 --shot 离屏渲染做评审与截图回归。它不连行情、不连 CTP、不写库，
 # 因此可以随手构建、随手删，不进入发布产物。
 add_executable(qfterm_proto proto_main.cpp ../ui/theme/theme.cpp ../ui/icons.cpp)

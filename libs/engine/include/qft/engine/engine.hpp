@@ -75,7 +75,7 @@ struct EquityPoint {
 };
 
 // 成交明细。ts/fill_bar 是实际成交 bar；signal_ts/signal_bar 是产生信号的 bar。
-// 防未来函数断言要求 fill_ts > signal_ts（docs/subsystems/backtest.md §8）。
+// 防未来函数断言要求 fill_ts > signal_ts（docs/子系统/回测引擎.md §8）。
 struct Trade {
   TimestampNs ts = 0;
   bool buy = false;

@@ -12,7 +12,7 @@
       安装根，快捷方式的工作目录必须是安装根（NSIS SetOutPath 写入 .lnk）。
     - 用户数据由 config.toml 的 data_dir 决定（默认 D:/qfterm-data），在安装目录
       之外；卸载只删安装目录，数据天然保留。
-    - 不重新构建、不碰 release-ctp-real 产物；只是拷贝 + 打包。
+    - 不重新构建；只是拷贝 + 打包。
 
 .PARAMETER BuildDir
   Release 构建目录，默认 build/release。

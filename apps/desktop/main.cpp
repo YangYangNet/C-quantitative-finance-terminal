@@ -2,7 +2,6 @@
 #include "live_feed_bridge.hpp"
 #include "ui/icons.hpp"
 #include "ui/theme/theme.hpp"
-#include "ui/widgets/audit_models.hpp"
 #include "ui/widgets/bottom_dock.hpp"
 #include "ui/widgets/chart_panel.hpp"
 #include "ui/widgets/status_bar.hpp"
@@ -44,7 +43,6 @@
 #include <qft/core/result.hpp>
 #include <qft/core/version.hpp>
 #include <qft/storage/bar_store.hpp>
-#include <qft/storage/order_store.hpp>
 #include <qft/storage/reference_data.hpp>
 
 #include <algorithm>
@@ -60,15 +58,6 @@ namespace {
 
 using BarsResult = qft::core::Result<std::vector<qft::storage::BarRow>>;
 using SharedBarsResult = std::shared_ptr<BarsResult>;
-
-using SharedAuditLoad = std::shared_ptr<qft::ui::AuditLoadResult>;
-
-SharedAuditLoad fetch_audit(const std::filesystem::path& audit_db,
-                            const qft::ui::AuditWatermark& watermark) {
-    auto result = std::make_shared<qft::ui::AuditLoadResult>();
-    *result = qft::ui::loadAuditSnapshotIfChanged(audit_db, watermark);
-    return result;
-}
 
 // 派生周期按这个顺序排在下拉框前面，数据湖里实际不存在的不列。
 const std::vector<QString> kPreferredTimeframes{"1m", "5m", "15m", "30m", "1h", "4h", "1d"};
@@ -136,7 +125,7 @@ class MainWindow : public QMainWindow {
   MainWindow(const std::filesystem::path& data_root, bool bench_mode, bool bench_lod = false,
              bool bench_cycle = false, bool bench_paging = false,
              const LiveOptions& live = {}, const ThemeTokens& tokens = darkTheme(),
-             const std::filesystem::path& audit_db = {}, QWidget* parent = nullptr)
+             QWidget* parent = nullptr)
       : QMainWindow(parent),
         data_root_(data_root),
         t_(tokens),
@@ -181,14 +170,6 @@ class MainWindow : public QMainWindow {
     bottom_dock_->setMinimumHeight(120);
     bottom_dock_->setMaximumHeight(320);
     column->addWidget(bottom_dock_, 0);
-
-    // 审计库只读接入：qft-trade 写 SQLite，qfterm 每秒重读一次快照。
-    // 文件还没生成时不创建空库，底部表格保持明确空态。
-    audit_db_ = audit_db.empty() ? std::filesystem::path{"data/orders.db"} : audit_db;
-    audit_watcher_ = new QFutureWatcher<SharedAuditLoad>(this);
-    launch_audit_refresh();
-    connect(&audit_timer_, &QTimer::timeout, this, &MainWindow::launch_audit_refresh);
-    audit_timer_.start(1000);
 
     // 自绘状态栏替代原生 QStatusBar：原生控件会带 sunken 边框与默认高度。
     status_bar_ = new qft::ui::StatusBar(t_, this);
@@ -430,11 +411,6 @@ class MainWindow : public QMainWindow {
     settings_->setValue(QStringLiteral("view/symbol"), symbol_);
     settings_->setValue(QStringLiteral("view/timeframe"), timeframe_);
     settings_->sync();
-    if (audit_watcher_ != nullptr) {
-      QObject::disconnect(audit_watcher_, nullptr, this, nullptr);
-      audit_timer_.stop();
-      audit_watcher_->cancel();
-    }
     if (bridge_) bridge_->stop();  // 停端口 + 排空队列 + 吐末根，避免实时数据丢在内存里
     QMainWindow::closeEvent(event);
   }
@@ -504,27 +480,6 @@ class MainWindow : public QMainWindow {
   QString name_for(const QString& symbol) const {
     const auto it = instruments_.find(symbol);
     return it == instruments_.end() ? QString() : it->second.name;
-  }
-
-  // SQLite 只读查询在线程池里跑；UI 线程只收结果并换 model，不再每秒阻塞。
-  void launch_audit_refresh() {
-    if (audit_watcher_ == nullptr || audit_watcher_->isRunning()) return;
-    QObject::disconnect(audit_watcher_, nullptr, this, nullptr);
-    connect(audit_watcher_, &QFutureWatcher<SharedAuditLoad>::finished, this,
-            &MainWindow::on_audit_finished);
-    audit_watcher_->setFuture(
-        QtConcurrent::run(fetch_audit, audit_db_, audit_watermark_));
-  }
-
-  void on_audit_finished() {
-    if (audit_watcher_ == nullptr || audit_watcher_->future().isCanceled()) return;
-    const auto result = audit_watcher_->future().result();
-    if (!result || !result->changed) return;
-    const QString signature = qft::ui::auditSnapshotSignature(result->snapshot);
-    if (signature == last_audit_signature_) return;
-    last_audit_signature_ = signature;
-    audit_watermark_ = result->watermark;
-    bottom_dock_->setAuditSnapshot(result->snapshot);
   }
 
   [[nodiscard]] QuerySpec make_query(qft::storage::TimestampNs before_ns) const {
@@ -757,11 +712,6 @@ class MainWindow : public QMainWindow {
   CandleWidget* chart_ = nullptr;
   QTimer tick_timer_;
   QTimer live_status_timer_;
-  QTimer audit_timer_;
-  std::filesystem::path audit_db_;
-  QString last_audit_signature_;
-  qft::ui::AuditWatermark audit_watermark_;
-  QFutureWatcher<SharedAuditLoad>* audit_watcher_ = nullptr;
   LiveFeedBridge* bridge_ = nullptr;  // QObject 子对象，由 Qt 析构
   std::deque<std::int64_t> latencies_;
   QElapsedTimer msgs_timer_;
@@ -809,54 +759,15 @@ int main(int argc, char* argv[]) {
   live.enabled = has_flag("--live") && !bench_mode;
   live.symbol = QString::fromStdString(option_value("--live-symbol", "BTCUSDT"));
   live.ws_base = option_value("--ws-base", "");
-  // 配置必须先加载：审计库默认与 Bars 共用 data_dir，不能依赖进程 cwd。
   const auto config_result = qft::core::load_config("config/config.toml");
   const qft::core::Config defaults{};
   const auto& config = config_result ? config_result.value() : defaults;
   qft::core::init_log(config.logging.dir, config.logging.level);
   qft::core::log_info(std::string{"qfterm "} + std::string{qft::core::kVersion} + " started");
   const std::filesystem::path data_root{config.general.data_dir};
-  const std::string audit_option = option_value("--audit-db", "");
-  const std::filesystem::path audit_db =
-      audit_option.empty() ? (data_root / "orders.db") : std::filesystem::path{audit_option};
-
-  // 机器自检：不打开窗口，直接把只读投影打到 stdout。M6 联调时可以用它
-  // 确认界面读到的是 qft-trade 刚写的那本账，而不是空表或合成数据。
-  if (has_flag("--audit-dump")) {
-    const auto snapshot = qft::ui::loadAuditSnapshot(audit_db);
-    std::cout << "AUDIT-DUMP orders=" << snapshot.orders.size()
-              << " trades=" << snapshot.trades.size()
-              << " positions=" << snapshot.positions.size()
-              << " events=" << snapshot.events.size()
-              << " day=" << snapshot.trading_day.toStdString() << '\n';
-    if (!snapshot.warning.isEmpty()) {
-      std::cout << "AUDIT-DUMP warning=" << snapshot.warning.toStdString() << '\n';
-    }
-    for (std::size_t i = 0; i < snapshot.orders.size() && i < 3; ++i) {
-      const auto& row = snapshot.orders[i];
-      std::cout << "ORDER|" << row.time.toStdString() << '|' << row.instrument.toStdString()
-                << '|' << row.side.toStdString() << '|' << row.offset.toStdString() << '|'
-                << row.price.toStdString() << '|' << row.qty.toStdString() << '|'
-                << row.filled.toStdString() << '|' << row.status_text.toStdString() << '|'
-                << row.order_no.toStdString() << '\n';
-    }
-    for (std::size_t i = 0; i < snapshot.trades.size() && i < 3; ++i) {
-      const auto& row = snapshot.trades[i];
-      std::cout << "TRADE|" << row.time.toStdString() << '|' << row.instrument.toStdString()
-                << '|' << row.side.toStdString() << '|' << row.price.toStdString() << '|'
-                << row.qty.toStdString() << '|' << row.trade_id.toStdString() << '|'
-                << row.order_no.toStdString() << '\n';
-    }
-    for (const auto& row : snapshot.positions) {
-      std::cout << "POSITION|" << row.instrument.toStdString() << '|' << row.qty << '|'
-                << row.trading_day.toStdString() << '\n';
-    }
-    qft::core::shutdown_log();
-    return 0;
-  }
 
   MainWindow window{data_root, bench_mode, bench_lod,
-                     bench_cycle, bench_paging, live, theme, audit_db};
+                     bench_cycle, bench_paging, live, theme};
   if (bench_mode && option_value("--symbol", "").size() > 0) {
     window.set_bench_symbol(QString::fromStdString(option_value("--symbol", "")));
   }

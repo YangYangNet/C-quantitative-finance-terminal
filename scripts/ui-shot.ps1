@@ -8,7 +8,7 @@
 #   scripts/ui-shot.ps1 -SkipBuild      # 只截图（改的是脚本/主题值时用）
 param(
     [switch]$SkipBuild,
-    [string]$Out = 'docs/subsystems/figures/ui-prototype.png'
+    [string]$Out = 'build/ui-shot.png'
 )
 
 $ErrorActionPreference = 'Stop'

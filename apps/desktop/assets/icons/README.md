@@ -1,6 +1,6 @@
 # UI 图标资源（v1.0 设计基线）
 
-按 `docs/subsystems/ui.md` §4.6 / §9.9 准备的 12 个必需线性图标。
+按 `docs/子系统/用户界面.md` §4.6 / §9.9 准备的 12 个必需线性图标。
 
 - 来源：[Lucide](https://lucide.dev) 图标库 `lucide-static` **v1.89.0**，**ISC License**（见 `LICENSE-lucide.txt`）。
 - 规范：24×24 viewBox、`stroke="currentColor"`（继承 `text2`，激活时 `text`）、圆角端点；

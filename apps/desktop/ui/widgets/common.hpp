@@ -12,7 +12,7 @@
 namespace qft::ui {
 
 // 面板通用件。所有控件都只设置 role / objectName / 动态属性，颜色交给 QSS，
-// 业务代码不写内联样式（docs/subsystems/ui.md §9.3）。
+// 业务代码不写内联样式（docs/子系统/用户界面.md §9.3）。
 
 QLabel* makeLabel(const QString& text, const char* role = nullptr, QWidget* parent = nullptr);
 

@@ -15,7 +15,6 @@ inline constexpr int kMaxLodThreshold = 100000;
 struct Config {
   struct General {
     std::string data_dir = "D:/qfterm-data";
-    std::string broker_mode = "paper";  // paper | ctp | binance
   } general;
 
   struct Logging {

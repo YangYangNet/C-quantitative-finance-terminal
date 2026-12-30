@@ -38,7 +38,6 @@ TEST(Config, DefaultsWhenMissing) {
   const auto path = write_temp("qft_config_defaults.toml", "");
   const auto config = qft::core::load_config(path);
   ASSERT_TRUE(config);
-  EXPECT_EQ(config->general.broker_mode, "paper");
   EXPECT_EQ(config->ui.fps_limit, 60);
   EXPECT_TRUE(config->logging.audit);
   std::filesystem::remove(path);
@@ -48,7 +47,6 @@ TEST(Config, ReadsValues) {
   const auto path = write_temp("qft_config_values.toml", R"(
 [general]
 data_dir = "D:/data"
-broker_mode = "ctp"
 [logging]
 level = "debug"
 [ui]
@@ -57,7 +55,6 @@ fps_limit = 30
   const auto config = qft::core::load_config(path);
   ASSERT_TRUE(config);
   EXPECT_EQ(config->general.data_dir, "D:/data");
-  EXPECT_EQ(config->general.broker_mode, "ctp");
   EXPECT_EQ(config->logging.level, "debug");
   EXPECT_EQ(config->ui.fps_limit, 30);
   EXPECT_EQ(config->ui.lod_threshold, 2000);
@@ -74,10 +71,10 @@ TEST(Config, InvalidTomlReportsLine) {
 }
 
 TEST(Config, UnknownKeyIsRejected) {
-  const auto path = write_temp("qft_config_unknown.toml", "[general]\nbroker_mod = \"ctp\"\n");
+  const auto path = write_temp("qft_config_unknown.toml", "[general]\nunknown_key = \"x\"\n");
   const auto config = qft::core::load_config(path);
   ASSERT_FALSE(config);
-  EXPECT_NE(config.error().message.find("broker_mod"), std::string::npos);
+  EXPECT_NE(config.error().message.find("unknown_key"), std::string::npos);
   std::filesystem::remove(path);
 }
 
@@ -100,10 +97,6 @@ TEST(Config, WrongTypeIsAnError) {
 }
 
 TEST(Config, EnumValuesAreValidated) {
-  auto bad_broker = write_temp("qft_config_bad_broker.toml", "[general]\nbroker_mode = \"foo\"\n");
-  EXPECT_FALSE(qft::core::load_config(bad_broker));
-  std::filesystem::remove(bad_broker);
-
   auto bad_level = write_temp("qft_config_bad_level.toml", "[logging]\nlevel = \"nonsense\"\n");
   EXPECT_FALSE(qft::core::load_config(bad_level));
   std::filesystem::remove(bad_level);
@@ -113,7 +106,6 @@ TEST(Config, EnvironmentOverridesAllKnownKeys) {
   const auto path = write_temp("qft_config_env.toml", R"(
 [general]
 data_dir = "original"
-broker_mode = "paper"
 [logging]
 level = "info"
 dir = "origlogs"
@@ -123,7 +115,6 @@ lod_threshold = 10
 fps_limit = 30
 )");
   set_env("QFT_GENERAL_DATA_DIR", "from-env");
-  set_env("QFT_GENERAL_BROKER_MODE", "binance");
   set_env("QFT_LOGGING_LEVEL", "warn");
   set_env("QFT_LOGGING_DIR", "envlogs");
   set_env("QFT_LOGGING_AUDIT", "true");
@@ -133,16 +124,14 @@ fps_limit = 30
   const auto config = qft::core::load_config(path);
   ASSERT_TRUE(config);
   EXPECT_EQ(config->general.data_dir, "from-env");
-  EXPECT_EQ(config->general.broker_mode, "binance");
   EXPECT_EQ(config->logging.level, "warn");
   EXPECT_EQ(config->logging.dir, "envlogs");
   EXPECT_TRUE(config->logging.audit);
   EXPECT_EQ(config->ui.lod_threshold, 99);
   EXPECT_EQ(config->ui.fps_limit, 120);
 
-  for (const char* name : {"QFT_GENERAL_DATA_DIR", "QFT_GENERAL_BROKER_MODE", "QFT_LOGGING_LEVEL",
-                           "QFT_LOGGING_DIR", "QFT_LOGGING_AUDIT", "QFT_UI_LOD_THRESHOLD",
-                           "QFT_UI_FPS_LIMIT"}) {
+  for (const char* name : {"QFT_GENERAL_DATA_DIR", "QFT_LOGGING_LEVEL", "QFT_LOGGING_DIR",
+                           "QFT_LOGGING_AUDIT", "QFT_UI_LOD_THRESHOLD", "QFT_UI_FPS_LIMIT"}) {
     unset_env(name);
   }
   std::filesystem::remove(path);

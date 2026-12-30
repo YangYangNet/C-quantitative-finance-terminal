@@ -139,7 +139,7 @@ Result<void> reject_unknown_keys(const toml::table& root) {
       (void)ignored;
       bool known_key = false;
       if (section == "general") {
-        known_key = key == "data_dir" || key == "broker_mode";
+        known_key = key == "data_dir";
       } else if (section == "logging") {
         known_key = key == "level" || key == "dir" || key == "audit";
       } else if (section == "ui") {
@@ -156,13 +156,8 @@ Result<void> reject_unknown_keys(const toml::table& root) {
 }
 
 Result<void> validate_enums(const Config& config) {
-  static constexpr std::array<std::string_view, 3> kBrokers{"paper", "ctp", "binance"};
   static constexpr std::array<std::string_view, 8> kLevels{
       "trace", "debug", "info", "warn", "warning", "error", "critical", "off"};
-  if (std::find(kBrokers.begin(), kBrokers.end(), config.general.broker_mode) == kBrokers.end()) {
-    return Result<void>::fail(make_error(Status::config_parse_error,
-                                         "broker_mode 非法：必须是 paper / ctp / binance"));
-  }
   if (std::find(kLevels.begin(), kLevels.end(), config.logging.level) == kLevels.end()) {
     return Result<void>::fail(make_error(Status::config_parse_error,
                                          "logging.level 非法：必须是 trace/debug/info/warn/"
@@ -223,12 +218,6 @@ Result<Config> load_config(const std::filesystem::path& path) {
   } else {
     return Result<Config>::fail(r.error());
   }
-  if (auto r = typed_value<std::string>(g, "general", "broker_mode", config.general.broker_mode);
-      r) {
-    config.general.broker_mode = std::move(r.value());
-  } else {
-    return Result<Config>::fail(r.error());
-  }
   if (auto r = typed_value<std::string>(l, "logging", "level", config.logging.level); r) {
     config.logging.level = std::move(r.value());
   } else {
@@ -256,16 +245,13 @@ Result<Config> load_config(const std::filesystem::path& path) {
   }
 
   // 所有已知键都支持环境变量覆盖；覆盖值是字符串，按目标类型严格解析。
-  const std::array<std::pair<std::string_view, std::string_view>, 7> kEnvKeys{
-      {{"general", "data_dir"},    {"general", "broker_mode"}, {"logging", "level"},
-       {"logging", "dir"},        {"logging", "audit"},       {"ui", "lod_threshold"},
-       {"ui", "fps_limit"}}};
+  const std::array<std::pair<std::string_view, std::string_view>, 6> kEnvKeys{
+      {{"general", "data_dir"}, {"logging", "level"},   {"logging", "dir"},
+       {"logging", "audit"},    {"ui", "lod_threshold"}, {"ui", "fps_limit"}}};
   for (const auto& [section, key] : kEnvKeys) {
     Result<void> applied;
     if (section == "general" && key == "data_dir") {
       applied = env_override(section, key, config.general.data_dir);
-    } else if (section == "general") {
-      applied = env_override(section, key, config.general.broker_mode);
     } else if (key == "level") {
       applied = env_override(section, key, config.logging.level);
     } else if (key == "dir") {
@@ -295,7 +281,6 @@ std::string default_config_toml() {
 
 [general]
 data_dir = "D:/qfterm-data"
-broker_mode = "paper"
 
 [logging]
 level = "info"

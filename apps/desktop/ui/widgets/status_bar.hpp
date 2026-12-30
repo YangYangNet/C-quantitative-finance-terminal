@@ -9,7 +9,7 @@ class QLabel;
 namespace qft::ui {
 
 // 底部状态栏：左侧行情/连接/缺口状态，右侧数据与时钟。
-// 正常态不显示图标（ui.md §6.7），只有异常才亮图标。
+// 正常态不显示图标（用户界面.md §6.7），只有异常才亮图标。
 class StatusBar : public QWidget {
     Q_OBJECT
 

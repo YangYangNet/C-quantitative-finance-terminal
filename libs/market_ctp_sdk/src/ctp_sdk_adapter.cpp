@@ -84,9 +84,8 @@ class CtpSdkAdapter final : public CtpMdApiAdapter {
     copy_field(request.BrokerID, sizeof(request.BrokerID), config_.broker_id);
     copy_field(request.UserID, sizeof(request.UserID), config_.user_id);
     copy_field(request.Password, sizeof(request.Password), config_.password);
-    // 真实 CThostFtdcReqUserLoginField 没有 AppID/AuthCode：那是 TraderApi
-    // ReqAuthenticate 的字段。行情会话不发送认证请求，配置里的两项留给
-    // 后续 libs/trade_ctp 使用，避免把交易认证塞进行情登录。
+    // 真实 CThostFtdcReqUserLoginField 没有 AppID/AuthCode：行情会话不发送
+    // 交易认证请求，避免把 TraderApi 字段塞进行情登录。
     const int request_id = next_request_id();
     const int result = api->ReqUserLogin(&request, request_id);
     if (result != 0 && events_.load()) {

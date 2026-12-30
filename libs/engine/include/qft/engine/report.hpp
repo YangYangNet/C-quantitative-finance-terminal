@@ -8,7 +8,7 @@
 
 namespace qft::engine {
 
-// 绩效指标口径见 docs/subsystems/backtest.md §11/§15.3。所有比率均为小数形式
+// 绩效指标口径见 docs/子系统/回测引擎.md §11/§15.3。所有比率均为小数形式
 // （0.05 = 5%，可大于 1，例如 46.0 = 4600%），不是 0..1 的分数；金额字段是
 // 定点 1e-8 的 raw int64。
 struct Metrics {

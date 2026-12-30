@@ -80,7 +80,7 @@ TopBar::TopBar(const ThemeTokens& tokens, QWidget* parent)
     ws_layout->addWidget(ws_text);
     ws_layout->addWidget(new Chevron(tokens.muted, workspace));
     workspace->setCursor(Qt::PointingHandCursor);
-    workspace->setToolTip(QStringLiteral("工作区（M6 支持多工作区）"));
+    workspace->setToolTip(QStringLiteral("工作区"));
     layout->addWidget(workspace);
 
     auto* search_wrap = new QWidget(this);

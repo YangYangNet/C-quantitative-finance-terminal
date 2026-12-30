@@ -10,7 +10,7 @@
 
 namespace qft::storage {
 
-// 全链路时间单位：UTC epoch 纳秒。与 docs/subsystems/storage.md 的 bars schema 对齐。
+// 全链路时间单位：UTC epoch 纳秒。与 docs/子系统/存储与数据湖.md 的 bars schema 对齐。
 using TimestampNs = std::int64_t;
 
 struct BarRow {

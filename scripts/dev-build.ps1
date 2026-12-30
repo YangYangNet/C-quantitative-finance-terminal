@@ -58,23 +58,10 @@ $env:PATH = "$tools\bin\Hostx64\x64;$sdk\bin\$ver\x64;$env:PATH"
 if (Test-Path 'D:/Tools/Ninja/ninja.exe') { $env:PATH = 'D:\Tools\Ninja;' + $env:PATH }
 $env:VCPKG_ROOT = 'D:/Tools/vcpkg'
 $env:QT_ROOT = 'D:/Qt/6.12.1/msvc2022_64'
-# 厂商 CTP 头目录：存在就把协议常量逐条对拍厂商 6.7.11 头（golden 用例）。
-# 之前它只靠 CMakeCache 里的残留值生效，导致新建的构建目录悄悄少一道门禁；
-# 现在由 preset 显式声明 + 这里自动探测，两条链口径一致。
-if (-not $env:QFT_CTP_HEADER_DIR -and (Test-Path 'D:/Tools/ctp-sdk-6.7.11/include')) {
-    $env:QFT_CTP_HEADER_DIR = 'D:/Tools/ctp-sdk-6.7.11/include'
-}
-# 厂商交易 SDK 根目录：import lib 与 DLL 都在才认为真 SDK 链可构建
-# （release-ctp-real 需要它；缺 lib 时不要让 CMake 去链一个空路径）。
-if (-not $env:QFT_CTP_SDK_ROOT -and (Test-Path 'D:/Tools/ctp-sdk-6.7.11/lib/thosttraderapi_se.lib')) {
-    $env:QFT_CTP_SDK_ROOT = 'D:/Tools/ctp-sdk-6.7.11'
-}
 
 Set-Location $ProjectDir
 # vcpkg 用共享的 installed 目录（与 CI 一致）：经典模式会把包装进各自的
-# build/<preset>/vcpkg_installed，各目录的包集合会随时间漂移——本机就出现过
-# build/core-only 目录缺 sqlite3/duckdb（合并后新增的测试要链接它们），
-# 于是"昨天能配的今天配不了"，且报错信息指向 vcpkg 内部看不出缺哪个包。
+# build/<preset>/vcpkg_installed，各目录的包集合会随时间漂移。
 $extra = @()
 if (-not $UseManifest) {
     $extra = @('-DVCPKG_MANIFEST_MODE=OFF', '-DVCPKG_MANIFEST_INSTALL=OFF',

@@ -2,7 +2,6 @@
 
 [general]
 data_dir = "D:/qfterm-data"
-broker_mode = "paper"
 
 [logging]
 level = "info"
