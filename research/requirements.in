@@ -1,0 +1,7 @@
+# 离线研究层依赖意图；精确版本见 requirements.lock。
+# 黄金对拍链路只用标准库，以下均为可选研究栈。
+duckdb
+polars
+numpy
+pandas
+scikit-learn
