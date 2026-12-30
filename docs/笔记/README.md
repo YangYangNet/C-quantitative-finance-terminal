@@ -9,16 +9,16 @@
 - 一条一事，标题直接写症状（"push 报 Connection was reset"），不要写"关于网络问题"。
 - 每条四个字段：**现象 / 原因 / 对策 / 范围**。范围写清平台与版本，比如"Windows 11 + Git 2.5x + GCM"。
 - 只写验证过的事实与命令；没验证的写成"待验证"，不要写成结论。
-- 需要长期生效的规则，同步进 `engineering/engineering.md`，本目录留一条链接。
+- 需要长期生效的规则，同步进 `工程/工程实践.md`，本目录留一条链接。
 
 ## 目录
 
 | 文件 | 内容 |
 |---|---|
-| [windows-powershell.md](windows-powershell.md) | PowerShell 引号/编码/管道陷阱，工具链现状 |
-| [git.md](git.md) | 代理、凭据、行尾、历史重写、推送验证 |
-| [market-apis.md](market-apis.md) | CTP、Binance 的版本差异与接口陷阱，合约代码规则 |
-| [qt-licensing.md](qt-licensing.md) | Qt 模块许可边界、LTS 时间线 |
+| [脚本环境陷阱.md](脚本环境陷阱.md) | PowerShell 引号/编码/管道陷阱，工具链现状 |
+| [版本控制.md](版本控制.md) | 代理、凭据、行尾、历史重写、推送验证 |
+| [行情接口.md](行情接口.md) | Binance 公共行情流域名与限频边界 |
+| [许可边界.md](许可边界.md) | Qt 模块许可边界、LTS 时间线 |
 
 ## 模板
 
