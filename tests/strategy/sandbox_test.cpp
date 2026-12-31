@@ -1,0 +1,198 @@
+#include <gtest/gtest.h>
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "qft/strategy/ma_cross.hpp"
+#include "qft/strategy/sandbox.hpp"
+
+using namespace qft;
+
+namespace {
+
+constexpr std::int64_t kMinuteNs = 60'000'000'000LL;
+
+core::Price price_of(double v) {
+  const auto text = std::to_string(v);
+  return core::Price{core::Decimal::parse(text).value()};
+}
+
+core::Timestamp base_ts() {
+  return market::parse_cst_timestamp("20261231093000").value();
+}
+
+market::Quote quote_at(std::size_t idx, double px) {
+  market::Quote q;
+  q.ts = base_ts() + static_cast<core::Timestamp>(idx) * kMinuteNs;
+  q.symbol = "sh600519";
+  q.last = price_of(px);
+  q.prev_close = q.last;
+  q.open = q.last;
+  q.high = q.last;
+  q.low = q.last;
+  q.volume_lots = 1000;
+  q.turnover = core::money_from_raw(0);
+  return q;
+}
+
+// 一段先跌、再涨、再跌的确定性价格序列，保证出现金叉与死叉。
+std::vector<market::Quote> series() {
+  std::vector<market::Quote> out;
+  for (std::size_t i = 0; i < 65; ++i) {
+    double px = 0.0;
+    if (i <= 24) {
+      px = 110.0 - 0.4 * static_cast<double>(i);
+    } else if (i <= 44) {
+      px = 100.4 + 1.0 * static_cast<double>(i - 24);
+    } else {
+      px = 120.4 - 1.0 * static_cast<double>(i - 44);
+    }
+    out.push_back(quote_at(i, px));
+  }
+  return out;
+}
+
+strategy::ParamSet params(const std::map<std::string, std::string>& raw) {
+  strategy::MaCrossStrategy proto;
+  auto res = proto.schema().validate(raw);
+  EXPECT_TRUE(res.has_value()) << res.error().message;
+  return res.value();
+}
+
+strategy::RunConfig config(const char* cash) {
+  strategy::RunConfig cfg;
+  cfg.initial_cash = core::Money{core::Decimal::parse(cash).value()};
+  cfg.assumptions.slippage_bps = 2;
+  cfg.assumptions.fee_bps = 3;
+  cfg.timeframe = market::Timeframe::m1;
+  return cfg;
+}
+
+strategy::RunResult run_all(const std::vector<market::Quote>& quotes,
+                            const std::map<std::string, std::string>& raw_params) {
+  strategy::MaCrossStrategy strat;
+  strategy::SandboxRunner runner(config("10000000.00"), strat, params(raw_params));
+  EXPECT_TRUE(runner.start().has_value());
+  for (const auto& q : quotes) EXPECT_TRUE(runner.on_quote(q).has_value());
+  EXPECT_TRUE(runner.stop().has_value());
+  return runner.result();
+}
+
+}  // namespace
+
+TEST(MaCrossSandbox, GoldenCrossBuysAndDeathCrossExitsWithSample) {
+  const auto res = run_all(series(), {});
+  ASSERT_EQ(res.bars.size(), 64u);
+
+  ASSERT_EQ(res.decisions.size(), 2u) << "应只有一次金叉买入与一次死叉撤出";
+  EXPECT_EQ(res.decisions[0].action, engine::DecisionAction::buy);
+  EXPECT_EQ(res.decisions[0].qty, 100);
+  EXPECT_EQ(res.decisions[0].model_version, "ma-cross@1");
+  EXPECT_NE(res.decisions[0].reason.find("金叉"), std::string::npos);
+  EXPECT_EQ(res.decisions[1].action, engine::DecisionAction::exit);
+  EXPECT_NE(res.decisions[1].reason.find("死叉"), std::string::npos);
+
+  ASSERT_EQ(res.fills.size(), 2u);
+  EXPECT_EQ(res.fills[0].action, engine::DecisionAction::buy);
+  EXPECT_EQ(res.fills[1].action, engine::DecisionAction::exit);
+  for (const auto& f : res.fills) EXPECT_GT(f.ts, f.decision_ts);
+  EXPECT_GT(res.fills[0].price.v.raw(), 0);
+  EXPECT_GT(res.fills[1].price.v.raw(), 0);
+
+  ASSERT_EQ(res.samples.size(), 1u);
+  EXPECT_EQ(res.samples[0].sample_id, "S-1");
+  EXPECT_EQ(res.samples[0].decision_id, res.decisions[1].decision_id);
+  EXPECT_EQ(res.samples[0].realized_pnl.v.raw(), res.fills[1].realized_pnl.v.raw());
+  EXPECT_GT(res.samples[0].realized_pnl.v.raw(), 0);
+
+  EXPECT_EQ(res.final_equity.v.raw(), res.final_cash.v.raw());
+  EXPECT_GT(res.final_equity.v.raw(), core::Decimal::parse("10000000.00")->raw());
+}
+
+TEST(MaCrossSandbox, DecisionNeverSeesFutureBars) {
+  const auto quotes = series();
+  strategy::MaCrossStrategy strat;
+  strategy::SandboxRunner runner(config("10000000.00"), strat, params({}));
+  ASSERT_TRUE(runner.start().has_value());
+
+  core::Timestamp last_bar_ts = 0;
+  for (const auto& q : quotes) {
+    const std::size_t before = runner.result().decisions.size();
+    ASSERT_TRUE(runner.on_quote(q).has_value());
+    const std::size_t after = runner.result().decisions.size();
+    if (after > before) {
+      const auto& d = runner.result().decisions.back();
+      EXPECT_GE(d.ts, q.ts);
+      EXPECT_GE(d.ts, last_bar_ts);
+    }
+    if (!runner.result().bars.empty()) last_bar_ts = runner.result().bars.back().ts;
+  }
+}
+
+TEST(MaCrossSandbox, RepeatedRunsAreBitwiseIdentical) {
+  const auto quotes = series();
+  const auto a = run_all(quotes, {});
+  const auto b = run_all(quotes, {});
+  const auto c = run_all(quotes, {});
+  EXPECT_EQ(a.fingerprint(), b.fingerprint());
+  EXPECT_EQ(b.fingerprint(), c.fingerprint());
+  EXPECT_EQ(a.fingerprint().size(), 64u);
+}
+
+TEST(MaCrossSandbox, StopBlocksNewDecisionsButKeepsMarkingAndDoesNotBackfill) {
+  const auto quotes = series();
+  strategy::MaCrossStrategy strat;
+  strategy::SandboxRunner runner(config("10000000.00"), strat, params({}));
+  ASSERT_TRUE(runner.start().has_value());
+
+  for (std::size_t i = 0; i < 45; ++i) ASSERT_TRUE(runner.on_quote(quotes[i]).has_value());
+  ASSERT_EQ(runner.result().decisions.size(), 1u);
+  ASSERT_EQ(runner.result().fills.size(), 1u);
+  const std::int64_t unrealized_at_stop = runner.ledger().unrealized().v.raw();
+  const std::size_t bars_at_stop = runner.result().bars.size();
+
+  // 停止决策：跨过死叉区间。行情与盯市继续，但不产生任何决策、成交或样本。
+  runner.set_decision_running(false);
+  for (std::size_t i = 45; i < 61; ++i) ASSERT_TRUE(runner.on_quote(quotes[i]).has_value());
+  EXPECT_EQ(runner.result().decisions.size(), 1u);
+  EXPECT_EQ(runner.result().fills.size(), 1u);
+  EXPECT_EQ(runner.result().samples.size(), 0u);
+  EXPECT_EQ(runner.ledger().position_qty("sh600519"), 100);
+  EXPECT_GT(runner.result().bars.size(), bars_at_stop);
+  EXPECT_NE(unrealized_at_stop, runner.ledger().unrealized().v.raw());
+  EXPECT_EQ(runner.result().final_equity.v.raw(), runner.ledger().equity().v.raw());
+
+  // 恢复：不补算停机期间已发生的死叉。
+  runner.set_decision_running(true);
+  for (std::size_t i = 61; i < quotes.size(); ++i) {
+    ASSERT_TRUE(runner.on_quote(quotes[i]).has_value());
+  }
+  EXPECT_EQ(runner.result().decisions.size(), 1u);
+  EXPECT_EQ(runner.result().fills.size(), 1u);
+  EXPECT_EQ(runner.ledger().position_qty("sh600519"), 100);
+}
+
+TEST(MaCrossSandbox, FlaggedQuotesAreDisclosedButNeverTradedOrAggregated) {
+  auto quotes = series();
+  strategy::MaCrossStrategy clean_strat;
+  strategy::SandboxRunner clean(config("10000000.00"), clean_strat, params({}));
+  ASSERT_TRUE(clean.start().has_value());
+  for (const auto& q : quotes) ASSERT_TRUE(clean.on_quote(q).has_value());
+  ASSERT_TRUE(clean.stop().has_value());
+
+  // 在第 10 根之前插入一条与第 9 根同时间戳的重复行情（带异常价格）。
+  quotes.insert(quotes.begin() + 10, quote_at(9, 500.0));
+  strategy::MaCrossStrategy dirty_strat;
+  strategy::SandboxRunner dirty(config("10000000.00"), dirty_strat, params({}));
+  ASSERT_TRUE(dirty.start().has_value());
+  for (const auto& q : quotes) ASSERT_TRUE(dirty.on_quote(q).has_value());
+  ASSERT_TRUE(dirty.stop().has_value());
+
+  ASSERT_EQ(dirty.result().flagged_quotes.size(), 1u);
+  EXPECT_TRUE(market::has_flag(dirty.result().flagged_quotes[0].quality, market::QualityFlag::duplicate));
+  EXPECT_EQ(dirty.result().bars.size(), clean.result().bars.size());
+  EXPECT_EQ(dirty.result().decisions.size(), clean.result().decisions.size());
+  EXPECT_EQ(dirty.result().fingerprint(), clean.result().fingerprint());
+}

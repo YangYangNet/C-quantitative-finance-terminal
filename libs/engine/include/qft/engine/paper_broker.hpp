@@ -62,6 +62,8 @@ class PaperBroker {
 
   [[nodiscard]] core::VoidResult submit(const Decision& decision);
   [[nodiscard]] StepResult on_quote(const market::Quote& quote, bool decision_running);
+  // 停止决策：作废所有未成交挂起决策（恢复后不补算）。
+  void discard_pending() noexcept { pending_.clear(); }
   [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
   [[nodiscard]] const FillAssumptions& assumptions() const noexcept { return assumptions_; }
 

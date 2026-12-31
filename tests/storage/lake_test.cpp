@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -23,11 +25,12 @@ std::vector<market::Quote> real_sample() {
   return parsed.value();
 }
 
+// 每次运行使用独立目录：Windows 上历史临时文件可能被占用而无法删除。
 fs::path fresh_dir(const std::string& name) {
-  const auto dir = fs::current_path() / "build" / "unit_tmp" / name;
-  std::error_code ec;
-  fs::remove_all(dir, ec);
-  return dir;
+  static std::atomic<int> seq{0};
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  return fs::current_path() / "build" / "unit_tmp" /
+         (name + "_" + std::to_string(stamp) + "_" + std::to_string(++seq));
 }
 
 }  // namespace
