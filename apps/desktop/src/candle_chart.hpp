@@ -17,6 +17,7 @@ class CandleChart : public QWidget {
   [[nodiscard]] QString symbol() const { return symbol_; }
   void add_bar(const BarEvent& bar);
   void add_marker(const QString& symbol, qint64 ts, qint64 price_raw, bool buy);
+  void clear_markers();
 
  protected:
   void paintEvent(QPaintEvent* event) override;

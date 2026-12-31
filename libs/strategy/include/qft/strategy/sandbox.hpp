@@ -20,6 +20,13 @@ struct RunConfig {
   market::Timeframe timeframe{market::Timeframe::m1};
 };
 
+// 决策时刻的真实价格证据与模型输入窗口（供实验档案回溯）。
+struct DecisionInputSnapshot {
+  std::string decision_id;
+  market::Quote quote{};
+  std::vector<market::Bar> bars;
+};
+
 // 一次运行的全部可回放产物；fingerprint 用于确定性校验。
 struct RunResult {
   std::vector<engine::Decision> decisions;
@@ -29,6 +36,7 @@ struct RunResult {
   std::vector<market::Bar> bars;
   std::vector<market::Quote> flagged_quotes;
   std::vector<std::string> logs;
+  std::vector<DecisionInputSnapshot> decision_inputs;
   std::size_t quotes_processed{0};
   core::Money final_cash{};
   core::Money final_equity{};
@@ -67,6 +75,8 @@ class SandboxRunner {
   std::vector<market::Bar> closed_bars_;
   RunResult result_;
   core::Timestamp now_ts_{0};
+  market::Quote last_clean_quote_{};
+  std::vector<market::Bar> last_history_;
   std::uint64_t decision_seq_{0};
   bool started_{false};
   bool finished_{false};

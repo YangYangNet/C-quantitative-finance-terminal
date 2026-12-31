@@ -1,0 +1,6 @@
+#pragma once
+
+// 由 CMake 生成：ma_cross.cpp 源码 SHA-256 前 8 位。不要手改。
+namespace qft::strategy {
+inline constexpr const char* kMaCrossVersion = "ma-cross@1+${QFT_MA_CROSS_HASH}";
+}  // namespace qft::strategy

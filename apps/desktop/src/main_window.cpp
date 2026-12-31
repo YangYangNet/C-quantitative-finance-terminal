@@ -1,10 +1,14 @@
 #include "main_window.hpp"
 
 #include <QDateTime>
+#include <QDialog>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMetaObject>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSplitter>
 #include <QStatusBar>
@@ -12,6 +16,8 @@
 #include <QTableWidget>
 #include <QTimeZone>
 #include <QVBoxLayout>
+
+#include <utility>
 
 #include "qft/core/decimal.hpp"
 
@@ -56,7 +62,8 @@ void prepend_row(QTableWidget* table, const QStringList& cols, int max_rows = 50
 
 }  // namespace
 
-MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+MainWindow::MainWindow(QString data_root, QWidget* parent)
+    : QMainWindow(parent), data_root_(std::move(data_root)) {
   setWindowTitle("QFT · 虚拟资金决策沙盒（真实价格 / 虚拟资金 / 不进市场）");
   resize(1440, 900);
   setMinimumSize(1100, 700);
@@ -90,11 +97,15 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   build_status_bar();
   apply_theme(true);
 
-  worker_ = new SandboxWorker({"sh600519", "sz000001", "sh000001"});
+  worker_ = new SandboxWorker({"sh600519", "sz000001", "sh000001"}, data_root_);
   worker_->moveToThread(&thread_);
   connect(&thread_, &QThread::started, worker_, &SandboxWorker::begin);
   connect(this, &MainWindow::decisionRunningChanged, worker_,
           &SandboxWorker::setDecisionRunning, Qt::QueuedConnection);
+  connect(this, &MainWindow::settingsChanged, worker_, &SandboxWorker::applySettings,
+          Qt::QueuedConnection);
+  connect(this, &MainWindow::detailRequested, worker_, &SandboxWorker::requestDecisionDetail,
+          Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::quoteEvent, this, &MainWindow::on_quote, Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::barEvent, this, &MainWindow::on_bar, Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::decisionEvent, this, &MainWindow::on_decision,
@@ -108,6 +119,12 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
   connect(worker_, &SandboxWorker::statusEvent, this, &MainWindow::on_status,
           Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::runtimeLog, this, &MainWindow::on_log, Qt::QueuedConnection);
+  connect(worker_, &SandboxWorker::settingsApplied, this, &MainWindow::on_settings_applied,
+          Qt::QueuedConnection);
+  connect(worker_, &SandboxWorker::sessionReset, this, &MainWindow::on_session_reset,
+          Qt::QueuedConnection);
+  connect(worker_, &SandboxWorker::decisionDetail, this, &MainWindow::on_decision_detail,
+          Qt::QueuedConnection);
   thread_.start();
 }
 
@@ -237,12 +254,76 @@ QWidget* MainWindow::build_right_panel() {
   equity_label_ = add_kv("总权益");
   samples_label_ = add_kv("抛出样本");
 
-  auto* model = new QLabel("模型 ma-cross@1 · fast=5 slow=20 lots=100\n成交假设 滑点 2bp · 手续费 3bp", panel);
-  model->setObjectName("mutedNote");
-  model->setWordWrap(true);
-  lay->addWidget(model);
+  model_label_ = new QLabel("模型 ma_cross · 初始资金 10000000.00 · 滑点 2bp · 手续费 3bp\n"
+                            "参数 fast=5 slow=20 lots=100",
+                            panel);
+  model_label_->setObjectName("mutedNote");
+  model_label_->setWordWrap(true);
+  lay->addWidget(model_label_);
 
-  auto* reason_title = new QLabel("最近一次决策", panel);
+  auto* settings_title = new QLabel("实验设置（应用后归档上一轮并重启沙盒）", panel);
+  settings_title->setObjectName("mutedNote");
+  settings_title->setWordWrap(true);
+  lay->addWidget(settings_title);
+
+  auto* grid = new QWidget(panel);
+  auto* gl = new QGridLayout(grid);
+  gl->setContentsMargins(0, 0, 0, 0);
+  gl->setHorizontalSpacing(4);
+  gl->setVerticalSpacing(4);
+  auto muted = [&](const QString& text) {
+    auto* label = new QLabel(text, grid);
+    label->setObjectName("mutedNote");
+    return label;
+  };
+  auto field = [&](const QString& value) {
+    auto* edit = new QLineEdit(value, grid);
+    edit->setObjectName("inputField");
+    edit->setFixedHeight(22);
+    return edit;
+  };
+  cash_edit_ = field("10000000.00");
+  slippage_edit_ = field("2");
+  fee_edit_ = field("3");
+  fast_edit_ = field("5");
+  slow_edit_ = field("20");
+  lots_edit_ = field("100");
+
+  gl->addWidget(muted("初始资金"), 0, 0);
+  gl->addWidget(cash_edit_, 0, 1, 1, 3);
+  gl->addWidget(muted("滑点bp"), 1, 0);
+  gl->addWidget(slippage_edit_, 1, 1);
+  gl->addWidget(muted("手续费bp"), 1, 2);
+  gl->addWidget(fee_edit_, 1, 3);
+  gl->addWidget(muted("fast"), 2, 0);
+  gl->addWidget(fast_edit_, 2, 1);
+  gl->addWidget(muted("slow"), 2, 2);
+  gl->addWidget(slow_edit_, 2, 3);
+  gl->addWidget(muted("lots"), 3, 0);
+  gl->addWidget(lots_edit_, 3, 1);
+  auto* apply_button = new QPushButton("应用设置并重开", grid);
+  apply_button->setObjectName("ghostButton");
+  gl->addWidget(apply_button, 3, 2, 1, 2);
+  lay->addWidget(grid);
+
+  connect(apply_button, &QPushButton::clicked, this, [this] {
+    bool ok_cash = false, ok_slip = false, ok_fee = false, ok_fast = false, ok_slow = false,
+         ok_lots = false;
+    const int slippage = slippage_edit_->text().toInt(&ok_slip);
+    const int fee = fee_edit_->text().toInt(&ok_fee);
+    const int fast = fast_edit_->text().toInt(&ok_fast);
+    const int slow = slow_edit_->text().toInt(&ok_slow);
+    const int lots = lots_edit_->text().toInt(&ok_lots);
+    Q_UNUSED(ok_cash);
+    if (!ok_slip || !ok_fee || !ok_fast || !ok_slow || !ok_lots ||
+        cash_edit_->text().trimmed().isEmpty()) {
+      append_log("设置输入无效：请检查初始资金/滑点/手续费/fast/slow/lots");
+      return;
+    }
+    emit settingsChanged(cash_edit_->text().trimmed(), slippage, fee, "0.00", fast, slow, lots);
+  });
+
+  auto* reason_title = new QLabel("最近一次决策（双击决策行查看完整记录）", panel);
   reason_title->setObjectName("mutedNote");
   lay->addWidget(reason_title);
 
@@ -250,7 +331,7 @@ QWidget* MainWindow::build_right_panel() {
   latest_reason_label_->setObjectName("reasonLabel");
   latest_reason_label_->setWordWrap(true);
   latest_reason_label_->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-  latest_reason_label_->setMinimumHeight(80);
+  latest_reason_label_->setMinimumHeight(60);
   lay->addWidget(latest_reason_label_, 1);
 
   return panel;
@@ -269,6 +350,11 @@ QWidget* MainWindow::build_bottom_tabs() {
   bottom_tabs_->addTab(fill_table_, "虚拟成交");
   bottom_tabs_->addTab(position_table_, "持仓");
   bottom_tabs_->addTab(log_table_, "运行日志");
+  connect(decision_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
+    if (auto* item = decision_table_->item(row, 0)) {
+      emit detailRequested(item->text());
+    }
+  });
   return bottom_tabs_;
 }
 
@@ -301,6 +387,7 @@ void MainWindow::apply_theme(bool dark) {
                                 "QPushButton{background:#232a36;border:1px solid #323b4a;border-radius:4px;padding:5px 10px;color:#d7dce5;}"
                                 "QPushButton:hover{background:#2b3442;}"
                                 "#ghostButton{padding:4px 8px;}"
+                                "#inputField{background:#12151b;border:1px solid #2c3442;border-radius:3px;color:#d7dce5;padding:1px 4px;}"
                                 "#primaryButton{background:#2b4a7a;border-color:#3b62a0;font-weight:600;padding:8px 10px;}"
                                 "#primaryButton:hover{background:#345a94;}"
                                 "QTableWidget{background:#12151b;alternate-background-color:#161a22;gridline-color:#222731;}"
@@ -325,6 +412,7 @@ void MainWindow::apply_theme(bool dark) {
                                 "#stateLabel{color:#1f5fbf;}"
                                 "QPushButton{background:#eef1f6;border:1px solid #cbd3e0;border-radius:4px;padding:5px 10px;color:#1f2430;}"
                                 "QPushButton:hover{background:#e2e8f1;}"
+                                "#inputField{background:#ffffff;border:1px solid #cbd3e0;border-radius:3px;color:#1f2430;padding:1px 4px;}"
                                 "#primaryButton{background:#2b5fbf;border-color:#2b5fbf;color:#ffffff;font-weight:600;padding:8px 10px;}"
                                 "#primaryButton:hover{background:#2452a6;}"
                                 "QTableWidget{background:#ffffff;alternate-background-color:#f7f9fc;gridline-color:#e2e7ef;}"
@@ -454,4 +542,29 @@ void MainWindow::on_log(const QString& message) {
 
 void MainWindow::append_log(const QString& text) {
   prepend_row(log_table_, {QDateTime::currentDateTime().toString("HH:mm:ss"), text}, 1000);
+}
+
+void MainWindow::on_settings_applied(const QString& summary) {
+  if (model_label_) model_label_->setText("模型 ma_cross\n" + summary);
+  append_log("设置已应用: " + summary);
+}
+
+void MainWindow::on_session_reset() {
+  decision_table_->setRowCount(0);
+  fill_table_->setRowCount(0);
+  position_table_->setRowCount(0);
+  if (chart_) chart_->clear_markers();
+  append_log("沙盒已按新设置重启（停机期间不补算，旧轮已归档）");
+}
+
+void MainWindow::on_decision_detail(const QString& decisionId, const QString& text) {
+  QDialog dialog(this);
+  dialog.setWindowTitle("决策详情 · " + decisionId);
+  dialog.resize(760, 460);
+  auto* layout = new QVBoxLayout(&dialog);
+  auto* view = new QPlainTextEdit(&dialog);
+  view->setReadOnly(true);
+  view->setPlainText(text);
+  layout->addWidget(view);
+  dialog.exec();
 }

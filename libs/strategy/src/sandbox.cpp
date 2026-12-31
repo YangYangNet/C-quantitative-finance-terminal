@@ -58,6 +58,7 @@ StrategyContext SandboxRunner::make_context() {
       if (out.size() == n) break;
     }
     std::reverse(out.begin(), out.end());
+    last_history_ = out;
     return out;
   };
   ctx.publish = [this](engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
@@ -80,6 +81,12 @@ void SandboxRunner::publish(engine::DecisionAction action, const std::string& sy
   d.reason = std::move(reason);
   d.model_version = std::string(strategy_.version());
   result_.decisions.push_back(d);
+
+  DecisionInputSnapshot snapshot;
+  snapshot.decision_id = d.decision_id;
+  snapshot.quote = last_clean_quote_;
+  snapshot.bars = last_history_;
+  result_.decision_inputs.push_back(std::move(snapshot));
 
   const auto submitted = broker_.submit(d);
   if (!submitted.has_value()) {
@@ -118,6 +125,8 @@ core::VoidResult SandboxRunner::on_quote(const market::Quote& quote) {
     result_.final_equity = ledger_.equity();
     return core::make_void_ok();
   }
+
+  last_clean_quote_ = gated;
 
   // 行情与盯市常驻；成交只在决策运行时发生。
   engine::StepResult step = broker_.on_quote(gated, running_);

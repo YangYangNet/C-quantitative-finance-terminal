@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qft/strategy/strategy.hpp"
+#include "qft/strategy/version_generated.hpp"
 
 namespace qft::strategy {
 
@@ -9,7 +10,7 @@ namespace qft::strategy {
 class MaCrossStrategy final : public Strategy {
  public:
   [[nodiscard]] std::string_view name() const noexcept override { return "ma_cross"; }
-  [[nodiscard]] std::string_view version() const noexcept override { return "ma-cross@1"; }
+  [[nodiscard]] std::string_view version() const noexcept override { return kMaCrossVersion; }
   [[nodiscard]] ParamSchema schema() const override;
 
   void on_start(StrategyContext& ctx) override;

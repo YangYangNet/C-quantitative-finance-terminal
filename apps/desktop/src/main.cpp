@@ -36,7 +36,9 @@ int main(int argc, char** argv) {
     QDir::setCurrent(repo_root);
   }
 
-  MainWindow window;
+  const QString data_root = repo_root.isEmpty() ? QStringLiteral("data")
+                                                : QDir(repo_root).filePath("data");
+  MainWindow window(data_root);
   window.show();
 
   // 开发自检：--screenshot <png> 在若干秒后抓取窗口并退出，用于无人工介入的界面验证。

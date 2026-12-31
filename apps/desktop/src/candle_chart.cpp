@@ -49,6 +49,11 @@ void CandleChart::add_marker(const QString& symbol, qint64 ts, qint64 price_raw,
   if (symbol == symbol_) update();
 }
 
+void CandleChart::clear_markers() {
+  markers_.clear();
+  update();
+}
+
 void CandleChart::paintEvent(QPaintEvent* event) {
   (void)event;
   QPainter p(this);

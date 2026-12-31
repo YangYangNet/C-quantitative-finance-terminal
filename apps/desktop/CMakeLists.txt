@@ -30,6 +30,7 @@ target_link_libraries(qft-desktop PRIVATE
   qft_market
   qft_engine
   qft_strategy
+  qft_archive
   Qt6::Core
   Qt6::Gui
   Qt6::Widgets

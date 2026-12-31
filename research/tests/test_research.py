@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""研究层测试：留出段隔离、统计判据、完整闭环与候选模型可加载。"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "research"))
+
+from qft_research.archive import load_experiment  # noqa: E402
+from qft_research.guard import HoldoutGuard, HoldoutViolation, SegmentedQuotes  # noqa: E402
+from qft_research.stats import bonferroni, one_sample_t_pvalue  # noqa: E402
+from qft_research.study import evaluate_holdout, run_study  # noqa: E402
+
+FIXTURE = REPO / "tests" / "data" / "ma_cross_65min.txt"
+CLI_ARG = sys.argv[1] if len(sys.argv) > 1 else None
+if CLI_ARG:
+    sys.argv = [sys.argv[0]]
+
+
+def find_cli() -> str:
+    if CLI_ARG:
+        return CLI_ARG
+    for preset in ("release", "core-only"):
+        candidate = REPO / "build" / preset / "bin" / "qft-cli.exe"
+        if candidate.is_file():
+            return str(candidate)
+    raise FileNotFoundError("未找到 qft-cli.exe")
+
+
+class HoldoutAndStats(unittest.TestCase):
+    def test_holdout_guard_blocks_before_finalize(self) -> None:
+        guard = HoldoutGuard()
+        with self.assertRaises(HoldoutViolation):
+            guard.require("holdout", "optimization")
+        self.assertEqual(guard.attempts_blocked, 1)
+        summary = guard.summary()
+        self.assertTrue(summary["locked_during_optimization"])
+        self.assertEqual(summary["optimization_holdout_reads"], 0)
+        guard.finalize()
+        guard.require("holdout", "evaluation")
+        self.assertEqual(guard.summary()["optimization_holdout_reads"], 0)
+
+    def test_statistics_and_edge_verdict(self) -> None:
+        self.assertEqual(one_sample_t_pvalue([]), 1.0)
+        self.assertEqual(one_sample_t_pvalue([0.01]), 1.0)
+        self.assertEqual(one_sample_t_pvalue([-0.01, -0.02, -0.03]), 1.0)
+        strong = one_sample_t_pvalue([0.01, 0.012, 0.008, 0.011, 0.009, 0.013])
+        self.assertLess(strong, 0.05)
+        self.assertAlmostEqual(bonferroni(0.01, 5), 0.05)
+        self.assertEqual(bonferroni(0.3, 5), 1.0)
+
+        pnls = [1_000_000] * 8  # 每笔 +0.01（初始资金 1e8）
+        report, _ = evaluate_holdout(
+            pnls,
+            initial_cash_raw=100_000_000,
+            final_equity_raw=100_800_000,
+            equity_points=[100_000_000, 100_800_000],
+            trials=1,
+            alpha=0.05,
+            min_trades=5,
+            slippage_results=[(2, 100_800_000, 8), (10, 100_700_000, 8)],
+        )
+        # 方差为 0 时 t 检验无法拒绝原假设，必须判 no_edge，不能虚报有效。
+        self.assertEqual(report["conclusion"], "no_edge")
+        self.assertEqual(report["verdict"], "本轮无有效 edge")
+
+        varied = [1_000_000, 1_200_000, 800_000, 1_100_000, 900_000, 1_050_000]
+        report_edge, _ = evaluate_holdout(
+            varied,
+            initial_cash_raw=100_000_000,
+            final_equity_raw=101_050_000,
+            equity_points=[100_000_000, 101_050_000],
+            trials=1,
+            alpha=0.05,
+            min_trades=5,
+            slippage_results=[(2, 101_050_000, 6), (10, 100_900_000, 6)],
+        )
+        self.assertEqual(report_edge["conclusion"], "edge")
+        self.assertTrue(report_edge["significant"])
+
+    def test_study_end_to_end_reproducible_and_candidate_loadable(self) -> None:
+        cli = find_cli()
+        tmp_root = REPO / "build" / "unit_tmp"
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix="research_study_", dir=tmp_root))
+        try:
+            exp_root = work / "exp"
+            proc = subprocess.run(
+                [
+                    cli,
+                    "sandbox",
+                    "--file",
+                    str(FIXTURE),
+                    "--symbols",
+                    "sh600519",
+                    "--fast",
+                    "5",
+                    "--slow",
+                    "20",
+                    "--lots",
+                    "100",
+                    "--archive-dir",
+                    str(exp_root),
+                ],
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            exp_dir = next((exp_root / "experiments").iterdir())
+
+            # 守卫：直接尝试在定稿前读取留出段必须失败并留痕。
+            guard = HoldoutGuard()
+            quotes = SegmentedQuotes(exp_dir / "quotes.jsonl", guard)
+            with self.assertRaises(HoldoutViolation):
+                quotes.load("holdout", "optimization")
+            self.assertEqual(guard.attempts_blocked, 1)
+
+            out1 = work / "study1"
+            out2 = work / "study2"
+            study1 = run_study(
+                exp_dir,
+                out1,
+                fast_grid=[2, 3, 5],
+                slow_grid=[4, 6, 10],
+                lots_grid=[100],
+                min_trades=5,
+            )
+            study2 = run_study(
+                exp_dir,
+                out2,
+                fast_grid=[2, 3, 5],
+                slow_grid=[4, 6, 10],
+                lots_grid=[100],
+                min_trades=5,
+            )
+            self.assertEqual(study1, study2)
+            for name in ("study.json", "candidate.toml", "holdout_lock.json", "trades.csv", "metrics.json"):
+                self.assertEqual((out1 / name).read_text(encoding="utf-8"),
+                                 (out2 / name).read_text(encoding="utf-8"), name)
+
+            holdout = study1["holdout"]
+            self.assertEqual(holdout["conclusion"], "no_edge")
+            self.assertEqual(holdout["verdict"], "本轮无有效 edge")
+            self.assertEqual(len(holdout["slippage_sensitivity"]), 2)
+            self.assertGreaterEqual(holdout["trials"], 2)
+            lock = json.loads((out1 / "holdout_lock.json").read_text(encoding="utf-8"))
+            self.assertTrue(lock["locked_during_optimization"])
+            self.assertEqual(lock["optimization_holdout_reads"], 0)
+            self.assertIn("model_finalized", [e.get("event") for e in lock["events"]])
+
+            # 候选文件直接交给 C++ 执行侧加载运行。
+            cand_root = work / "cand_exp"
+            proc = subprocess.run(
+                [
+                    cli,
+                    "sandbox",
+                    "--file",
+                    str(FIXTURE),
+                    "--candidate",
+                    str(out1 / "candidate.toml"),
+                    "--symbols",
+                    "sh600519",
+                    "--archive-dir",
+                    str(cand_root),
+                ],
+                cwd=REPO,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cand_exp = next((cand_root / "experiments").iterdir())
+            cand_meta = load_experiment(cand_exp)
+            self.assertEqual(cand_meta["model"], "ma_cross")
+            self.assertEqual(cand_meta["params"], study1["selected"]["params"])
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

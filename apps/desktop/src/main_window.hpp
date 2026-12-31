@@ -11,6 +11,7 @@
 #include "sandbox_worker.hpp"
 
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QTableWidget;
 class QTabWidget;
@@ -20,11 +21,14 @@ class QTabWidget;
 class MainWindow : public QMainWindow {
   Q_OBJECT
  public:
-  explicit MainWindow(QWidget* parent = nullptr);
+  explicit MainWindow(QString data_root = QStringLiteral("data"), QWidget* parent = nullptr);
   ~MainWindow() override;
 
  signals:
   void decisionRunningChanged(bool running);
+  void settingsChanged(const QString& cash, int slippageBps, int feeBps, const QString& minFee,
+                       int fast, int slow, int lots);
+  void detailRequested(const QString& decisionId);
 
  private slots:
   void on_quote(const QuoteEvent& ev);
@@ -42,6 +46,9 @@ class MainWindow : public QMainWindow {
   void on_log(const QString& message);
   void on_toggle_running();
   void on_watch_selected();
+  void on_settings_applied(const QString& summary);
+  void on_session_reset();
+  void on_decision_detail(const QString& decisionId, const QString& text);
 
  private:
   QWidget* build_top_bar();
@@ -53,6 +60,7 @@ class MainWindow : public QMainWindow {
   void append_log(const QString& text);
   void update_watch_row(const QuoteEvent& ev);
 
+  QString data_root_;
   QThread thread_;
   SandboxWorker* worker_{nullptr};
   CandleChart* chart_{nullptr};
@@ -73,8 +81,15 @@ class MainWindow : public QMainWindow {
   QLabel* equity_label_{nullptr};
   QLabel* samples_label_{nullptr};
   QLabel* latest_reason_label_{nullptr};
+  QLabel* model_label_{nullptr};
   QPushButton* running_button_{nullptr};
   QPushButton* theme_button_{nullptr};
+  QLineEdit* cash_edit_{nullptr};
+  QLineEdit* slippage_edit_{nullptr};
+  QLineEdit* fee_edit_{nullptr};
+  QLineEdit* fast_edit_{nullptr};
+  QLineEdit* slow_edit_{nullptr};
+  QLineEdit* lots_edit_{nullptr};
 
   bool dark_{true};
   bool running_{true};

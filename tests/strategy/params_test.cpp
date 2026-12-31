@@ -49,7 +49,8 @@ TEST(StrategyRegistry, CreatesBuiltinMaCross) {
   auto s = strategy::StrategyRegistry::instance().create("ma_cross");
   ASSERT_NE(s, nullptr);
   EXPECT_EQ(s->name(), "ma_cross");
-  EXPECT_EQ(s->version(), "ma-cross@1");
+  EXPECT_EQ(s->version().rfind("ma-cross@1+", 0), 0u);
+  EXPECT_EQ(s->version().size(), std::string_view("ma-cross@1+").size() + 8u);
   EXPECT_EQ(s->schema().specs().size(), 3u);
   EXPECT_EQ(strategy::StrategyRegistry::instance().create("missing"), nullptr);
 }

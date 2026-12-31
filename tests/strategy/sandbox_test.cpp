@@ -89,7 +89,8 @@ TEST(MaCrossSandbox, GoldenCrossBuysAndDeathCrossExitsWithSample) {
   ASSERT_EQ(res.decisions.size(), 2u) << "应只有一次金叉买入与一次死叉撤出";
   EXPECT_EQ(res.decisions[0].action, engine::DecisionAction::buy);
   EXPECT_EQ(res.decisions[0].qty, 100);
-  EXPECT_EQ(res.decisions[0].model_version, "ma-cross@1");
+  EXPECT_EQ(res.decisions[0].model_version, strategy::MaCrossStrategy().version());
+  EXPECT_EQ(res.decisions[0].model_version.rfind("ma-cross@1+", 0), 0u);
   EXPECT_NE(res.decisions[0].reason.find("金叉"), std::string::npos);
   EXPECT_EQ(res.decisions[1].action, engine::DecisionAction::exit);
   EXPECT_NE(res.decisions[1].reason.find("死叉"), std::string::npos);
@@ -172,6 +173,44 @@ TEST(MaCrossSandbox, StopBlocksNewDecisionsButKeepsMarkingAndDoesNotBackfill) {
   EXPECT_EQ(runner.result().decisions.size(), 1u);
   EXPECT_EQ(runner.result().fills.size(), 1u);
   EXPECT_EQ(runner.ledger().position_qty("sh600519"), 100);
+}
+
+TEST(MaCrossSandbox, CustomStrategyNeedsOnlyInterfaceAndRegistry) {
+  class ProbeStrategy final : public strategy::Strategy {
+   public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "probe"; }
+    [[nodiscard]] std::string_view version() const noexcept override { return "probe@1"; }
+    [[nodiscard]] strategy::ParamSchema schema() const override {
+      strategy::ParamSchema s;
+      s.add(strategy::ParamSpec{"lots", strategy::ParamType::integer, "10", true, 1.0, 1000.0,
+                                "测试数量"});
+      return s;
+    }
+    void on_bar(strategy::StrategyContext& ctx, const market::Bar& bar) override {
+      if (ctx.position_qty(bar.symbol) == 0) {
+        ctx.decide(engine::DecisionAction::buy, bar.symbol, ctx.param_int("lots"), "probe buy");
+      }
+    }
+  };
+
+  strategy::StrategyRegistry::instance().register_factory(
+      "unit_probe", [] { return std::make_unique<ProbeStrategy>(); });
+  auto strat = strategy::StrategyRegistry::instance().create("unit_probe");
+  ASSERT_NE(strat, nullptr);
+  const auto params = strat->schema().validate({{"lots", "20"}});
+  ASSERT_TRUE(params.has_value());
+
+  const auto quotes = series();
+  strategy::RunConfig cfg = config("1000000.00");
+  strategy::SandboxRunner runner(cfg, *strat, *params);
+  ASSERT_TRUE(runner.start().has_value());
+  for (const auto& q : quotes) ASSERT_TRUE(runner.on_quote(q).has_value());
+  ASSERT_TRUE(runner.stop().has_value());
+  ASSERT_FALSE(runner.result().decisions.empty());
+  EXPECT_EQ(runner.result().decisions.front().qty, 20);
+  EXPECT_EQ(runner.result().decisions.front().model_version, "probe@1");
+  EXPECT_FALSE(runner.result().fills.empty());
+  EXPECT_GE(runner.ledger().position_qty("sh600519"), 0);
 }
 
 TEST(MaCrossSandbox, FlaggedQuotesAreDisclosedButNeverTradedOrAggregated) {
