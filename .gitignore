@@ -1,0 +1,29 @@
+# Local build outputs and caches
+build/
+vcpkg_installed/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.exe
+*.dll
+
+# Runtime data (never commit market data, logs or experiment archives)
+data/
+logs/
+*.log
+*.duckdb
+*.parquet
+
+# Editor / OS
+.vs/
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+
+# Personal notes (not part of the repository)
+.workbuddy/

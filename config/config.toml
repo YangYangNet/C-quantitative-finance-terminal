@@ -1,0 +1,6 @@
+[data]
+root = "data"
+
+[logging]
+dir = "logs"
+level = "info"
