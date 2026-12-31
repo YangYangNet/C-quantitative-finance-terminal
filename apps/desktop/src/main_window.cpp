@@ -399,6 +399,7 @@ QWidget* MainWindow::build_top_bar() {
 
   command_button_ = new QPushButton("命令搜索", bar);
   command_button_->setObjectName("ghostButton");
+  command_button_->setIconSize(QSize(16, 16));
   command_button_->setToolTip("Ctrl+K 打开命令面板");
   command_button_->setIcon(make_line_icon("command", QColor(0xd7, 0xdc, 0xe5)));
   icon_buttons_.push_back({command_button_, "command"});
@@ -407,6 +408,8 @@ QWidget* MainWindow::build_top_bar() {
 
   theme_button_ = new QPushButton(bar);
   theme_button_->setObjectName("ghostButton");
+  theme_button_->setFixedSize(32, 28);
+  theme_button_->setIconSize(QSize(16, 16));
   theme_button_->setToolTip("切换深浅主题（Ctrl+T）");
   theme_button_->setIcon(make_line_icon("sun", QColor(0xd7, 0xdc, 0xe5)));
   icon_buttons_.push_back({theme_button_, "sun"});
@@ -415,6 +418,8 @@ QWidget* MainWindow::build_top_bar() {
 
   settings_button_ = new QPushButton(bar);
   settings_button_->setObjectName("ghostButton");
+  settings_button_->setFixedSize(32, 28);
+  settings_button_->setIconSize(QSize(16, 16));
   settings_button_->setToolTip("图表与配色设置");
   settings_button_->setIcon(make_line_icon("settings", QColor(0xd7, 0xdc, 0xe5)));
   icon_buttons_.push_back({settings_button_, "settings"});

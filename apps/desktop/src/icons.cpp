@@ -8,41 +8,94 @@
 
 namespace {
 
+// 自绘 SVG 风格路径：支持 M/L/H/V/C/Z 与多组坐标（空格或逗号分隔），
+// 路径以 24×24 坐标书写，由调用方统一缩放。不引入 QtSvg 依赖。
 void draw_path(QPainter& p, const QString& d) {
-  // 以 24×24 坐标描述，按需缩放。
   QPainterPath path;
-  // 极简 SVG path 解析：支持 M/L/H/V/Z 与数字（图标内部使用，不引入外部依赖）。
-  const QStringList tokens = d.split(' ', Qt::SkipEmptyParts);
-  double cx = 0, cy = 0;
-  QChar cmd;
-  for (const QString& token : tokens) {
-    if (token.size() == 1 && token[0].isLetter()) {
-      cmd = token[0];
-      if (cmd == 'Z') path.closeSubpath();
-      continue;
+  const int n = d.size();
+  int i = 0;
+  auto skip_sep = [&] {
+    while (i < n && (d[i].isSpace() || d[i] == ',')) ++i;
+  };
+  auto next_number = [&](double& out) -> bool {
+    skip_sep();
+    const int start = i;
+    while (i < n &&
+           (d[i].isDigit() || d[i] == '-' || d[i] == '+' || d[i] == '.' || d[i] == 'e' ||
+            d[i] == 'E')) {
+      ++i;
     }
-    QStringList parts = token.split(',', Qt::SkipEmptyParts);
-    auto num = [&](int idx) { return idx < parts.size() ? parts[idx].toDouble() : 0.0; };
-    if (cmd == 'M') {
-      cx = num(0);
-      cy = num(1);
-      path.moveTo(cx, cy);
-      cmd = 'L';
-    } else if (cmd == 'L') {
-      cx = num(0);
-      cy = num(1);
-      path.lineTo(cx, cy);
-    } else if (cmd == 'H') {
-      cx = num(0);
-      path.lineTo(cx, cy);
-    } else if (cmd == 'V') {
-      cy = num(0);
-      path.lineTo(cx, cy);
-    } else if (cmd == 'C') {
-      if (parts.size() >= 6) {
-        path.cubicTo(num(0), num(1), num(2), num(3), num(4), num(5));
-        cx = num(4);
-        cy = num(5);
+    if (start == i) return false;
+    bool ok = false;
+    out = d.mid(start, i - start).toDouble(&ok);
+    return ok;
+  };
+  const auto is_cmd = [&](int pos) {
+    return pos < n && d[pos].isLetter() && d[pos] != 'e' && d[pos] != 'E';
+  };
+
+  char cmd = 0;
+  double cx = 0.0, cy = 0.0, sx = 0.0, sy = 0.0;
+  while (true) {
+    skip_sep();
+    if (i >= n) break;
+    if (is_cmd(i)) {
+      cmd = d[i].toLatin1();
+      ++i;
+      if (cmd == 'Z' || cmd == 'z') {
+        path.closeSubpath();
+        cx = sx;
+        cy = sy;
+        continue;
+      }
+    }
+    switch (cmd) {
+      case 'M': {
+        double x = 0.0, y = 0.0;
+        if (!next_number(x) || !next_number(y)) return;
+        cx = sx = x;
+        cy = sy = y;
+        path.moveTo(cx, cy);
+        cmd = 'L';  // 后续坐标对按 L 处理
+        break;
+      }
+      case 'L': {
+        double x = 0.0, y = 0.0;
+        if (!next_number(x) || !next_number(y)) return;
+        cx = x;
+        cy = y;
+        path.lineTo(cx, cy);
+        break;
+      }
+      case 'H': {
+        double x = 0.0;
+        if (!next_number(x)) return;
+        cx = x;
+        path.lineTo(cx, cy);
+        break;
+      }
+      case 'V': {
+        double y = 0.0;
+        if (!next_number(y)) return;
+        cy = y;
+        path.lineTo(cx, cy);
+        break;
+      }
+      case 'C': {
+        double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0, x = 0.0, y = 0.0;
+        if (!next_number(x1) || !next_number(y1) || !next_number(x2) || !next_number(y2) ||
+            !next_number(x) || !next_number(y)) {
+          return;
+        }
+        path.cubicTo(x1, y1, x2, y2, x, y);
+        cx = x;
+        cy = y;
+        break;
+      }
+      default: {
+        // 未支持的指令：跳过该字母后继续，避免死循环。
+        if (i < n && !is_cmd(i)) ++i;
+        break;
       }
     }
   }
