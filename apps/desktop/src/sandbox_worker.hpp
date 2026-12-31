@@ -76,6 +76,8 @@ class SandboxWorker : public QObject {
   void emit_stats();
   bool ensure_instruments();
   [[nodiscard]] bool is_valid_symbol(const QString& symbol) const;
+  // 可交易标的：指数仅用于行情展示与图表，不进入决策引擎与虚拟成交。
+  [[nodiscard]] bool is_tradable_symbol(const QString& symbol) const;
 
   QStringList symbols_;
   QString data_root_;

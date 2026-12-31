@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -22,6 +23,9 @@ struct RunConfig {
   std::int64_t timer_interval_ns{0};
   // 重启时恢复模型内部状态的序列化字符串（空表示全新状态）。
   std::string initial_state;
+  // 允许模型做决策的标的白名单；为空表示全部标的。非白名单标的（如指数）
+  // 仍会聚合 Bar 供图表/档案使用，但不会触发 on_bar 决策与虚拟成交。
+  std::set<std::string> strategy_symbols;
 };
 
 // 决策时刻的真实价格证据与模型输入窗口（供实验档案回溯）。

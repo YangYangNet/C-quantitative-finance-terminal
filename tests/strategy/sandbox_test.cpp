@@ -406,3 +406,17 @@ TEST(MaCrossSandbox, WarmupHistorySeedsModelWithoutLeakingIntoResult) {
   ASSERT_TRUE(cold.stop().has_value());
   EXPECT_TRUE(cold.result().decisions.empty());
 }
+
+TEST(MaCrossSandbox, StrategySymbolAllowlistSkipsDecisionsForIndexLikeSymbols) {
+  strategy::MaCrossStrategy strat;
+  strategy::RunConfig cfg = config("10000000.00");
+  // 白名单里没有 sh600519（模拟指数只聚合不交易）：Bar 仍产出，但不产生任何决策。
+  cfg.strategy_symbols.insert("sz000001");
+  strategy::SandboxRunner runner(cfg, strat, params({}));
+  ASSERT_TRUE(runner.start().has_value());
+  for (const auto& q : series()) ASSERT_TRUE(runner.on_quote(q).has_value());
+  ASSERT_TRUE(runner.stop().has_value());
+  EXPECT_TRUE(runner.result().decisions.empty());
+  EXPECT_TRUE(runner.result().fills.empty());
+  EXPECT_EQ(runner.result().bars.size(), 64u);
+}

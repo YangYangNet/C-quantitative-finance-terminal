@@ -225,7 +225,9 @@ core::VoidResult SandboxRunner::on_quote(const market::Quote& quote) {
     closed_bars_.push_back(bar);
     result_.bars.push_back(bar);
     absorb(broker_.on_bar(bar, running_));
-    if (running_ && !result_.model_disabled) {
+    const bool strategy_enabled = config_.strategy_symbols.empty() ||
+                                  config_.strategy_symbols.count(bar.symbol) > 0;
+    if (running_ && strategy_enabled && !result_.model_disabled) {
       try {
         StrategyContext ctx = make_context();
         strategy_.on_bar(ctx, bar);

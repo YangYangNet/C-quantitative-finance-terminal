@@ -47,6 +47,9 @@ class MainWindow : public QMainWindow {
   explicit MainWindow(QString data_root = QStringLiteral("data"), QWidget* parent = nullptr);
   ~MainWindow() override;
 
+  // 打开合约选择器（可视化列表），把勾选的合约批量加入当前分组。
+  void open_symbol_picker();
+
  signals:
   void decisionRunningChanged(bool running);
   void settingsChanged(const SettingsRequest& req);

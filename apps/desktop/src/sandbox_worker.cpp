@@ -93,6 +93,13 @@ bool SandboxWorker::is_valid_symbol(const QString& symbol) const {
   return instruments_ && instruments_->find(symbol.toStdString()) != nullptr;
 }
 
+bool SandboxWorker::is_tradable_symbol(const QString& symbol) const {
+  if (!instruments_) return false;
+  const auto* inst = instruments_->find(symbol.toStdString());
+  if (inst == nullptr) return false;
+  return inst->product != "index";
+}
+
 void SandboxWorker::begin() {
   timer_ = new QTimer(this);
   connect(timer_, &QTimer::timeout, this, &SandboxWorker::poll);
@@ -179,6 +186,9 @@ void SandboxWorker::startRunner() {
   cfg.assumptions.max_volume_ratio_bps = settings_.max_volume_ratio_bps;
   cfg.assumptions.pricing = pricing;
   cfg.timeframe = timeframe;
+  for (const auto& sym : symbols_) {
+    if (is_tradable_symbol(sym)) cfg.strategy_symbols.insert(sym.toStdString());
+  }
 
   runner_ = std::make_unique<qft::strategy::SandboxRunner>(cfg, *strategy_, *params);
   runner_->set_decision_running(running_);
@@ -273,7 +283,7 @@ void SandboxWorker::load_history(const QStringList& symbols) {
       be.quality = static_cast<int>(b.quality);
       ev.bars.push_back(be);
     }
-    if (runner_) runner_->warmup_history(*history);
+    if (runner_ && is_tradable_symbol(sym)) runner_->warmup_history(*history);
     emit historyEvent(ev);
     if (history->empty()) {
       emit runtimeLog(QString("历史预热 %1 · 周期 %2 · 暂无历史 Bar").arg(sym, settings_.timeframe));

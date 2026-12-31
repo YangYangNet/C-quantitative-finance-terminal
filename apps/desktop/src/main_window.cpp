@@ -59,6 +59,7 @@
 
 #include "equity_curve.hpp"
 #include "icons.hpp"
+#include "instrument_picker.hpp"
 #include "qft/core/decimal.hpp"
 #include "qft/market/instrument.hpp"
 #include "qft/market/types.hpp"
@@ -488,13 +489,7 @@ QWidget* MainWindow::build_watchlist() {
   add_btn->setToolTip("添加合约到当前分组（Ctrl+N）");
   add_btn->setIcon(make_line_icon("plus", QColor(0xd7, 0xdc, 0xe5)));
   icon_buttons_.push_back({add_btn, "plus"});
-  connect(add_btn, &QPushButton::clicked, this, [this] {
-    bool ok = false;
-    const QString text = QInputDialog::getText(
-        this, "添加自选", "输入合约代码（如 600519 / sh600519 / 000001.SZ）：", QLineEdit::Normal,
-        QString(), &ok);
-    if (ok && !text.trimmed().isEmpty()) add_symbol_to_group(text.trimmed());
-  });
+  connect(add_btn, &QPushButton::clicked, this, [this] { open_symbol_picker(); });
   tbl->addWidget(add_btn);
   auto* remove_btn = new QPushButton(toolbar);
   remove_btn->setObjectName("ghostButton");
@@ -702,6 +697,47 @@ void MainWindow::add_symbol_to_group(const QString& raw) {
   reload_watch_tabs();
   sync_worker_symbols();
   select_symbol(sym);
+}
+
+void MainWindow::open_symbol_picker() {
+  auto reg = qft::market::InstrumentRegistry::load_csv("config/instruments.csv");
+  if (!reg.has_value()) {
+    toast("合约元数据加载失败：" + QString::fromStdString(reg.error().message));
+    append_log("添加自选失败：无法读取合约元数据");
+    return;
+  }
+  std::vector<qft::market::Instrument> items;
+  items.reserve(reg->size());
+  for (const auto& [code, inst] : reg->all()) items.push_back(inst);
+
+  InstrumentPickerDialog dlg(std::move(items), groups_.value(current_group_), current_group_,
+                             this);
+  if (dlg.exec() != QDialog::Accepted) return;
+  const QStringList picked = dlg.selected_symbols();
+  if (picked.isEmpty()) return;
+
+  int added = 0;
+  for (const auto& sym : picked) {
+    if (groups_[current_group_].contains(sym)) continue;
+    if (!instrument_names_.contains(sym)) {
+      append_log("添加自选忽略未登记合约: " + sym);
+      continue;
+    }
+    groups_[current_group_].push_back(sym);
+    ++added;
+  }
+  if (added == 0) {
+    toast("所选合约均已在当前分组中");
+    return;
+  }
+  save_groups();
+  reload_watch_tabs();
+  sync_worker_symbols();
+  select_symbol(picked.last());
+  toast(QString("已添加 %1 只合约到「%2」").arg(added).arg(current_group_));
+  append_log(QString("自选新增 %1 只到「%2」: %3")
+                 .arg(added)
+                 .arg(current_group_, picked.join(", ")));
 }
 
 void MainWindow::remove_selected_symbol() {
@@ -1475,13 +1511,8 @@ void MainWindow::register_commands() {
     status_record_label_->setText(recording_ ? "录制 开" : "录制 关");
     emit recordingChanged(recording_);
   });
-  add("add_symbol", "添加自选合约", "需已登记合约元数据", "Ctrl+N", [this] {
-    bool ok = false;
-    const QString text = QInputDialog::getText(
-        this, "添加自选", "输入合约代码（如 600519 / sh600519 / 000001.SZ）：", QLineEdit::Normal,
-        QString(), &ok);
-    if (ok && !text.trimmed().isEmpty()) add_symbol_to_group(text.trimmed());
-  });
+  add("add_symbol", "添加自选合约", "从合约列表可视化选择", "Ctrl+N",
+      [this] { open_symbol_picker(); });
   add("retry", "重试行情拉取", "立即重试当前行情源", "F5", [this] {
     QMetaObject::invokeMethod(worker_, "retryNow", Qt::QueuedConnection);
   });

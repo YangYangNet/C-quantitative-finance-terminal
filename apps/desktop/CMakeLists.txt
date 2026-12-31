@@ -19,6 +19,8 @@ qt_add_executable(qft-desktop
   src/equity_curve.hpp
   src/icons.cpp
   src/icons.hpp
+  src/instrument_picker.cpp
+  src/instrument_picker.hpp
   src/toast.cpp
   src/toast.hpp
   src/events.hpp

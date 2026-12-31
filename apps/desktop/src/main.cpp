@@ -43,6 +43,11 @@ int main(int argc, char** argv) {
   MainWindow window(data_root);
   window.show();
 
+  // 开发自检：QFT_OPEN_PICKER=1 自动弹出合约选择器，配合 --screenshot 验证对话框。
+  if (qEnvironmentVariableIsSet("QFT_OPEN_PICKER")) {
+    QTimer::singleShot(1200, &window, [&window] { window.open_symbol_picker(); });
+  }
+
   // 开发自检：--screenshot <png> 在若干秒后抓取窗口并退出，用于无人工介入的界面验证。
   const QStringList args = app.arguments();
   const int shotIdx = args.indexOf("--screenshot");
@@ -53,7 +58,13 @@ int main(int argc, char** argv) {
     const int env_delay = qEnvironmentVariableIntValue("QFT_SHOT_DELAY_MS", &ok);
     if (ok && env_delay > 0) delay_ms = env_delay;
     QTimer::singleShot(delay_ms, &app, [&window, &app, path] {
-      window.grab().save(path);
+      QWidget* target = QApplication::activeWindow();
+      if (target == nullptr || target == &window) {
+        window.grab().save(path);
+      } else {
+        target->grab().save(path);
+        target->close();
+      }
       app.quit();
     });
   }
