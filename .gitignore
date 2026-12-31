@@ -10,8 +10,8 @@ vcpkg_installed/
 *.dll
 
 # Runtime data (never commit market data, logs or experiment archives)
-data/
-logs/
+/data/
+/logs/
 *.log
 *.duckdb
 *.parquet
