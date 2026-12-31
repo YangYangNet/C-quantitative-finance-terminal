@@ -835,14 +835,14 @@ QWidget* MainWindow::build_right_panel() {
   bank->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
   lay->addWidget(bank);
 
-  running_button_ = new QPushButton("■ 停止决策", panel);
+  running_button_ = new QPushButton("开始决策", panel);
   running_button_->setObjectName("primaryButton");
-  running_button_->setIcon(make_line_icon("stop", QColor(0xff, 0xff, 0xff)));
-  icon_buttons_.push_back({running_button_, "stop"});
+  running_button_->setIcon(make_line_icon("play", QColor(0xff, 0xff, 0xff)));
+  icon_buttons_.push_back({running_button_, "play"});
   connect(running_button_, &QPushButton::clicked, this, &MainWindow::on_toggle_running);
   lay->addWidget(running_button_);
 
-  decision_state_label_ = new QLabel("决策：运行中", panel);
+  decision_state_label_ = new QLabel("决策：未开始 · 持仓继续盯市", panel);
   decision_state_label_->setObjectName("stateLabel");
   lay->addWidget(decision_state_label_);
 

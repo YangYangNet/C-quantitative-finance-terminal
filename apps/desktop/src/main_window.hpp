@@ -264,7 +264,7 @@ class MainWindow : public QMainWindow {
   QHash<QString, qint64> prev_close_;
   QHash<QString, qint64> last_price_;
   QHash<QString, int> watch_row_;  // 当前组可见行
-  bool running_{true};
+  bool running_{false};
   bool live_ok_{true};
   bool recording_{false};
   int flagged_count_{0};

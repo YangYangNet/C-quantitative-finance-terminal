@@ -89,7 +89,7 @@ class SandboxWorker : public QObject {
   std::unique_ptr<qft::strategy::Strategy> strategy_;
   std::unique_ptr<qft::strategy::SandboxRunner> runner_;
   qft::market::Backoff backoff_{1000, 30000};
-  bool running_{true};
+  bool running_{false};
   std::size_t dec_seen_{0};
   std::size_t fill_seen_{0};
   std::size_t sample_seen_{0};
