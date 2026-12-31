@@ -1,5 +1,5 @@
 ﻿# 生成带自定义图标的 Windows 快捷方式（.lnk）。
-# 默认生成在仓库根目录的「启动桌面.lnk」；加 -Desktop 额外在桌面创建一份。
+# 默认生成在仓库根目录的「启动QFT.lnk」；加 -Desktop 额外在桌面创建一份。
 param(
   [string]$Destination = '',
   [switch]$Desktop
@@ -16,7 +16,7 @@ if (-not (Test-Path $exe)) {
 }
 
 $targets = @()
-if ($Destination) { $targets += $Destination } else { $targets += (Join-Path $root '启动桌面.lnk') }
+if ($Destination) { $targets += $Destination } else { $targets += (Join-Path $root '启动QFT.lnk') }
 if ($Desktop) { $targets += (Join-Path ([Environment]::GetFolderPath('Desktop')) 'QFT 沙盒.lnk') }
 
 $shell = New-Object -ComObject WScript.Shell
