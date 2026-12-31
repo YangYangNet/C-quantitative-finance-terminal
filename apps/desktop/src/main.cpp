@@ -1,9 +1,26 @@
 #include <QApplication>
+#include <QCoreApplication>
+#include <QDir>
+#include <QIcon>
 #include <QMetaType>
 #include <QString>
 #include <QTimer>
 
 #include "main_window.hpp"
+
+namespace {
+
+// 无论从快捷方式、资源管理器还是任意工作目录启动，都定位到仓库根（含 config/config.toml）。
+QString locate_repo_root() {
+  QDir dir(QCoreApplication::applicationDirPath());
+  for (int i = 0; i < 6; ++i) {
+    if (dir.exists("config/config.toml")) return dir.absolutePath();
+    if (!dir.cdUp()) break;
+  }
+  return {};
+}
+
+}  // namespace
 
 int main(int argc, char** argv) {
   qRegisterMetaType<QuoteEvent>("QuoteEvent");
@@ -12,6 +29,12 @@ int main(int argc, char** argv) {
   QApplication app(argc, argv);
   app.setApplicationName("qft-desktop");
   app.setOrganizationName("qft");
+  app.setWindowIcon(QIcon(":/icons/app.ico"));
+
+  const QString repo_root = locate_repo_root();
+  if (!repo_root.isEmpty() && !QDir::current().exists("config/config.toml")) {
+    QDir::setCurrent(repo_root);
+  }
 
   MainWindow window;
   window.show();

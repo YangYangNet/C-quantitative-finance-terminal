@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b5fbf"/>
+      <stop offset="1" stop-color="#14294f"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="url(#bg)"/>
+  <!-- candlestick-chart by Lucide (ISC), fetched via iconify API -->
+  <g transform="translate(11 11) scale(1.75)" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 5v4"/>
+    <rect width="4" height="6" x="7" y="9" rx="1"/>
+    <path d="M9 15v2m8-14v2"/>
+    <rect width="4" height="8" x="15" y="5" rx="1"/>
+    <path d="M17 13v3M3 3v18h18"/>
+  </g>
+</svg>
