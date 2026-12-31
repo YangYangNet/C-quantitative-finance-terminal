@@ -24,6 +24,8 @@ struct Instrument {
   std::string exchange;   // SH / SZ / BJ
   std::string name;
   std::string product;    // stock / index / etf ...
+  std::string industry;   // 行业（可选列；未登记为空）
+  double market_cap_yi{0.0};  // 总市值（亿元，登记时点；0 表示未登记）
   std::int64_t multiplier{1};
   core::Price tick_size{};
   std::int64_t lot_size{100};

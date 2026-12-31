@@ -130,3 +130,23 @@ TEST(Symbols, NormalizesCommonForms) {
   EXPECT_EQ(normalize_symbol("830001"), "bj830001");
   EXPECT_EQ(normalize_symbol("bad"), "");
 }
+
+TEST(InstrumentRegistry, BundledCatalogCarriesIndustryAndMarketCap) {
+  auto reg = market::InstrumentRegistry::load_csv("config/instruments.csv");
+  ASSERT_TRUE(reg.has_value()) << reg.error().message;
+  EXPECT_GE(reg->size(), 70u);
+
+  const auto* moutai = reg->find("sh600519");
+  ASSERT_NE(moutai, nullptr);
+  EXPECT_EQ(moutai->industry, "食品饮料");
+  EXPECT_GT(moutai->market_cap_yi, 10000.0);
+
+  const auto* pab = reg->find("sz000001");
+  ASSERT_NE(pab, nullptr);
+  EXPECT_EQ(pab->industry, "银行");
+
+  const auto* index = reg->find("sh000001");
+  ASSERT_NE(index, nullptr);
+  EXPECT_EQ(index->product, "index");
+  EXPECT_EQ(index->market_cap_yi, 0.0);
+}

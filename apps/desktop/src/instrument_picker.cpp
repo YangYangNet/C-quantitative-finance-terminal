@@ -7,7 +7,9 @@
 #include <QHeaderView>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QPushButton>
+#include <QSignalBlocker>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
@@ -16,6 +18,8 @@
 
 namespace {
 
+enum class CapTier { all, mega, large, mid, small };
+
 QString kind_label(const std::string& product) {
   if (product == "stock") return QStringLiteral("股票");
   if (product == "index") return QStringLiteral("指数");
@@ -23,11 +27,58 @@ QString kind_label(const std::string& product) {
   return QString::fromStdString(product);
 }
 
-QString market_label(const std::string& exchange) {
-  if (exchange == "SH") return QStringLiteral("上交所");
-  if (exchange == "SZ") return QStringLiteral("深交所");
-  if (exchange == "BJ") return QStringLiteral("北交所");
-  return QString::fromStdString(exchange);
+// 板块由代码规则推导，不依赖额外列。
+QString board_of(const qft::market::Instrument& inst) {
+  const std::string& code = inst.code;
+  if (inst.product == "index") return QStringLiteral("指数");
+  if (code.rfind("sh688", 0) == 0) return QStringLiteral("科创板");
+  if (code.rfind("sz300", 0) == 0 || code.rfind("sz301", 0) == 0) return QStringLiteral("创业板");
+  if (inst.exchange == "SH") return QStringLiteral("沪市主板");
+  if (inst.exchange == "SZ") return QStringLiteral("深市主板");
+  if (inst.exchange == "BJ") return QStringLiteral("北交所");
+  return QString::fromStdString(inst.exchange);
+}
+
+// 主题：把细分行业归到更直观的大板块，方便用户按“科技/消费/新能源”等筛选。
+QString theme_of(const std::string& industry) {
+  if (industry == "电子" || industry == "计算机" || industry == "通信" ||
+      industry == "传媒") {
+    return QStringLiteral("科技");
+  }
+  if (industry == "银行" || industry == "非银金融" || industry == "综合金融") {
+    return QStringLiteral("金融");
+  }
+  if (industry == "食品饮料" || industry == "家用电器" || industry == "商贸零售" ||
+      industry == "农林牧渔" || industry == "社会服务" || industry == "纺织服饰" ||
+      industry == "汽车") {
+    return QStringLiteral("消费");
+  }
+  if (industry == "医药生物") return QStringLiteral("医药");
+  if (industry == "电力设备" || industry == "国防军工") return QStringLiteral("新能源");
+  if (industry == "石油石化" || industry == "煤炭" || industry == "有色金属" ||
+      industry == "基础化工" || industry == "钢铁" || industry == "建筑材料" ||
+      industry == "建筑装饰" || industry == "房地产" || industry == "机械设备") {
+    return QStringLiteral("周期");
+  }
+  if (industry == "公用事业" || industry == "交通运输" || industry == "环保") {
+    return QStringLiteral("公用事业与交通");
+  }
+  return QString();
+}
+
+CapTier tier_of(double cap_yi) {
+  if (cap_yi >= 5000.0) return CapTier::mega;
+  if (cap_yi >= 1000.0) return CapTier::large;
+  if (cap_yi >= 300.0) return CapTier::mid;
+  if (cap_yi > 0.0) return CapTier::small;
+  return CapTier::all;
+}
+
+QString cap_text(double cap_yi) {
+  if (cap_yi <= 0.0) return QStringLiteral("—");
+  return QLocale(QLocale::Chinese, QLocale::China)
+             .toString(static_cast<qlonglong>(cap_yi + 0.5)) +
+         " 亿";
 }
 
 }  // namespace
@@ -37,8 +88,8 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
                                                QString group_name, QWidget* parent)
     : QDialog(parent), items_(std::move(items)), existing_(std::move(already_in_group)) {
   setWindowTitle(QString("添加自选 · 当前分组「%1」").arg(group_name));
-  resize(680, 560);
-  setMinimumSize(560, 420);
+  resize(920, 620);
+  setMinimumSize(800, 500);
 
   // 稳定排序：股票在前、指数在后，同类按代码。
   std::stable_sort(items_.begin(), items_.end(),
@@ -51,37 +102,87 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
 
   auto* lay = new QVBoxLayout(this);
   lay->setContentsMargins(16, 14, 16, 12);
-  lay->setSpacing(10);
+  lay->setSpacing(9);
 
   auto* intro = new QLabel(
-      QString("勾选要加入「%1」的合约，支持按名称或代码搜索；只列出 config/instruments.csv "
-              "中已登记的合约。")
+      QString("勾选要加入「%1」的合约；可按名称/代码搜索，并叠加主题、行业、市值、板块筛选"
+              "（只列出 config/instruments.csv 中已登记的合约）。")
           .arg(group_name),
       this);
   intro->setObjectName("mutedNote");
   intro->setWordWrap(true);
   lay->addWidget(intro);
 
-  auto* filters = new QHBoxLayout();
-  filters->setSpacing(8);
+  // 第一行：搜索 + 重置
+  auto* search_row = new QHBoxLayout();
+  search_row->setSpacing(8);
   search_ = new QLineEdit(this);
   search_->setObjectName("inputField");
   search_->setPlaceholderText("搜索名称或代码，如 茅台 / 600519 / 银行");
   search_->setClearButtonEnabled(true);
   search_->setMinimumHeight(30);
-  filters->addWidget(search_, 1);
+  search_row->addWidget(search_, 1);
+  auto* reset_btn = new QPushButton("重置筛选", this);
+  reset_btn->setObjectName("ghostButton");
+  reset_btn->setMinimumHeight(30);
+  search_row->addWidget(reset_btn);
+  lay->addLayout(search_row);
 
-  kind_ = new QComboBox(this);
-  kind_->addItem("全部", "all");
-  kind_->addItem("股票", "stock");
-  kind_->addItem("指数", "index");
-  kind_->setMinimumHeight(30);
-  filters->addWidget(kind_);
-  lay->addLayout(filters);
+  // 第二行：多维筛选
+  auto* filter_row = new QHBoxLayout();
+  filter_row->setSpacing(6);
+  auto add_filter = [&](const QString& label, QComboBox*& combo) {
+    auto* lab = new QLabel(label, this);
+    lab->setObjectName("mutedNote");
+    combo = new QComboBox(this);
+    combo->setMinimumHeight(30);
+    filter_row->addWidget(lab);
+    filter_row->addWidget(combo, 1);
+  };
+  add_filter("主题", theme_);
+  add_filter("行业", industry_);
+  add_filter("市值", cap_);
+  add_filter("板块", board_);
+  lay->addLayout(filter_row);
+
+  theme_->addItem("全部主题", "all");
+  for (const QString& t : {QStringLiteral("科技"), QStringLiteral("金融"), QStringLiteral("消费"),
+                           QStringLiteral("医药"), QStringLiteral("新能源"), QStringLiteral("周期"),
+                           QStringLiteral("公用事业与交通")}) {
+    theme_->addItem(t, t);
+  }
+
+  industry_->addItem("全部行业", "all");
+  {
+    QStringList industries;
+    for (const auto& inst : items_) {
+      if (!inst.industry.empty()) {
+        const QString ind = QString::fromStdString(inst.industry);
+        if (!industries.contains(ind)) industries.push_back(ind);
+      }
+    }
+    industries.sort(Qt::CaseSensitive);
+    for (const QString& ind : industries) {
+      industry_->addItem(ind, ind);
+    }
+  }
+
+  cap_->addItem("全部市值", static_cast<int>(CapTier::all));
+  cap_->addItem("超大盘 ≥5000亿", static_cast<int>(CapTier::mega));
+  cap_->addItem("大盘 1000–5000亿", static_cast<int>(CapTier::large));
+  cap_->addItem("中盘 300–1000亿", static_cast<int>(CapTier::mid));
+  cap_->addItem("小盘 <300亿", static_cast<int>(CapTier::small));
+
+  board_->addItem("全部板块", "all");
+  for (const QString& b : {QStringLiteral("沪市主板"), QStringLiteral("深市主板"),
+                           QStringLiteral("科创板"), QStringLiteral("创业板"),
+                           QStringLiteral("指数")}) {
+    board_->addItem(b, b);
+  }
 
   table_ = new QTableWidget(this);
-  table_->setColumnCount(6);
-  table_->setHorizontalHeaderLabels({"选择", "代码", "名称", "类别", "市场", "状态"});
+  table_->setColumnCount(7);
+  table_->setHorizontalHeaderLabels({"选择", "代码", "名称", "行业", "市值", "板块", "状态"});
   table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
   table_->setSelectionBehavior(QAbstractItemView::SelectRows);
   table_->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -95,14 +196,16 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
   table_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
   table_->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Fixed);
   table_->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Fixed);
+  table_->horizontalHeader()->setSectionResizeMode(6, QHeaderView::Fixed);
   table_->setColumnWidth(0, 52);
   table_->setColumnWidth(1, 92);
-  table_->setColumnWidth(3, 60);
-  table_->setColumnWidth(4, 68);
-  table_->setColumnWidth(5, 96);
+  table_->setColumnWidth(3, 92);
+  table_->setColumnWidth(4, 92);
+  table_->setColumnWidth(5, 86);
+  table_->setColumnWidth(6, 108);
   lay->addWidget(table_, 1);
 
-  empty_label_ = new QLabel("没有匹配的合约，换个关键词或类别试试。", this);
+  empty_label_ = new QLabel("没有符合条件的合约，放宽筛选条件或点「重置筛选」再试。", this);
   empty_label_->setObjectName("mutedNote");
   empty_label_->setAlignment(Qt::AlignCenter);
   empty_label_->hide();
@@ -113,29 +216,45 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
     const auto& inst = items_[static_cast<std::size_t>(r)];
     const QString code = QString::fromStdString(inst.code);
     const bool in_group = existing_.contains(code);
+    const bool is_index = inst.product == "index";
 
     auto* check = new QTableWidgetItem();
-    check->setFlags((in_group ? Qt::ItemIsEnabled : (Qt::ItemIsEnabled | Qt::ItemIsUserCheckable)));
-    check->setCheckState(Qt::Unchecked);
     if (in_group) {
       // 已在当前分组：只读展示，不重复添加。
       check->setFlags(Qt::ItemIsEnabled);
+      check->setCheckState(Qt::Unchecked);
+    } else {
+      check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
+      check->setCheckState(Qt::Unchecked);
     }
     table_->setItem(r, 0, check);
     table_->setItem(r, 1, new QTableWidgetItem(code));
     table_->setItem(r, 2, new QTableWidgetItem(QString::fromStdString(inst.name)));
-    table_->setItem(r, 3, new QTableWidgetItem(kind_label(inst.product)));
-    table_->setItem(r, 4, new QTableWidgetItem(market_label(inst.exchange)));
-    table_->setItem(r, 5, new QTableWidgetItem(in_group ? QStringLiteral("已在当前分组") : QString()));
+    auto* ind_item = new QTableWidgetItem(
+        is_index || inst.industry.empty() ? QStringLiteral("—")
+                                          : QString::fromStdString(inst.industry));
+    ind_item->setToolTip(QString("主题：%1").arg(
+        theme_of(inst.industry).isEmpty() ? QStringLiteral("—") : theme_of(inst.industry)));
+    table_->setItem(r, 3, ind_item);
+
+    auto* cap_item = new QTableWidgetItem(cap_text(inst.market_cap_yi));
+    cap_item->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    table_->setItem(r, 4, cap_item);
+
+    auto* board_item = new QTableWidgetItem(board_of(inst));
+    board_item->setToolTip(kind_label(inst.product));
+    table_->setItem(r, 5, board_item);
+
+    table_->setItem(r, 6, new QTableWidgetItem(in_group ? QStringLiteral("已在当前分组") : QString()));
     if (in_group) {
-      for (int c = 0; c < 6; ++c) {
+      for (int c = 0; c < 7; ++c) {
         if (auto* item = table_->item(r, c)) item->setForeground(QColor(0x8b, 0x94, 0xa6));
       }
     }
   }
 
   auto* footer = new QHBoxLayout();
-  count_label_ = new QLabel("已选 0 只", this);
+  count_label_ = new QLabel("符合筛选 0 只 · 已选 0 只", this);
   count_label_->setObjectName("mutedNote");
   footer->addWidget(count_label_);
   footer->addStretch(1);
@@ -148,10 +267,13 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
   lay->addLayout(footer);
 
   connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+  connect(reset_btn, &QPushButton::clicked, this, [this] { reset_filters(); });
   connect(confirm_button_, &QPushButton::clicked, this, &QDialog::accept);
   connect(search_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filter(); });
-  connect(kind_, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-          [this](int) { apply_filter(); });
+  for (QComboBox* combo : {theme_, industry_, cap_, board_}) {
+    connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { apply_filter(); });
+  }
   connect(table_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* item) {
     if (item == nullptr || item->column() != 0) return;
     update_selection_state();
@@ -176,8 +298,24 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
     }
   });
 
+  apply_filter();
   update_selection_state();
   table_->scrollToTop();
+  search_->setFocus();
+}
+
+void InstrumentPickerDialog::reset_filters() {
+  const QSignalBlocker b1(search_);
+  const QSignalBlocker b2(theme_);
+  const QSignalBlocker b3(industry_);
+  const QSignalBlocker b4(cap_);
+  const QSignalBlocker b5(board_);
+  search_->clear();
+  theme_->setCurrentIndex(0);
+  industry_->setCurrentIndex(0);
+  cap_->setCurrentIndex(0);
+  board_->setCurrentIndex(0);
+  apply_filter();
   search_->setFocus();
 }
 
@@ -192,24 +330,36 @@ void InstrumentPickerDialog::toggle_row(int row) {
 
 void InstrumentPickerDialog::apply_filter() {
   const QString needle = search_ ? search_->text().trimmed() : QString();
-  const QString kind = kind_ ? kind_->currentData().toString() : QStringLiteral("all");
+  const QString theme = theme_ ? theme_->currentData().toString() : QStringLiteral("all");
+  const QString industry = industry_ ? industry_->currentData().toString() : QStringLiteral("all");
+  const CapTier tier = cap_ ? static_cast<CapTier>(cap_->currentData().toInt()) : CapTier::all;
+  const QString board = board_ ? board_->currentData().toString() : QStringLiteral("all");
+
   int visible = 0;
   for (int r = 0; r < table_->rowCount(); ++r) {
     const auto& inst = items_[static_cast<std::size_t>(r)];
     const QString code = QString::fromStdString(inst.code);
     const QString name = QString::fromStdString(inst.name);
-    const QString prod = QString::fromStdString(inst.product);
+    const QString ind = QString::fromStdString(inst.industry);
     bool match = true;
-    if (kind != "all" && prod != kind) match = false;
+    if (theme != "all" && theme_of(inst.industry) != theme) match = false;
+    if (match && industry != "all" && ind != industry) match = false;
+    if (match && board != "all" && board_of(inst) != board) match = false;
+    if (match && tier != CapTier::all) {
+      // 指数无市值，不参与市值档位筛选。
+      match = inst.product != "index" && tier_of(inst.market_cap_yi) == tier;
+    }
     if (match && !needle.isEmpty()) {
-      match = code.contains(needle, Qt::CaseInsensitive) ||
-              name.contains(needle, Qt::CaseInsensitive);
+      match = code.contains(needle, Qt::CaseInsensitive) || name.contains(needle, Qt::CaseInsensitive) ||
+              ind.contains(needle, Qt::CaseInsensitive);
     }
     table_->setRowHidden(r, !match);
     if (match) ++visible;
   }
+  matching_ = visible;
   if (empty_label_) empty_label_->setVisible(visible == 0);
   if (visible > 0) table_->scrollToTop();
+  update_selection_state();
 }
 
 void InstrumentPickerDialog::update_selection_state() {
@@ -219,7 +369,9 @@ void InstrumentPickerDialog::update_selection_state() {
     if (item == nullptr) continue;
     if ((item->flags() & Qt::ItemIsUserCheckable) && item->checkState() == Qt::Checked) ++checked;
   }
-  if (count_label_) count_label_->setText(QString("已选 %1 只").arg(checked));
+  if (count_label_) {
+    count_label_->setText(QString("符合筛选 %1 只 · 已选 %2 只").arg(matching_).arg(checked));
+  }
   if (confirm_button_) {
     confirm_button_->setEnabled(checked > 0);
     confirm_button_->setText(checked > 0 ? QString("添加所选（%1）").arg(checked)

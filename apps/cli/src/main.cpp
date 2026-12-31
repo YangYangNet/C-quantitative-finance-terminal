@@ -506,6 +506,11 @@ int run_instruments(const Options& opt) {
     }
     std::cout << "合约 " << found->code << " 交易所=" << found->exchange
               << " 名称=" << found->name << " 品种=" << found->product
+              << " 行业=" << (found->industry.empty() ? "-" : found->industry)
+              << " 市值(亿)="
+              << (found->market_cap_yi > 0.0
+                      ? std::to_string(static_cast<long long>(found->market_cap_yi + 0.5))
+                      : std::string("-"))
               << " 乘数=" << found->multiplier
               << " 最小变动=" << qft::core::to_string(found->tick_size, 2)
               << " 每手=" << found->lot_size << " 时段数=" << found->sessions.size() << "\n";
@@ -513,6 +518,11 @@ int run_instruments(const Options& opt) {
   }
   for (const auto& [code, inst] : registry->all()) {
     std::cout << code << " " << inst.exchange << " " << inst.name << " " << inst.product
+              << " 行业=" << (inst.industry.empty() ? "-" : inst.industry)
+              << " 市值(亿)="
+              << (inst.market_cap_yi > 0.0
+                      ? std::to_string(static_cast<long long>(inst.market_cap_yi + 0.5))
+                      : std::string("-"))
               << " tick=" << qft::core::to_string(inst.tick_size, 2) << " lot=" << inst.lot_size
               << " sessions=" << inst.sessions.size() << "\n";
   }

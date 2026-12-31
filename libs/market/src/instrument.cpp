@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <set>
@@ -233,6 +234,18 @@ core::Result<InstrumentRegistry> InstrumentRegistry::load_csv(const std::string&
     inst.exchange = get(cols, "exchange");
     inst.name = get(cols, "name");
     inst.product = get(cols, "product");
+    inst.industry = trim(get(cols, "industry"));
+    const std::string cap_text = trim(get(cols, "market_cap"));
+    if (!cap_text.empty()) {
+      char* end = nullptr;
+      const double cap = std::strtod(cap_text.c_str(), &end);
+      if (end == cap_text.c_str() || *end != '\0' || cap < 0.0) {
+        return core::Result<InstrumentRegistry>::fail(
+            err(core::Status::invalid_argument,
+                path + ":" + std::to_string(line_no) + " market_cap 非法: " + cap_text));
+      }
+      inst.market_cap_yi = cap;
+    }
     try {
       inst.multiplier = std::stoll(get(cols, "multiplier"));
       inst.lot_size = std::stoll(get(cols, "lot_size"));
