@@ -155,3 +155,20 @@ TEST(TencentFeed, LiveFetchWhenEnabled) {
   EXPECT_GE(res->latency_ms, 0);
   EXPECT_EQ(res->quotes[0].symbol, "sh600519");
 }
+
+TEST(TencentQuote, LargeTurnoverIsFlaggedInsteadOfSilentlySaturated) {
+  std::ifstream in("tests/market/data/tencent_a_share_sample.txt", std::ios::binary);
+  const std::string original((std::istreambuf_iterator<char>(in)),
+                             std::istreambuf_iterator<char>());
+  const std::string needle = "~165866~";
+  const std::size_t pos = original.find(needle);
+  ASSERT_NE(pos, std::string::npos);
+  std::string payload = original;
+  payload.replace(pos, needle.size(), "~99999999999~");
+
+  const auto parsed = parse_tencent_quotes(payload);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  ASSERT_EQ(parsed->size(), 2u);
+  EXPECT_TRUE(has_flag((*parsed)[0].quality, QualityFlag::anomalous_jump));
+  EXPECT_FALSE(has_flag((*parsed)[1].quality, QualityFlag::anomalous_jump));
+}

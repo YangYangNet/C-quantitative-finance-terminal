@@ -172,7 +172,14 @@ core::Result<std::vector<Quote>> parse_tencent_quotes(std::string_view payload) 
     q.high = *high;
     q.low = *low;
     q.volume_lots = *lots;
+    // 成交额（万元）× 10000 超出 1e-8 定点 int64 可表示范围（约 922 亿元）时不静默截断，
+    // 按饱和值保存并打质量标记，交由下游披露或拒绝。
+    bool turnover_overflow = core::mul_overflows(turnover_wan->v.raw(), 10000);
     q.turnover = core::Money{turnover_wan->v.mul_integer(10000)};
+
+    if (turnover_overflow) {
+      q.quality |= static_cast<std::uint16_t>(QualityFlag::anomalous_jump);
+    }
 
     if (q.last.v.raw() <= 0 || q.prev_close.v.raw() <= 0 || q.open.v.raw() <= 0 ||
         q.high.v < q.low.v || q.high.v < q.last.v || q.low.v > q.last.v ||
