@@ -54,8 +54,8 @@ class SandboxRunner {
 
  private:
   StrategyContext make_context();
-  void emit(engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
-            std::string reason);
+  void publish(engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
+               std::string reason);
 
   RunConfig config_;
   Strategy& strategy_;

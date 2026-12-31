@@ -23,7 +23,7 @@ struct StrategyContext {
   std::function<core::Money()> equity;
   // 最近 n 根已封口 bar（含当前刚封口那根），绝不泄露未来。
   std::function<std::vector<market::Bar>(const std::string&, std::size_t)> history;
-  std::function<void(engine::DecisionAction, const std::string&, std::int64_t, std::string)> emit;
+  std::function<void(engine::DecisionAction, const std::string&, std::int64_t, std::string)> publish;
   std::function<std::int64_t(const std::string&)> param_int;
   std::function<core::Decimal(const std::string&)> param_decimal;
   std::function<bool(const std::string&)> param_bool;
@@ -32,7 +32,7 @@ struct StrategyContext {
   [[nodiscard]] core::Timestamp current_ts() const { return now ? now() : 0; }
   void decide(engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
               std::string reason) const {
-    if (emit) emit(action, symbol, qty, std::move(reason));
+    if (publish) publish(action, symbol, qty, std::move(reason));
   }
 };
 

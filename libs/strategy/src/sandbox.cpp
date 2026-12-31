@@ -60,8 +60,8 @@ StrategyContext SandboxRunner::make_context() {
     std::reverse(out.begin(), out.end());
     return out;
   };
-  ctx.emit = [this](engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
-                    std::string reason) { emit(action, symbol, qty, std::move(reason)); };
+  ctx.publish = [this](engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
+                       std::string reason) { publish(action, symbol, qty, std::move(reason)); };
   ctx.param_int = [this](const std::string& key) { return params_.integer(key); };
   ctx.param_decimal = [this](const std::string& key) { return params_.decimal(key); };
   ctx.param_bool = [this](const std::string& key) { return params_.boolean(key); };
@@ -69,8 +69,8 @@ StrategyContext SandboxRunner::make_context() {
   return ctx;
 }
 
-void SandboxRunner::emit(engine::DecisionAction action, const std::string& symbol,
-                         std::int64_t qty, std::string reason) {
+void SandboxRunner::publish(engine::DecisionAction action, const std::string& symbol,
+                            std::int64_t qty, std::string reason) {
   engine::Decision d;
   d.decision_id = "D-" + std::to_string(++decision_seq_);
   d.ts = now_ts_;

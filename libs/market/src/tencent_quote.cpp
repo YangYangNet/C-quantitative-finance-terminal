@@ -263,9 +263,10 @@ std::vector<Bar> BarAggregator::on_quote(const Quote& q) {
     Bar bar;
     bar.ts = period;
     bar.symbol = q.symbol;
+    // 快照的 high/low 是当日高低，不是本周期高低；分钟 Bar 只能用本次真实价构建。
     bar.open = q.last;
-    bar.high = std::max(q.high, q.last);
-    bar.low = std::min(q.low, q.last);
+    bar.high = q.last;
+    bar.low = q.last;
     bar.close = q.last;
     bar.volume_lots = 0;
     bar.quality = q.quality;
