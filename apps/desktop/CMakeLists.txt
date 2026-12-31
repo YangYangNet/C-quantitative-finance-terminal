@@ -21,6 +21,8 @@ qt_add_executable(qft-desktop
   src/icons.hpp
   src/instrument_picker.cpp
   src/instrument_picker.hpp
+  src/personal_center.cpp
+  src/personal_center.hpp
   src/toast.cpp
   src/toast.hpp
   src/events.hpp

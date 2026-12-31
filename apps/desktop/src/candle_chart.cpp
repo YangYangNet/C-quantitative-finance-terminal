@@ -269,19 +269,21 @@ void CandleChart::paintEvent(QPaintEvent* event) {
 
   // 缺口标记：相邻 Bar 时间跨度超过 1.5 个周期，或 Bar 带质量标记。
   const qint64 expected = tf_ns(timeframe_) * static_cast<qint64>(stride);
-  for (int i = 1; i < n; ++i) {
-    const bool time_gap = view[i].ts - view[i - 1].ts > (expected * 3) / 2;
-    const bool flagged = (view[i].quality & 0x3F) != 0;
-    if (!time_gap && !flagged) continue;
-    const double gx = area.left() + step * static_cast<double>(i);
-    p.setPen(QPen(QColor(0xf5, 0xa5, 0x24, 170), 1, Qt::DashLine));
-    p.drawLine(QPointF(gx, price_top), QPointF(gx, area.bottom()));
-    p.setPen(QColor(0xf5, 0xa5, 0x24));
-    QFont gf = font();
-    gf.setPointSizeF(std::max(7.0, gf.pointSizeF() - 1.5));
-    p.setFont(gf);
-    p.drawText(QRectF(gx + 2, price_top + 2, 26, 14), Qt::AlignLeft | Qt::AlignVCenter, "缺口");
-    p.setFont(font());
+  if (show_gap_) {
+    for (int i = 1; i < n; ++i) {
+      const bool time_gap = view[i].ts - view[i - 1].ts > (expected * 3) / 2;
+      const bool flagged = (view[i].quality & 0x3F) != 0;
+      if (!time_gap && !flagged) continue;
+      const double gx = area.left() + step * static_cast<double>(i);
+      p.setPen(QPen(QColor(0xf5, 0xa5, 0x24, 170), 1, Qt::DashLine));
+      p.drawLine(QPointF(gx, price_top), QPointF(gx, area.bottom()));
+      p.setPen(QColor(0xf5, 0xa5, 0x24));
+      QFont gf = font();
+      gf.setPointSizeF(std::max(7.0, gf.pointSizeF() - 1.5));
+      p.setFont(gf);
+      p.drawText(QRectF(gx + 2, price_top + 2, 26, 14), Qt::AlignLeft | Qt::AlignVCenter, "缺口");
+      p.setFont(font());
+    }
   }
 
   // K 线与成交量

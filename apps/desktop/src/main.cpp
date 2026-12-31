@@ -47,6 +47,13 @@ int main(int argc, char** argv) {
   if (qEnvironmentVariableIsSet("QFT_OPEN_PICKER")) {
     QTimer::singleShot(1200, &window, [&window] { window.open_symbol_picker(); });
   }
+  // 开发自检：QFT_OPEN_PROFILE=[overview|preferences|trading|storage|about] 打开个人中心。
+  if (qEnvironmentVariableIsSet("QFT_OPEN_PROFILE")) {
+    const QString tab = qEnvironmentVariable("QFT_OPEN_PROFILE");
+    QTimer::singleShot(1200, &window, [&window, tab] {
+      window.open_personal_center(tab.isEmpty() ? QStringLiteral("overview") : tab);
+    });
+  }
 
   // 开发自检：--screenshot <png> 在若干秒后抓取窗口并退出，用于无人工介入的界面验证。
   const QStringList args = app.arguments();

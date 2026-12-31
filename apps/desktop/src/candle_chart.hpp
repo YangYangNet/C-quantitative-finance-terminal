@@ -42,12 +42,18 @@ class CandleChart : public QWidget {
     show_grid_ = show;
     update();
   }
+  // 是否在图上绘制缺口/质量标记竖线（缺口处均线始终断开，不画假连线）。
+  void set_show_gap(bool show) {
+    show_gap_ = show;
+    update();
+  }
   void set_adjust(const QString& mode, double factor);
   [[nodiscard]] double fps() const { return fps_; }
   [[nodiscard]] int visible_bars() const { return visible_bars_; }
   [[nodiscard]] bool show_ma() const { return show_ma_; }
   [[nodiscard]] bool show_volume() const { return show_volume_; }
   [[nodiscard]] bool show_grid() const { return show_grid_; }
+  [[nodiscard]] bool show_gap() const { return show_gap_; }
   [[nodiscard]] const QColor& up_color() const { return up_color_; }
 
  signals:
@@ -92,6 +98,7 @@ class CandleChart : public QWidget {
   bool show_ma_{true};
   bool show_volume_{true};
   bool show_grid_{true};
+  bool show_gap_{true};
 
   int visible_bars_{90};
   int pan_offset_{0};

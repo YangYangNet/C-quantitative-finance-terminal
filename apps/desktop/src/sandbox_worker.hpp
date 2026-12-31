@@ -29,6 +29,9 @@ class SandboxWorker : public QObject {
                          QObject* parent = nullptr);
   ~SandboxWorker() override;
 
+  // 启动前注入已保存的默认设置（在 moveToThread 之前直接调用）。
+  void setStartupSettings(const SettingsRequest& req) { settings_ = req; }
+
  public slots:
   void begin();
   void shutdown();

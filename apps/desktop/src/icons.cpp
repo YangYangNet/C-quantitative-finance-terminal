@@ -159,6 +159,56 @@ QStringList icon_paths(const QString& name) {
   if (name == "add_symbol") {
     return {"M 5 5 L 15 5 L 15 13 L 5 13 Z", "M 18 12 L 18 20", "M 14 16 L 22 16"};
   }
+  if (name == "home") {
+    return {"M 3 10.5 L 12 3 L 21 10.5", "M 5 9.5 L 5 21 L 19 21 L 19 9.5", "M 9 21 L 9 15 L 15 15 L 15 21"};
+  }
+  if (name == "sliders") {
+    return {"M 4 21 L 4 14", "M 4 10 L 4 3", "M 12 21 L 12 12", "M 12 8 L 12 3",
+            "M 20 21 L 20 16", "M 20 12 L 20 3", "M 2 14 L 6 14", "M 10 8 L 14 8", "M 18 16 L 22 16"};
+  }
+  if (name == "database") {
+    return {"M 12 8 L 20 12 L 12 16 L 4 12 Z", "M 4 5 L 4 12 C 4 13.7 7.6 15 12 15 C 16.4 15 20 13.7 20 12 L 20 5",
+            "M 4 5 C 4 3.3 7.6 2 12 2 C 16.4 2 20 3.3 20 5 C 20 6.7 16.4 8 12 8 C 7.6 8 4 6.7 4 5 Z",
+            "M 4 12 L 4 19 C 4 20.7 7.6 22 12 22 C 16.4 22 20 20.7 20 19 L 20 12"};
+  }
+  if (name == "info") {
+    return {"M 12 8 L 16 12 L 12 16 L 8 12 Z", "M 12 11 L 12 16", "M 12 7.5 L 12 7.6"};
+  }
+  if (name == "shield") {
+    return {"M 12 22 C 12 22 20 18.5 20 12 L 20 5 L 12 2 L 4 5 L 4 12 C 4 18.5 12 22 12 22 Z",
+            "M 9 12 L 11 14 L 15 10"};
+  }
+  if (name == "back") {
+    return {"M 19 12 L 5 12", "M 12 19 L 5 12 L 12 5"};
+  }
+  if (name == "edit") {
+    return {"M 12 20 L 21 20", "M 16.5 3.5 L 20.5 7.5 L 8 20 L 4 21 L 5 17 Z"};
+  }
+  if (name == "folder") {
+    return {"M 3 7 L 3 5 L 9 5 L 11 7 L 21 7 L 21 19 L 3 19 Z"};
+  }
+  if (name == "download") {
+    return {"M 12 3 L 12 15", "M 7 11 L 12 16 L 17 11", "M 4 21 L 20 21"};
+  }
+  if (name == "upload") {
+    return {"M 12 17 L 12 5", "M 7 9 L 12 4 L 17 9", "M 4 21 L 20 21"};
+  }
+  if (name == "save") {
+    return {"M 5 3 L 16 3 L 20 7 L 20 21 L 5 21 Z", "M 7 3 L 7 9 L 15 9 L 15 3", "M 7 21 L 7 14 L 17 14 L 17 21"};
+  }
+  if (name == "warn") {
+    return {"M 12 3 L 2 21 L 22 21 Z", "M 12 9 L 12 14", "M 12 17 L 12 17.1"};
+  }
+  if (name == "check") {
+    return {"M 4 12 L 9 17 L 20 6"};
+  }
+  if (name == "user") {
+    return {"M 12 11 L 17 15 L 12 19 L 7 15 Z", "M 4 21 L 4 19 C 4 17 8 16 12 16 C 16 16 20 17 20 19 L 20 21"};
+  }
+  if (name == "candles") {
+    return {"M 8 3 L 8 6", "M 8 18 L 8 21", "M 16 8 L 16 10", "M 16 16 L 16 19",
+            "M 6 6 L 10 6 L 10 18 L 6 18 Z", "M 14 10 L 18 10 L 18 16 L 14 16 Z"};
+  }
   return {"M 5 12 L 19 12"};
 }
 

@@ -38,6 +38,7 @@ class QWidget;
 class CommandPalette;
 class EquityCurve;
 class ToastHost;
+class PersonalCenterPage;
 
 // 五区工作台（顶栏 / 左自选 / 中央图表 / 右虚拟账户与决策 / 底部面板）+ 状态栏。
 // 面板为可浮动/停靠的 Dock；界面只读展示后端事件，不提供任何真实报单入口。
@@ -49,6 +50,8 @@ class MainWindow : public QMainWindow {
 
   // 打开合约选择器（可视化列表），把勾选的合约批量加入当前分组。
   void open_symbol_picker();
+  // 打开个人中心页面（覆盖在工作区之上）；tab 取 overview/preferences/trading/storage/about。
+  void open_personal_center(const QString& tab = QStringLiteral("overview"));
 
  signals:
   void decisionRunningChanged(bool running);
@@ -125,6 +128,12 @@ class MainWindow : public QMainWindow {
   void load_session_settings();
   void save_ui_state();
   void load_ui_state();
+  [[nodiscard]] bool system_prefers_dark() const;
+  void set_theme_mode(const QString& mode);
+  void apply_settings_to_controls(const SettingsRequest& req);
+  void refresh_account_snapshot();
+  PersonalCenterPage* ensure_personal_center();
+  void close_personal_center();
   void reload_experiments();
   void update_experiment_comparability();
   void update_experiment_detail();
@@ -172,10 +181,24 @@ class MainWindow : public QMainWindow {
 
   // 主题/颜色
   bool dark_{true};
+  QString theme_mode_{QStringLiteral("dark")};
   QColor up_color_{0xe5, 0x48, 0x4d};
   QColor down_color_{0x30, 0xa4, 0x6c};
   bool flash_enabled_{false};
+  bool thousands_{true};
+  bool gap_marker_{true};
   QVector<QPair<QAbstractButton*, QString>> icon_buttons_;
+
+  // 个人中心覆盖页与进入前的面板可见性
+  PersonalCenterPage* personal_center_{nullptr};
+  bool pc_active_{false};
+  bool pc_prev_toolbar_{true};
+  bool pc_prev_watch_{true};
+  bool pc_prev_account_{true};
+  bool pc_prev_bottom_{true};
+  bool pc_prev_status_{true};
+  bool pc_prev_central_{true};
+  QPushButton* avatar_button_{nullptr};
 
   // 面板与控件
   CandleChart* chart_{nullptr};
@@ -271,4 +294,12 @@ class MainWindow : public QMainWindow {
   int gap_count_{0};
   int bar_count_{0};
   bool experiment_tab_dirty_{true};
+
+  // 最近一次账户快照（千分位/配色切换时用于刷新标签）
+  bool has_account_snapshot_{false};
+  qint64 last_cash_raw_{0};
+  qint64 last_realized_raw_{0};
+  qint64 last_unrealized_raw_{0};
+  qint64 last_equity_raw_{0};
+  int last_sample_count_{0};
 };

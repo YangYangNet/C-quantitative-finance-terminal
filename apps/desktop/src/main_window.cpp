@@ -19,6 +19,7 @@
 #include <QFormLayout>
 #include <QFrame>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -30,13 +31,16 @@
 #include <QLineEdit>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QPalette>
 #include <QPushButton>
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QSettings>
 #include <QShortcut>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QStatusBar>
+#include <QStyleHints>
 #include <QTabWidget>
 #include <QTableWidget>
 #include <QTimeZone>
@@ -60,6 +64,7 @@
 #include "equity_curve.hpp"
 #include "icons.hpp"
 #include "instrument_picker.hpp"
+#include "personal_center.hpp"
 #include "qft/core/decimal.hpp"
 #include "qft/market/instrument.hpp"
 #include "qft/market/types.hpp"
@@ -71,6 +76,20 @@ namespace {
 
 QString fmt_dec(qint64 raw, int decimals = 2) {
   return QString::fromStdString(qft::core::Decimal::from_raw(raw).to_string(decimals));
+}
+
+QString insert_thousands(const QString& text) {
+  bool negative = text.startsWith('-');
+  const QString body = negative ? text.mid(1) : text;
+  const int dot = body.indexOf('.');
+  const QString int_part = dot < 0 ? body : body.left(dot);
+  const QString frac_part = dot < 0 ? QString() : body.mid(dot);
+  QString out;
+  for (int i = 0; i < int_part.size(); ++i) {
+    if (i > 0 && (int_part.size() - i) % 3 == 0) out += ',';
+    out += int_part.at(i);
+  }
+  return (negative ? QStringLiteral("-") : QString()) + out + frac_part;
 }
 
 QString fmt_time(qint64 ts_ns) {
@@ -182,13 +201,26 @@ MainWindow::MainWindow(QString data_root, QWidget* parent)
   load_session_settings();
   {
     QSettings s;
-    dark_ = s.value("ui/dark", true).toBool();
+    theme_mode_ = s.value("ui/themeMode", s.value("ui/dark", true).toBool() ? "dark" : "light")
+                      .toString();
+    if (theme_mode_ != "dark" && theme_mode_ != "light" && theme_mode_ != "system") {
+      theme_mode_ = "dark";
+    }
+    dark_ = theme_mode_ == "system" ? system_prefers_dark() : theme_mode_ == "dark";
     const QString up = s.value("ui/up", "#e5484d").toString();
     const QString down = s.value("ui/down", "#30a46c").toString();
     up_color_ = QColor(up);
     down_color_ = QColor(down);
     flash_enabled_ = s.value("ui/flash", false).toBool();
+    thousands_ = s.value("ui/thousands", true).toBool();
+    gap_marker_ = s.value("ui/gapMarker", true).toBool();
   }
+  connect(QGuiApplication::styleHints(), &QStyleHints::colorSchemeChanged, this,
+          [this](Qt::ColorScheme) {
+            if (theme_mode_ != "system") return;
+            dark_ = system_prefers_dark();
+            apply_theme(dark_);
+          });
 
   // 顶栏工具条（不随 Dock 拖动）。
   top_toolbar_ = new QToolBar(this);
@@ -240,6 +272,11 @@ MainWindow::MainWindow(QString data_root, QWidget* parent)
   adjust_combo_->addItem("不复权");
   adjust_combo_->addItem("前复权");
   adjust_combo_->addItem("后复权");
+  {
+    QSettings s;
+    const int idx = adjust_combo_->findText(s.value("chart/adjust", "不复权").toString());
+    if (idx >= 0) adjust_combo_->setCurrentIndex(idx);
+  }
   cb_lay->addWidget(adjust_combo_);
   cb_lay->addStretch(1);
   auto* shot_button = new QPushButton("截图", chart_bar);
@@ -251,6 +288,8 @@ MainWindow::MainWindow(QString data_root, QWidget* parent)
 
   chart_ = new CandleChart(central);
   chart_->set_symbol("sh600519");
+  chart_->set_timeframe(settings_.timeframe);
+  chart_->set_show_gap(gap_marker_);
   root->addWidget(chart_, 1);
   setCentralWidget(central);
 
@@ -313,6 +352,7 @@ MainWindow::MainWindow(QString data_root, QWidget* parent)
   QStringList initial = all_symbols();
   if (initial.isEmpty()) initial << "sh600519" << "sz000001" << "sh000001";
   worker_ = new SandboxWorker(initial, data_root_);
+  worker_->setStartupSettings(settings_);
   worker_->moveToThread(&thread_);
   connect(&thread_, &QThread::started, worker_, &SandboxWorker::begin);
   connect(this, &MainWindow::decisionRunningChanged, worker_, &SandboxWorker::setDecisionRunning,
@@ -353,6 +393,11 @@ MainWindow::MainWindow(QString data_root, QWidget* parent)
 
   load_ui_state();
   reload_experiments();
+
+  const QString start_place = QSettings().value("ui/startPlace", "work_day").toString();
+  if (start_place == "profile") {
+    QTimer::singleShot(0, this, [this] { open_personal_center("overview"); });
+  }
 }
 
 MainWindow::~MainWindow() {
@@ -426,6 +471,14 @@ QWidget* MainWindow::build_top_bar() {
   icon_buttons_.push_back({settings_button_, "settings"});
   connect(settings_button_, &QPushButton::clicked, this, [this] { open_chart_settings(); });
   lay->addWidget(settings_button_);
+
+  avatar_button_ = new QPushButton("Q", bar);
+  avatar_button_->setObjectName("avatarButton");
+  avatar_button_->setFixedSize(30, 30);
+  avatar_button_->setToolTip("个人中心（本地档案 / 偏好 / 数据存储）Ctrl+I");
+  connect(avatar_button_, &QPushButton::clicked, this,
+          [this] { open_personal_center("overview"); });
+  lay->addWidget(avatar_button_);
   return bar;
 }
 
@@ -1138,6 +1191,7 @@ void MainWindow::on_settings_applied(const QString& summary) {
   chart_->set_timeframe(settings_.timeframe);
   chart_->set_adjust(adjust_combo_ ? adjust_combo_->currentText() : QStringLiteral("不复权"),
                      adjust_factors_.value(chart_->symbol(), 1.0));
+  if (personal_center_) personal_center_->set_defaults(settings_);
 }
 
 void MainWindow::on_session_reset() {
@@ -1387,6 +1441,7 @@ void MainWindow::apply_theme(bool dark) {
                  "QCheckBox{color:#c8d1e0;spacing:5px;}"
                  "#primaryButton{background:#2b4a7a;border-color:#3b62a0;font-weight:600;padding:7px 10px;color:#ffffff;}"
                  "#primaryButton:hover{background:#345a94;}"
+                 "#avatarButton{background:#1f2d44;border:1px solid #4f8cff;border-radius:15px;color:#8fb6ff;font:600 12px Consolas;padding:0;}"
                  "QTableWidget{background:#12151b;alternate-background-color:#161a22;gridline-color:#222731;border:0;}"
                  "QHeaderView::section{background:#1c212b;color:#aab4c5;border:0;border-right:1px solid #222731;padding:4px 6px;}"
                  "QTableWidget::item:selected{background:#26324a;}"
@@ -1428,6 +1483,7 @@ void MainWindow::apply_theme(bool dark) {
                  "QCheckBox{color:#2a3242;spacing:5px;}"
                  "#primaryButton{background:#2b5fbf;border-color:#2b5fbf;color:#ffffff;font-weight:600;padding:7px 10px;}"
                  "#primaryButton:hover{background:#2452a6;}"
+                 "#avatarButton{background:#dbe6fb;border:1px solid #2b5fbf;border-radius:15px;color:#1f5fbf;font:600 12px Consolas;padding:0;}"
                  "QTableWidget{background:#ffffff;alternate-background-color:#f7f9fc;gridline-color:#e2e7ef;border:0;}"
                  "QHeaderView::section{background:#e9edf4;color:#3b4455;border:0;border-right:1px solid #d8dee9;padding:4px 6px;}"
                  "QTableWidget::item:selected{background:#dbe6fb;}"
@@ -1451,6 +1507,10 @@ void MainWindow::apply_theme(bool dark) {
   if (theme_button_) theme_button_->setToolTip(dark_ ? "切换浅色主题（Ctrl+T）" : "切换深色主题（Ctrl+T）");
   refresh_icons();
   recolor_watch();
+  refresh_account_snapshot();
+  if (personal_center_) {
+    personal_center_->apply_theme(dark_, up_color_, down_color_);
+  }
 }
 
 void MainWindow::refresh_icons() {
@@ -1491,11 +1551,10 @@ void MainWindow::register_commands() {
   add("toggle_run", "开始 / 停止决策", "停止只停新决策，持仓继续盯市", "Ctrl+Space",
       [this] { on_toggle_running(); });
   add("theme", "切换深 / 浅主题", "集中色彩令牌", "Ctrl+T", [this] {
-    dark_ = !dark_;
-    QSettings s;
-    s.setValue("ui/dark", dark_);
-    apply_theme(dark_);
+    set_theme_mode(dark_ ? "light" : "dark");
   });
+  add("profile", "打开个人中心", "本地档案 / 偏好设置 / 交易与模型 / 数据与存储", "Ctrl+I",
+      [this] { open_personal_center("overview"); });
   add("settings", "图表与配色设置", "指标开关 / 涨跌色 / 价格闪烁", "", [this] { open_chart_settings(); });
   add("screenshot", "保存图表截图", "写入 data/screenshots", "Ctrl+Shift+S", [this] {
     QDir dir(data_root_);
@@ -1697,6 +1756,7 @@ void MainWindow::open_chart_settings() {
   s.setValue("ui/flash", flash_enabled_);
   apply_theme(dark_);
   append_log("图表设置已应用");
+  if (personal_center_) personal_center_->reload_preferences();
 }
 
 // ---------------------------------------------------------------------------
@@ -1808,24 +1868,36 @@ void MainWindow::on_sample(const QString& sampleId, const QString& decisionId, q
 
 void MainWindow::on_account(qint64 cashRaw, qint64 realizedRaw, qint64 unrealizedRaw,
                             qint64 equityRaw, int sampleCount) {
-  cash_label_->setText(fmt_dec(cashRaw));
-  realized_label_->setText(fmt_dec(realizedRaw));
-  unrealized_label_->setText(fmt_dec(unrealizedRaw));
-  equity_label_->setText(fmt_dec(equityRaw));
-  samples_label_->setText(QString::number(sampleCount));
+  has_account_snapshot_ = true;
+  last_cash_raw_ = cashRaw;
+  last_realized_raw_ = realizedRaw;
+  last_unrealized_raw_ = unrealizedRaw;
+  last_equity_raw_ = equityRaw;
+  last_sample_count_ = sampleCount;
+  if (equity_curve_) equity_curve_->add_point(equityRaw);
+  refresh_account_snapshot();
+}
+
+void MainWindow::refresh_account_snapshot() {
+  if (!has_account_snapshot_ || cash_label_ == nullptr) return;
+  cash_label_->setText(fmt_dec(last_cash_raw_));
+  realized_label_->setText(fmt_dec(last_realized_raw_));
+  unrealized_label_->setText(fmt_dec(last_unrealized_raw_));
+  equity_label_->setText(fmt_dec(last_equity_raw_));
+  if (samples_label_) samples_label_->setText(QString::number(last_sample_count_));
   const auto color_for = [this](qint64 raw) {
     if (raw == 0) return dark_ ? QColor(0xd7, 0xdc, 0xe5) : QColor(0x1f, 0x24, 0x30);
     return raw > 0 ? up_color_ : down_color_;
   };
-  const QColor rc = color_for(realizedRaw);
-  const QColor uc = color_for(unrealizedRaw);
+  const QColor rc = color_for(last_realized_raw_);
+  const QColor uc = color_for(last_unrealized_raw_);
   realized_label_->setStyleSheet(QString("color:%1;").arg(rc.name()));
   unrealized_label_->setStyleSheet(QString("color:%1;").arg(uc.name()));
-  if (equity_curve_) equity_curve_->add_point(equityRaw);
   if (account_summary_label_) {
     account_summary_label_->setText(
         QString("现金 %1 · 权益 %2\n已实现 %3 · 未实现 %4")
-            .arg(fmt_dec(cashRaw), fmt_dec(equityRaw), fmt_dec(realizedRaw), fmt_dec(unrealizedRaw)));
+            .arg(fmt_dec(last_cash_raw_), fmt_dec(last_equity_raw_), fmt_dec(last_realized_raw_),
+                 fmt_dec(last_unrealized_raw_)));
   }
 }
 
@@ -1845,6 +1917,7 @@ void MainWindow::on_status(const QString& message, bool liveOk) {
   live_label_->setStyleSheet(liveOk ? "color:#8fb6ff;" : "color:#f5a524;");
   if (!liveOk && live_ok_) toast("行情/状态异常：" + message);
   live_ok_ = liveOk;
+  if (personal_center_) personal_center_->set_live_status(message, liveOk);
   if (error_banner_ && error_label_) {
     error_label_->setText(message);
     error_banner_->setVisible(!liveOk);
@@ -1917,13 +1990,17 @@ void MainWindow::on_stats(int qualityFlags, int gaps, bool recording, int pendin
 }
 
 QString MainWindow::fmt_time(qint64 ts_ns) const { return ::fmt_time(ts_ns); }
-QString MainWindow::fmt_dec(qint64 raw, int decimals) const { return ::fmt_dec(raw, decimals); }
+QString MainWindow::fmt_dec(qint64 raw, int decimals) const {
+  const QString text = ::fmt_dec(raw, decimals);
+  return thousands_ ? insert_thousands(text) : text;
+}
 
 void MainWindow::on_experiment_archived(const QString& experimentId, const QString& dir) {
   (void)experimentId;
   (void)dir;
   experiment_tab_dirty_ = true;
   if (bottom_tabs_ && bottom_tabs_->currentWidget() == experiment_panel_) reload_experiments();
+  if (personal_center_ && pc_active_) personal_center_->refresh_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -2096,6 +2173,161 @@ void MainWindow::update_experiment_detail() {
 }
 
 // ---------------------------------------------------------------------------
+// 主题模式、设置回填与个人中心
+
+bool MainWindow::system_prefers_dark() const {
+  const Qt::ColorScheme scheme = QGuiApplication::styleHints()->colorScheme();
+  if (scheme == Qt::ColorScheme::Dark) return true;
+  if (scheme == Qt::ColorScheme::Light) return false;
+  return QGuiApplication::palette().color(QPalette::Window).lightness() < 128;
+}
+
+void MainWindow::set_theme_mode(const QString& mode) {
+  if (mode != "dark" && mode != "light" && mode != "system") return;
+  theme_mode_ = mode;
+  dark_ = mode == "system" ? system_prefers_dark() : mode == "dark";
+  QSettings s;
+  s.setValue("ui/themeMode", theme_mode_);
+  s.setValue("ui/dark", dark_);
+  apply_theme(dark_);
+  if (personal_center_) personal_center_->reload_preferences();
+}
+
+void MainWindow::apply_settings_to_controls(const SettingsRequest& req) {
+  settings_ = req;
+  if (model_combo_) {
+    const QSignalBlocker block(model_combo_);
+    const int idx = model_combo_->findText(req.model);
+    if (idx >= 0) model_combo_->setCurrentIndex(idx);
+  }
+  if (timeframe_combo_) {
+    const int idx = timeframe_combo_->findData(req.timeframe);
+    if (idx >= 0) timeframe_combo_->setCurrentIndex(idx);
+  }
+  if (pricing_combo_) {
+    const int idx = pricing_combo_->findData(req.pricing);
+    if (idx >= 0) pricing_combo_->setCurrentIndex(idx);
+  }
+  if (cash_edit_) cash_edit_->setText(req.cash);
+  if (min_fee_edit_) min_fee_edit_->setText(req.min_fee);
+  if (slippage_edit_) slippage_edit_->setText(QString::number(req.slippage_bps));
+  if (fee_edit_) fee_edit_->setText(QString::number(req.fee_bps));
+  if (volume_cap_edit_) volume_cap_edit_->setText(QString::number(req.max_volume_ratio_bps));
+  rebuild_param_form(settings_.model);
+}
+
+PersonalCenterPage* MainWindow::ensure_personal_center() {
+  if (personal_center_ != nullptr) return personal_center_;
+  personal_center_ = new PersonalCenterPage(data_root_, this);
+  personal_center_->hide();
+  personal_center_->setGeometry(rect());
+
+  connect(personal_center_, &PersonalCenterPage::backRequested, this,
+          [this] { close_personal_center(); });
+  connect(personal_center_, &PersonalCenterPage::openExperimentsRequested, this, [this] {
+    close_personal_center();
+    apply_preset(QStringLiteral("研究"));
+    if (bottom_dock_) bottom_dock_->show();
+    if (bottom_tabs_) bottom_tabs_->setCurrentWidget(experiment_panel_);
+    if (experiment_tab_dirty_) reload_experiments();
+  });
+  connect(personal_center_, &PersonalCenterPage::themeModeChanged, this,
+          [this](const QString& mode) { set_theme_mode(mode); });
+  connect(personal_center_, &PersonalCenterPage::colorSchemeChanged, this, [this](bool red_up) {
+    if (red_up) {
+      up_color_ = QColor(0xe5, 0x48, 0x4d);
+      down_color_ = QColor(0x30, 0xa4, 0x6c);
+    } else {
+      up_color_ = QColor(0x30, 0xa4, 0x6c);
+      down_color_ = QColor(0xe5, 0x48, 0x4d);
+    }
+    QSettings s;
+    s.setValue("ui/up", up_color_.name());
+    s.setValue("ui/down", down_color_.name());
+    apply_theme(dark_);
+    append_log(red_up ? "涨跌配色已切换：红涨绿跌" : "涨跌配色已切换：绿涨红跌");
+    if (personal_center_) personal_center_->reload_preferences();
+  });
+  connect(personal_center_, &PersonalCenterPage::flashChanged, this, [this](bool on) {
+    flash_enabled_ = on;
+    QSettings().setValue("ui/flash", on);
+    append_log(on ? "价格变动闪烁已开启" : "价格变动闪烁已关闭");
+  });
+  connect(personal_center_, &PersonalCenterPage::thousandsChanged, this, [this](bool on) {
+    thousands_ = on;
+    QSettings().setValue("ui/thousands", on);
+    refresh_account_snapshot();
+  });
+  connect(personal_center_, &PersonalCenterPage::gapMarkerChanged, this, [this](bool on) {
+    gap_marker_ = on;
+    QSettings().setValue("ui/gapMarker", on);
+    if (chart_) chart_->set_show_gap(on);
+  });
+  connect(personal_center_, &PersonalCenterPage::defaultsSaved, this,
+          [this](const SettingsRequest& req) {
+            apply_settings_to_controls(req);
+            save_session_settings();
+            append_log("个人中心：已保存默认实验配置（仅对之后启动的实验生效）");
+          });
+  connect(personal_center_, &PersonalCenterPage::experimentsChanged, this, [this] {
+    experiment_tab_dirty_ = true;
+    reload_experiments();
+  });
+  connect(personal_center_, &PersonalCenterPage::logMessage, this,
+          [this](const QString& text) { append_log(text); });
+
+  personal_center_->apply_theme(dark_, up_color_, down_color_);
+  personal_center_->set_defaults(settings_);
+  personal_center_->set_live_status(live_label_ ? live_label_->text() : QStringLiteral("真实行情 · 实时接入"),
+                                    live_ok_);
+  return personal_center_;
+}
+
+void MainWindow::open_personal_center(const QString& tab) {
+  PersonalCenterPage* page = ensure_personal_center();
+  if (page == nullptr) return;
+  if (!pc_active_) {
+    pc_prev_toolbar_ = top_toolbar_ && top_toolbar_->isVisible();
+    pc_prev_watch_ = watch_dock_ && watch_dock_->isVisible();
+    pc_prev_account_ = account_dock_ && account_dock_->isVisible();
+    pc_prev_bottom_ = bottom_dock_ && bottom_dock_->isVisible();
+    pc_prev_status_ = statusBar() && statusBar()->isVisible();
+    pc_prev_central_ = centralWidget() && centralWidget()->isVisible();
+    if (top_toolbar_) top_toolbar_->hide();
+    if (watch_dock_) watch_dock_->hide();
+    if (account_dock_) account_dock_->hide();
+    if (bottom_dock_) bottom_dock_->hide();
+    if (statusBar()) statusBar()->hide();
+    if (centralWidget()) centralWidget()->hide();
+    pc_active_ = true;
+  }
+  page->setGeometry(rect());
+  page->set_defaults(settings_);
+  page->reload_preferences();
+  page->refresh_all();
+  page->apply_theme(dark_, up_color_, down_color_);
+  page->set_live_status(live_label_ ? live_label_->text() : QStringLiteral("真实行情 · 实时接入"),
+                        live_ok_);
+  page->show_tab(tab);
+  page->show();
+  page->raise();
+  page->setFocus();
+}
+
+void MainWindow::close_personal_center() {
+  if (personal_center_) personal_center_->hide();
+  if (!pc_active_) return;
+  pc_active_ = false;
+  if (centralWidget() && pc_prev_central_) centralWidget()->show();
+  if (top_toolbar_ && pc_prev_toolbar_) top_toolbar_->show();
+  if (watch_dock_ && pc_prev_watch_) watch_dock_->show();
+  if (account_dock_ && pc_prev_account_) account_dock_->show();
+  if (bottom_dock_ && pc_prev_bottom_) bottom_dock_->show();
+  if (statusBar() && pc_prev_status_) statusBar()->show();
+  activateWindow();
+}
+
+// ---------------------------------------------------------------------------
 // 持久化
 
 void MainWindow::save_ui_state() {
@@ -2104,9 +2336,12 @@ void MainWindow::save_ui_state() {
   s.setValue("layout/state", saveState());
   s.setValue("layout/dock_state", saveState(1));
   s.setValue("ui/dark", dark_);
+  s.setValue("ui/themeMode", theme_mode_);
   s.setValue("ui/up", up_color_.name());
   s.setValue("ui/down", down_color_.name());
   s.setValue("ui/flash", flash_enabled_);
+  s.setValue("ui/thousands", thousands_);
+  s.setValue("ui/gapMarker", gap_marker_);
   s.setValue("watch/symbol", chart_ ? chart_->symbol() : QStringLiteral("sh600519"));
   s.setValue("layout/preset", preset_combo_ ? preset_combo_->currentText() : QStringLiteral("日内"));
   save_groups();
@@ -2114,13 +2349,22 @@ void MainWindow::save_ui_state() {
 
 void MainWindow::load_ui_state() {
   QSettings s;
-  const QByteArray geo = s.value("layout/geometry").toByteArray();
-  if (!geo.isEmpty()) restoreGeometry(geo);
-  const QByteArray state = s.value("layout/state").toByteArray();
-  if (!state.isEmpty()) {
-    restoreState(state, 1);
+  const bool restore_layout = s.value("ui/restoreLayout", true).toBool();
+  const QString start_place = s.value("ui/startPlace", "work_day").toString();
+  if (restore_layout) {
+    const QByteArray geo = s.value("layout/geometry").toByteArray();
+    if (!geo.isEmpty()) restoreGeometry(geo);
+    const QByteArray state = s.value("layout/state").toByteArray();
+    if (!state.isEmpty()) {
+      restoreState(state, 1);
+    } else {
+      apply_preset(s.value("layout/preset", "日内").toString());
+    }
   } else {
-    apply_preset(s.value("layout/preset", "日内").toString());
+    QString preset = "日内";
+    if (start_place == "work_research") preset = "研究";
+    else if (start_place == "work_replay") preset = "回放";
+    apply_preset(preset);
   }
   set_preset_combo(s.value("layout/preset", "日内").toString());
   const QString symbol = s.value("watch/symbol", "sh600519").toString();
@@ -2130,6 +2374,7 @@ void MainWindow::load_ui_state() {
 void MainWindow::resizeEvent(QResizeEvent* event) {
   QMainWindow::resizeEvent(event);
   if (toast_host_) toast_host_->reposition();
+  if (personal_center_ && pc_active_) personal_center_->setGeometry(rect());
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
