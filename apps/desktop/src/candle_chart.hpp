@@ -21,6 +21,8 @@ class CandleChart : public QWidget {
   void set_symbol(const QString& symbol);
   [[nodiscard]] QString symbol() const { return symbol_; }
   void add_bar(const BarEvent& bar);
+  // 启动/切换周期时用真实历史已封口 Bar 整批替换该标的的 K 线（不触碰成交标记）。
+  void set_history(const QString& symbol, const QVector<BarEvent>& bars);
   void add_marker(const QString& symbol, const QString& decision_id, qint64 ts, qint64 price_raw,
                   bool buy);
   void clear_markers();

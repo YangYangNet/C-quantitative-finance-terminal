@@ -9,6 +9,12 @@
 
 namespace qft::market {
 
+namespace detail {
+// 同步 HTTPS GET（WinHTTP）；供实时快照与历史 K 线共用。
+[[nodiscard]] core::Result<std::string> http_get(const std::wstring& host, const std::wstring& path,
+                                                 std::int64_t& latency_ms);
+}  // namespace detail
+
 struct FetchOutcome {
   std::vector<Quote> quotes;
   std::int64_t latency_ms{0};

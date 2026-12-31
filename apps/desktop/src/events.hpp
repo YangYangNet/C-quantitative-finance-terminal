@@ -3,6 +3,7 @@
 #include <QMap>
 #include <QMetaType>
 #include <QString>
+#include <QVector>
 #include <QtGlobal>
 
 // 工作线程 → UI 线程的只读事件；价格与金额一律传 1e-8 定点原始值，不在信号里丢精度。
@@ -29,6 +30,12 @@ struct BarEvent {
   int quality{0};
 };
 
+// 历史预热：启动/重启/切换周期时一次性补齐的已封口 Bar（按时间升序）。
+struct HistoryEvent {
+  QString symbol;
+  QVector<BarEvent> bars;
+};
+
 // 实验设置请求：UI → 工作线程；重启沙盒前归档上一轮。
 struct SettingsRequest {
   QString model{QStringLiteral("ma_cross")};
@@ -44,4 +51,5 @@ struct SettingsRequest {
 
 Q_DECLARE_METATYPE(QuoteEvent)
 Q_DECLARE_METATYPE(BarEvent)
+Q_DECLARE_METATYPE(HistoryEvent)
 Q_DECLARE_METATYPE(SettingsRequest)

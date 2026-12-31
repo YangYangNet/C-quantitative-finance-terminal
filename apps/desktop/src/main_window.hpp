@@ -61,6 +61,7 @@ class MainWindow : public QMainWindow {
  private slots:
   void on_quote(const QuoteEvent& ev);
   void on_bar(const BarEvent& ev);
+  void on_history(const HistoryEvent& ev);
   void on_decision(const QString& id, qint64 ts, const QString& symbol, const QString& action,
                    qint64 qty, const QString& model, const QString& reason);
   void on_fill(const QString& decisionId, qint64 ts, const QString& symbol, const QString& action,

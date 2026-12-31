@@ -24,6 +24,7 @@
 #include "qft/archive/archive.hpp"
 #include "qft/core/config.hpp"
 #include "qft/core/log.hpp"
+#include "qft/market/history.hpp"
 #include "qft/market/http_feed.hpp"
 #include "qft/market/instrument.hpp"
 #include "qft/market/tencent_quote.hpp"
@@ -63,6 +64,7 @@ struct Options {
   std::string out;
   std::map<std::string, std::string> mapping;
   std::string symbol;
+  int limit{320};
 };
 
 std::string trim(std::string text) {
@@ -199,6 +201,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
       opt.out = next();
     } else if (arg == "--symbol") {
       opt.symbol = next();
+    } else if (arg == "--limit") {
+      std::int64_t value = 0;
+      if (!parse_i64(next(), value) || value <= 0) return false;
+      opt.limit = static_cast<int>(value);
     } else if (arg == "--mapping") {
       const std::string raw = next();
       const std::size_t eq = raw.find('=');
@@ -214,7 +220,7 @@ bool parse_args(int argc, char** argv, Options& opt) {
   }
   return opt.mode == "snapshot" || opt.mode == "sandbox" || opt.mode == "decision" ||
          opt.mode == "experiment" || opt.mode == "import" || opt.mode == "instruments" ||
-         opt.mode == "export" || opt.mode == "backup";
+         opt.mode == "export" || opt.mode == "backup" || opt.mode == "history";
 }
 
 bool parse_timeframe(const std::string& text, qft::market::Timeframe& out) {
@@ -410,6 +416,38 @@ int run_experiment(const Options& opt, const std::string& data_root) {
     return 2;
   }
   std::cout << *json;
+  return 0;
+}
+
+int run_history(const Options& opt) {
+  const std::string raw = opt.symbol.empty()
+                              ? (opt.symbols.empty() ? std::string("sh600519") : opt.symbols.front())
+                              : opt.symbol;
+  const std::string sym = qft::market::normalize_symbol(raw);
+  if (sym.empty()) {
+    std::cerr << "非法合约代码: " << raw << "\n";
+    return 2;
+  }
+  qft::market::Timeframe tf{};
+  if (!parse_timeframe(opt.timeframe, tf)) {
+    std::cerr << "非法周期: " << opt.timeframe << "\n";
+    return 2;
+  }
+  const int limit = opt.limit > 0 ? opt.limit : 320;
+  auto bars = qft::market::fetch_tencent_history(sym, tf, limit);
+  if (!bars.has_value()) {
+    std::cerr << "历史 K 线拉取失败: " << bars.error().message << "\n";
+    return 2;
+  }
+  std::cout << "历史 K 线 " << sym << " 周期=" << qft::market::timeframe_code(tf)
+            << " 根数=" << bars->size() << "（仅已封口 Bar）\n";
+  const std::size_t show = std::min<std::size_t>(bars->size(), 10);
+  for (std::size_t i = bars->size() - show; i < bars->size(); ++i) {
+    const auto& b = (*bars)[i];
+    std::cout << "[" << format_ts(b.ts) << "] " << b.symbol << " 开=" << qft::core::to_string(b.open)
+              << " 高=" << qft::core::to_string(b.high) << " 低=" << qft::core::to_string(b.low)
+              << " 收=" << qft::core::to_string(b.close) << " 量=" << b.volume_lots << " 手\n";
+  }
   return 0;
 }
 
@@ -730,6 +768,7 @@ int main(int argc, char** argv) {
               << "  qft-cli instruments [--instruments <合约表>] [--holidays <节假日表>] [--symbol <代码>]\n"
               << "  qft-cli decision --archive-dir <根> --experiment <id> --decision <id>\n"
               << "  qft-cli experiment --archive-dir <根> --experiment <id>\n"
+              << "  qft-cli history  [--symbol sh600519] [--timeframe m1|m5|m15|h1|d1] [--limit 320]\n"
               << "  qft-cli export   --archive-dir <根> --experiment <id> --out <目录>\n"
               << "  qft-cli backup   --archive-dir <根> --out <目录>\n";
     return 2;
@@ -753,6 +792,8 @@ int main(int argc, char** argv) {
     code = run_import(opt);
   } else if (opt.mode == "instruments") {
     code = run_instruments(opt);
+  } else if (opt.mode == "history") {
+    code = run_history(opt);
   } else if (opt.mode == "export") {
     code = run_export(opt, cfg->data_root);
   } else if (opt.mode == "backup") {

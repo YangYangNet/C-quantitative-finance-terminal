@@ -27,6 +27,10 @@ std::wstring widen_ascii(const std::string& text) {
   return std::wstring(text.begin(), text.end());
 }
 
+}  // namespace
+
+namespace detail {
+
 core::Result<std::string> http_get(const std::wstring& host, const std::wstring& path,
                                    std::int64_t& latency_ms) {
   InternetHandle session;
@@ -118,7 +122,7 @@ core::Result<FetchOutcome> fetch_tencent_quotes(const std::vector<std::string>& 
   const std::wstring path = L"/" + widen_ascii(query);
 
   std::int64_t latency_ms = 0;
-  auto payload = http_get(L"qt.gtimg.cn", path, latency_ms);
+  auto payload = detail::http_get(L"qt.gtimg.cn", path, latency_ms);
   if (!payload.has_value()) {
     return core::Result<FetchOutcome>::fail(payload.error());
   }

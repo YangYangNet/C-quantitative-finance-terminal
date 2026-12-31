@@ -25,6 +25,7 @@ QString locate_repo_root() {
 int main(int argc, char** argv) {
   qRegisterMetaType<QuoteEvent>("QuoteEvent");
   qRegisterMetaType<BarEvent>("BarEvent");
+  qRegisterMetaType<HistoryEvent>("HistoryEvent");
   qRegisterMetaType<SettingsRequest>("SettingsRequest");
 
   QApplication app(argc, argv);

@@ -63,6 +63,9 @@ class SandboxRunner {
   void set_decision_running(bool running) noexcept;
   [[nodiscard]] bool decision_running() const noexcept { return running_; }
 
+  // 用真实历史已封口 Bar 预热模型输入窗口（只进历史窗口，不产生决策、不进指纹与档案）。
+  void warmup_history(std::vector<market::Bar> bars);
+
   [[nodiscard]] const RunResult& result() const noexcept { return result_; }
   [[nodiscard]] const engine::VirtualLedger& ledger() const noexcept { return ledger_; }
   [[nodiscard]] const ParamSet& params() const noexcept { return params_; }

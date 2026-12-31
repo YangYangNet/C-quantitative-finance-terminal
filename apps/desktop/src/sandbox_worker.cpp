@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "qft/core/decimal.hpp"
+#include "qft/market/history.hpp"
 #include "qft/strategy/params.hpp"
 
 namespace {
@@ -241,7 +242,48 @@ void SandboxWorker::startRunner() {
                            .arg(settings_.min_fee)
                            .arg(pricing_label(settings_.pricing))
                            .arg(settings_.max_volume_ratio_bps));
+  // 启动后立即补齐历史 K 线，图表不再从空图开始累积。
+  load_history(symbols_);
   emit_stats();
+}
+
+void SandboxWorker::load_history(const QStringList& symbols) {
+  if (symbols.isEmpty()) return;
+  qft::market::Timeframe tf = qft::market::Timeframe::m1;
+  if (!parse_timeframe(settings_.timeframe, tf)) return;
+  for (const auto& sym : symbols) {
+    auto history = qft::market::fetch_tencent_history(sym.toStdString(), tf, 320);
+    if (!history.has_value()) {
+      emit runtimeLog(QString("历史 K 线加载失败 %1: %2（不影响实时行情）")
+                          .arg(sym, QString::fromStdString(history.error().message)));
+      continue;
+    }
+    HistoryEvent ev;
+    ev.symbol = sym;
+    ev.bars.reserve(static_cast<int>(history->size()));
+    for (const auto& b : *history) {
+      BarEvent be;
+      be.symbol = sym;
+      be.ts = b.ts;
+      be.open_raw = b.open.v.raw();
+      be.high_raw = b.high.v.raw();
+      be.low_raw = b.low.v.raw();
+      be.close_raw = b.close.v.raw();
+      be.volume_lots = b.volume_lots;
+      be.quality = static_cast<int>(b.quality);
+      ev.bars.push_back(be);
+    }
+    if (runner_) runner_->warmup_history(*history);
+    emit historyEvent(ev);
+    if (history->empty()) {
+      emit runtimeLog(QString("历史预热 %1 · 周期 %2 · 暂无历史 Bar").arg(sym, settings_.timeframe));
+    } else {
+      emit runtimeLog(QString("历史预热 %1 · 周期 %2 · %3 根真实已封口 Bar（%4 ~ %5）")
+                          .arg(sym, settings_.timeframe)
+                          .arg(history->size())
+                          .arg(fmt_ts(history->front().ts), fmt_ts(history->back().ts)));
+    }
+  }
 }
 
 bool SandboxWorker::saveArchive() {
@@ -323,8 +365,13 @@ void SandboxWorker::setSymbols(const QStringList& symbols) {
     emit runtimeLog("自选不能为空：至少保留一个已登记合约");
     return;
   }
+  QStringList newly;
+  for (const auto& sym : accepted) {
+    if (!symbols_.contains(sym)) newly.push_back(sym);
+  }
   symbols_ = accepted;
   emit runtimeLog("自选已更新: " + symbols_.join(", "));
+  if (!newly.isEmpty()) load_history(newly);
 }
 
 void SandboxWorker::setRecording(bool on) {

@@ -44,6 +44,7 @@ class SandboxWorker : public QObject {
  signals:
   void quoteEvent(const QuoteEvent& ev);
   void barEvent(const BarEvent& ev);
+  void historyEvent(const HistoryEvent& ev);
   void decisionEvent(const QString& id, qint64 ts, const QString& symbol, const QString& action,
                      qint64 qty, const QString& model, const QString& reason);
   void fillEvent(const QString& decisionId, qint64 ts, const QString& symbol, const QString& action,
@@ -67,6 +68,8 @@ class SandboxWorker : public QObject {
 
  private:
   void startRunner();
+  // 拉取已封口历史 K 线：发给图表立即绘制，并预热模型输入窗口。
+  void load_history(const QStringList& symbols);
   bool saveArchive();
   void flush_events();
   void emit_account();

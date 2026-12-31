@@ -326,6 +326,8 @@ MainWindow::MainWindow(QString data_root, QWidget* parent)
           Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::quoteEvent, this, &MainWindow::on_quote, Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::barEvent, this, &MainWindow::on_bar, Qt::QueuedConnection);
+  connect(worker_, &SandboxWorker::historyEvent, this, &MainWindow::on_history,
+          Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::decisionEvent, this, &MainWindow::on_decision,
           Qt::QueuedConnection);
   connect(worker_, &SandboxWorker::fillEvent, this, &MainWindow::on_fill, Qt::QueuedConnection);
@@ -1715,6 +1717,16 @@ void MainWindow::on_quote(const QuoteEvent& ev) {
 void MainWindow::on_bar(const BarEvent& ev) {
   chart_->add_bar(ev);
   ++bar_count_;
+}
+
+void MainWindow::on_history(const HistoryEvent& ev) {
+  chart_->set_history(ev.symbol, ev.bars);
+  if (ev.symbol == chart_->symbol() && !ev.bars.isEmpty()) {
+    append_log(QString("历史 K 线已就绪 %1: %2 根（最新 %3）")
+                   .arg(ev.symbol)
+                   .arg(ev.bars.size())
+                   .arg(fmt_time(ev.bars.last().ts)));
+  }
 }
 
 void MainWindow::on_decision(const QString& id, qint64 ts, const QString& symbol,

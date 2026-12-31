@@ -367,3 +367,42 @@ TEST(MaCrossSandbox, FiveMinuteTimeframeAggregatesAlignedBars) {
     EXPECT_EQ(offset, 0);
   }
 }
+
+TEST(MaCrossSandbox, WarmupHistorySeedsModelWithoutLeakingIntoResult) {
+  // 25 根真实历史已封口 Bar（与 series() 前 25 段同价），预热后模型立即具备 MA20 计算窗口。
+  std::vector<market::Bar> history;
+  const auto base = base_ts();
+  for (std::size_t i = 0; i < 25; ++i) {
+    market::Bar b;
+    b.ts = base - static_cast<core::Timestamp>(25 - i) * kMinuteNs;
+    b.symbol = "sh600519";
+    b.open = price_of(110.0 - 0.4 * static_cast<double>(i));
+    b.high = b.open;
+    b.low = b.open;
+    b.close = b.open;
+    b.volume_lots = 1000;
+    history.push_back(b);
+  }
+
+  strategy::MaCrossStrategy warm_strat;
+  strategy::SandboxRunner warm(config("10000000.00"), warm_strat, params({}));
+  ASSERT_TRUE(warm.start().has_value());
+  warm.warmup_history(history);
+  // 预热本身不产生决策/成交/样本，也不进结果 Bar 与指纹。
+  EXPECT_TRUE(warm.result().decisions.empty());
+  EXPECT_TRUE(warm.result().fills.empty());
+  EXPECT_TRUE(warm.result().bars.empty());
+
+  // 只喂入上涨段的前 14 根实时行情：冷启动不足以凑满 MA20，预热后应能立即给出金叉决策。
+  const auto quotes = series();
+  for (std::size_t i = 25; i < 39; ++i) ASSERT_TRUE(warm.on_quote(quotes[i]).has_value());
+  ASSERT_TRUE(warm.stop().has_value());
+  EXPECT_FALSE(warm.result().decisions.empty());
+
+  strategy::MaCrossStrategy cold_strat;
+  strategy::SandboxRunner cold(config("10000000.00"), cold_strat, params({}));
+  ASSERT_TRUE(cold.start().has_value());
+  for (std::size_t i = 25; i < 39; ++i) ASSERT_TRUE(cold.on_quote(quotes[i]).has_value());
+  ASSERT_TRUE(cold.stop().has_value());
+  EXPECT_TRUE(cold.result().decisions.empty());
+}

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <unordered_map>
 #include <utility>
 
 #include "qft/core/sha256.hpp"
@@ -245,6 +246,31 @@ core::VoidResult SandboxRunner::on_quote(const market::Quote& quote) {
 void SandboxRunner::set_decision_running(bool running) noexcept {
   running_ = running;
   if (!running_) broker_.discard_pending();
+}
+
+void SandboxRunner::warmup_history(std::vector<market::Bar> bars) {
+  if (bars.empty()) return;
+  std::stable_sort(bars.begin(), bars.end(),
+                   [](const market::Bar& a, const market::Bar& b) { return a.ts < b.ts; });
+  std::unordered_map<std::string, core::Timestamp> latest;
+  for (const auto& b : closed_bars_) {
+    auto it = latest.find(b.symbol);
+    if (it == latest.end() || it->second < b.ts) latest[b.symbol] = b.ts;
+  }
+  for (auto& b : bars) {
+    auto it = latest.find(b.symbol);
+    if (it != latest.end() && b.ts <= it->second) continue;  // 已有更新或同周期 Bar，不重复灌入
+    latest[b.symbol] = b.ts;
+    closed_bars_.push_back(std::move(b));
+  }
+  std::stable_sort(closed_bars_.begin(), closed_bars_.end(),
+                   [](const market::Bar& a, const market::Bar& b) { return a.ts < b.ts; });
+  constexpr std::size_t kMaxClosedBars = 4000;
+  if (closed_bars_.size() > kMaxClosedBars) {
+    closed_bars_.erase(closed_bars_.begin(),
+                       closed_bars_.begin() +
+                           static_cast<std::ptrdiff_t>(closed_bars_.size() - kMaxClosedBars));
+  }
 }
 
 core::VoidResult SandboxRunner::stop() {

@@ -59,8 +59,40 @@ void CandleChart::set_symbol(const QString& symbol) {
   update();
 }
 
+void CandleChart::set_history(const QString& symbol, const QVector<BarEvent>& bars) {
+  if (symbol.isEmpty()) return;
+  QVector<BarEvent> sorted = bars;
+  std::stable_sort(sorted.begin(), sorted.end(),
+                   [](const BarEvent& a, const BarEvent& b) { return a.ts < b.ts; });
+  QVector<BarEvent> deduped;
+  deduped.reserve(sorted.size());
+  for (const auto& b : sorted) {
+    if (!deduped.isEmpty() && deduped.back().ts == b.ts) {
+      deduped.back() = b;
+    } else {
+      deduped.push_back(b);
+    }
+  }
+  if (deduped.size() > kMaxBarsStored) {
+    deduped = deduped.mid(deduped.size() - kMaxBarsStored);
+  }
+  bars_.insert(symbol, deduped);
+  if (symbol == symbol_) {
+    pan_offset_ = 0;
+    update();
+  }
+}
+
 void CandleChart::add_bar(const BarEvent& bar) {
   auto& list = bars_[bar.symbol];
+  if (!list.isEmpty()) {
+    if (bar.ts < list.back().ts) return;  // 旧周期 Bar 不回写，避免覆盖已加载历史
+    if (bar.ts == list.back().ts) {       // 同一周期重复到达：以最新封口结果替换
+      list.back() = bar;
+      if (bar.symbol == symbol_) update();
+      return;
+    }
+  }
   list.push_back(bar);
   if (list.size() > kMaxBarsStored) list.remove(0, list.size() - kMaxBarsStored);
   if (bar.symbol == symbol_) {
