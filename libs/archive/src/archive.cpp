@@ -57,7 +57,24 @@ void append_assumptions(std::string& out, const engine::FillAssumptions& a) {
   out += std::to_string(a.max_volume_ratio_bps);
   out += ",\"pricing\":";
   append_json_string(out, engine::to_string(a.pricing));
+  out += ",\"rules\":{\"enforce_lot_size\":";
+  out += a.rules.enforce_lot_size ? "true" : "false";
+  out += ",\"lot_size\":";
+  out += std::to_string(a.rules.lot_size);
+  out += ",\"t_plus_one\":";
+  out += a.rules.t_plus_one ? "true" : "false";
+  out += ",\"price_limit\":";
+  out += a.rules.price_limit ? "true" : "false";
+  out += "}";
   out.push_back('}');
+}
+
+// 交易约束文本：全部关闭时返回空串，保证历史档案的可比键不被追溯改变。
+std::string rules_text(const engine::TradingRules& r) {
+  if (!r.enforce_lot_size && !r.t_plus_one && !r.price_limit) return {};
+  return "rules=lot:" + std::to_string(r.enforce_lot_size ? 1 : 0) + ":" +
+         std::to_string(r.lot_size) + ",t1:" + std::to_string(r.t_plus_one ? 1 : 0) +
+         ",limit:" + std::to_string(r.price_limit ? 1 : 0) + "\n";
 }
 
 void append_params(std::string& out, const std::map<std::string, std::string>& params) {
@@ -384,18 +401,18 @@ core::Result<StoredExperiment> ExperimentArchive::save(
       "data=" + data_fingerprint + "\ninitial_cash=" + decimal8(meta.initial_cash.v) +
       "\nassumptions=" + std::to_string(meta.assumptions.slippage_bps) + "," +
       std::to_string(meta.assumptions.fee_bps) + "," + decimal8(meta.assumptions.min_fee.v) +
-      "\ntimeframe=" + timeframe_name(meta.timeframe) + "\nsymbols=" +
-      canonical_symbols(meta.symbols) + "\n";
+      "\n" + rules_text(meta.assumptions.rules) + "timeframe=" + timeframe_name(meta.timeframe) +
+      "\nsymbols=" + canonical_symbols(meta.symbols) + "\n";
   const std::string comparability_key = core::sha256_hex(comparability_text).substr(0, 16);
 
   const std::string canonical =
       "model=" + meta.model + "\nversion=" + meta.model_version + "\nparams=" + params_text +
-      "\ninitial_cash=" + decimal8(meta.initial_cash.v) + "\nassumptions=" +
+      "\ninitial_cash=" + decimal8(meta.initial_cash.v) +       "\nassumptions=" +
       std::to_string(meta.assumptions.slippage_bps) + "," +
       std::to_string(meta.assumptions.fee_bps) + "," + decimal8(meta.assumptions.min_fee.v) +
-      "\ntimeframe=" + timeframe_name(meta.timeframe) + "\nsymbols=" +
-      canonical_symbols(meta.symbols) + "\ndata=" + data_fingerprint + "\nrun=" + run_fingerprint +
-      "\n";
+      "\n" + rules_text(meta.assumptions.rules) + "timeframe=" + timeframe_name(meta.timeframe) +
+      "\nsymbols=" + canonical_symbols(meta.symbols) + "\ndata=" + data_fingerprint +
+      "\nrun=" + run_fingerprint + "\n";
   const std::string experiment_id = core::sha256_hex(canonical).substr(0, 16);
 
   const fs::path dir = fs::path(experiment_dir(root_, experiment_id));

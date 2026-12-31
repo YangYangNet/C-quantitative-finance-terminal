@@ -17,6 +17,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLayoutItem>
 #include <QLineEdit>
 #include <QMessageBox>
 #include <QPainter>
@@ -1034,6 +1035,37 @@ QWidget* PersonalCenterPage::build_trading() {
   abody->addWidget(comp);
   root->addWidget(acard);
 
+  // 交易约束（A 股现实规则）：默认开启，写入每轮实验的成交假设与可比性键。
+  QVBoxLayout* rbody = nullptr;
+  auto* rcard = make_card_with_layout(page, "交易约束（A 股规则）",
+                                      "默认开启；关闭后会写进成交假设，并与开启的实验不可直接比较",
+                                      &rbody);
+  add_rule(rbody, rcard);
+  auto make_rule_switch = [this, rcard](ToggleSwitch*& sw, const QString& tip) {
+    sw = new ToggleSwitch(rcard);
+    sw->setToolTip(tip);
+    switches_.push_back(sw);
+    return sw;
+  };
+  lot_switch_ = make_rule_switch(lot_switch_, "买入数量必须为 100 股整数倍");
+  rbody->addWidget(make_setting_row(
+      rcard, "整手约束（100 股）",
+      "买入数量必须是 100 股的整数倍，零股卖出不受限；避免回测买出真实市场无法下单的数量。",
+      lot_switch_));
+  add_rule(rbody, rcard);
+  t1_switch_ = make_rule_switch(t1_switch_, "当日买入的股份当日不可卖出");
+  rbody->addWidget(make_setting_row(
+      rcard, "T+1 约束",
+      "当日买入的股份当日不可卖出（按北京时间自然日判定）；高抛低吸类策略会因此少掉不真实的日内成交。",
+      t1_switch_));
+  add_rule(rbody, rcard);
+  limit_switch_ = make_rule_switch(limit_switch_, "涨停不可买、跌停不可卖");
+  rbody->addWidget(make_setting_row(
+      rcard, "涨跌停约束",
+      "按昨收与板块涨跌幅（主板 10%、创业板/科创板 20%、北交所 30%）计算，涨停不可买、跌停不可卖。",
+      limit_switch_));
+  root->addWidget(rcard);
+
   // 默认模型与参数
   QVBoxLayout* mbody = nullptr;
   auto* mcard = make_card_with_layout(page, "默认模型与参数", "参数表单由模型 Schema 校验", &mbody);
@@ -1050,12 +1082,6 @@ QWidget* PersonalCenterPage::build_trading() {
   }
   f_version_ = new QLabel("—", mcard);
   f_version_->setObjectName("pcReadOnly");
-  f_fast_ = new QLineEdit(mcard);
-  f_fast_->setObjectName("pcInput");
-  f_slow_ = new QLineEdit(mcard);
-  f_slow_->setObjectName("pcInput");
-  f_lots_ = new QLineEdit(mcard);
-  f_lots_->setObjectName("pcInput");
   f_timeframe_ = new QComboBox(mcard);
   f_timeframe_->addItem("1 分钟", "m1");
   f_timeframe_->addItem("5 分钟", "m5");
@@ -1073,19 +1099,30 @@ QWidget* PersonalCenterPage::build_trading() {
   mgrid->addWidget(make_field(mcard, "默认模型", f_model_,
                               "新模型只要实现 Strategy 接口并登记，就会出现在此列表。"), 0, 0);
   mgrid->addWidget(make_field(mcard, "模型版本（只读）", f_version_, QString()), 0, 1, 1, 2);
-  mgrid->addWidget(make_field(mcard, "快线窗口 fast（根）", f_fast_, QString()), 1, 0);
-  mgrid->addWidget(make_field(mcard, "慢线窗口 slow（根）", f_slow_, QString()), 1, 1);
-  mgrid->addWidget(make_field(mcard, "每次买入 lots（股）", f_lots_, QString()), 1, 2);
-  mgrid->addWidget(make_field(mcard, "默认图表周期", f_timeframe_, QString()), 2, 0);
-  mgrid->addWidget(make_field(mcard, "默认复权方式", f_adjust_, QString()), 2, 1);
-  mgrid->addWidget(make_field(mcard, "决策启动方式", manual, QString()), 2, 2);
+  mgrid->addWidget(make_field(mcard, "默认图表周期", f_timeframe_, QString()), 1, 0);
+  mgrid->addWidget(make_field(mcard, "默认复权方式", f_adjust_, QString()), 1, 1);
+  mgrid->addWidget(make_field(mcard, "决策启动方式", manual, QString()), 1, 2);
   mgrid->setColumnStretch(0, 1);
   mgrid->setColumnStretch(1, 1);
   mgrid->setColumnStretch(2, 1);
   mbody->addWidget(mgrid_host);
 
+  // 模型参数表单：由所选模型的 ParamSchema 动态生成，不写死任何模型字段。
+  auto* params_title = new QLabel("模型参数（来自参数 Schema）", mcard);
+  params_title->setObjectName("pcMuted");
+  params_title->setContentsMargins(14, 0, 14, 6);
+  mbody->addWidget(params_title);
+  param_host_ = new QWidget(mcard);
+  param_grid_ = new QGridLayout(param_host_);
+  param_grid_->setContentsMargins(14, 0, 14, 12);
+  param_grid_->setHorizontalSpacing(16);
+  param_grid_->setVerticalSpacing(12);
+  mbody->addWidget(param_host_);
+
   connect(f_model_, &QComboBox::currentTextChanged, this, [this](const QString& model) {
     f_version_->setText(strategy_version(model));
+    if (f_model_->signalsBlocked()) return;
+    rebuild_param_fields(model, schema_default_params(model));
   });
 
   auto* mfoot = new QWidget(mcard);
@@ -1699,9 +1736,43 @@ void PersonalCenterPage::fill_trading_form(const SettingsRequest& req, const QSt
   const int aidx = f_adjust_->findText(adjust);
   f_adjust_->setCurrentIndex(aidx >= 0 ? aidx : 0);
 
-  f_fast_->setText(req.params.value("fast", QString()));
-  f_slow_->setText(req.params.value("slow", QString()));
-  f_lots_->setText(req.params.value("lots", QString()));
+  if (lot_switch_) lot_switch_->setChecked(req.enforce_lot_size);
+  if (t1_switch_) t1_switch_->setChecked(req.t_plus_one);
+  if (limit_switch_) limit_switch_->setChecked(req.price_limit);
+  rebuild_param_fields(req.model, req.params);
+}
+
+void PersonalCenterPage::rebuild_param_fields(const QString& model,
+                                              const QMap<QString, QString>& values) {
+  if (param_grid_ == nullptr || param_host_ == nullptr) return;
+  while (QLayoutItem* item = param_grid_->takeAt(0)) {
+    if (item->widget()) item->widget()->deleteLater();
+    delete item;
+  }
+  param_edits_.clear();
+  auto strat = qft::strategy::StrategyRegistry::instance().create(model.toStdString());
+  if (!strat) return;
+  int idx = 0;
+  for (const auto& spec : strat->schema().specs()) {
+    const QString key = QString::fromStdString(spec.name);
+    auto* cell = new QWidget(param_host_);
+    auto* vl = new QVBoxLayout(cell);
+    vl->setContentsMargins(0, 0, 0, 0);
+    vl->setSpacing(4);
+    const QString desc = QString::fromStdString(spec.description);
+    auto* label = new QLabel(desc.isEmpty() ? key : QString("%1 · %2").arg(key, desc), cell);
+    label->setObjectName("pcMuted");
+    auto* edit =
+        new QLineEdit(values.value(key, QString::fromStdString(spec.default_value)), cell);
+    edit->setObjectName("pcInput");
+    edit->setToolTip(desc);
+    vl->addWidget(label);
+    vl->addWidget(edit);
+    param_grid_->addWidget(cell, idx / 3, idx % 3);
+    param_edits_.insert(key, edit);
+    ++idx;
+  }
+  for (int c = 0; c < 3; ++c) param_grid_->setColumnStretch(c, 1);
 }
 
 void PersonalCenterPage::refresh_trading_form() {
@@ -1726,10 +1797,14 @@ void PersonalCenterPage::refresh_summary() {
   if (sum_assumptions_) {
     const auto fee = qft::core::Decimal::parse(defaults_.min_fee.trimmed().toStdString());
     const QString min_fee = fee.has_value() ? money_text(fee->raw(), false) : defaults_.min_fee;
-    sum_assumptions_->setText(QString("滑点 %1bp · 手续费 %2bp · 最低 %3")
+    sum_assumptions_->setText(QString("滑点 %1bp · 手续费 %2bp · 最低 %3 · 约束 %4")
                                   .arg(defaults_.slippage_bps)
                                   .arg(defaults_.fee_bps)
-                                  .arg(min_fee));
+                                  .arg(min_fee)
+                                  .arg(QString("整手%1/T+1%2/涨跌停%3")
+                                           .arg(defaults_.enforce_lot_size ? "开" : "关",
+                                                defaults_.t_plus_one ? "开" : "关",
+                                                defaults_.price_limit ? "开" : "关")));
   }
   if (sum_pricing_) sum_pricing_->setText(pricing_label(defaults_.pricing));
   if (sum_timeframe_) {
@@ -1965,7 +2040,6 @@ void PersonalCenterPage::save_trading_defaults() {
     return;
   }
   bool ok_cash = false, ok_min = false, ok_slip = false, ok_fee = false, ok_vol = false;
-  bool ok_fast = false, ok_slow = false, ok_lots = false;
   const QString cash = f_cash_->text().trimmed();
   const QString min_fee = f_minfee_->text().trimmed();
   const auto cash_dec = qft::core::Decimal::parse(cash.toStdString());
@@ -1975,9 +2049,6 @@ void PersonalCenterPage::save_trading_defaults() {
   const qint64 slip = f_slip_->text().trimmed().toLongLong(&ok_slip);
   const qint64 fee = f_fee_->text().trimmed().toLongLong(&ok_fee);
   const qint64 vol = f_vol_->text().trimmed().toLongLong(&ok_vol);
-  const qint64 fast = f_fast_->text().trimmed().toLongLong(&ok_fast);
-  const qint64 slow = f_slow_->text().trimmed().toLongLong(&ok_slow);
-  const qint64 lots = f_lots_->text().trimmed().toLongLong(&ok_lots);
   if (!ok_cash) {
     toast("初始虚拟资金非法：需为大于 0 的定点数");
     return;
@@ -1990,9 +2061,29 @@ void PersonalCenterPage::save_trading_defaults() {
     toast("滑点 / 手续费 / 成交量上限非法：需为非负整数，成交量上限不超过 10000bp");
     return;
   }
-  if (!ok_fast || !ok_slow || !ok_lots) {
-    toast("模型参数非法：fast / slow / lots 需为整数");
+
+  // 模型参数全部来自当前模型的 Schema 动态表单，未展示的参数沿用 Schema 默认值。
+  QMap<QString, QString> params = schema_default_params(model);
+  for (auto it = param_edits_.constBegin(); it != param_edits_.constEnd(); ++it) {
+    if (it.value() != nullptr) params.insert(it.key(), it.value()->text().trimmed());
+  }
+  std::map<std::string, std::string> raw_params;
+  for (auto it = params.constBegin(); it != params.constEnd(); ++it) {
+    raw_params[it.key().toStdString()] = it.value().trimmed().toStdString();
+  }
+  const auto validated = strat->schema().validate(raw_params);
+  if (!validated.has_value()) {
+    toast(QString::fromStdString("模型参数校验失败：" + validated.error().message));
     return;
+  }
+  if (params.contains("fast") && params.contains("slow")) {
+    bool ok_f = false, ok_s = false;
+    const qint64 f = params.value("fast").toLongLong(&ok_f);
+    const qint64 s = params.value("slow").toLongLong(&ok_s);
+    if (ok_f && ok_s && f >= s) {
+      toast("模型参数非法：fast 必须小于 slow");
+      return;
+    }
   }
 
   SettingsRequest req;
@@ -2004,31 +2095,10 @@ void PersonalCenterPage::save_trading_defaults() {
   req.max_volume_ratio_bps = vol;
   req.pricing = f_pricing_->currentData().toString();
   req.timeframe = f_timeframe_->currentData().toString();
-  req.params = defaults_.model == model ? defaults_.params : schema_default_params(model);
-  for (auto it = req.params.begin(); it != req.params.end(); ++it) {
-    if (it.key() == "fast") it.value() = QString::number(fast);
-    if (it.key() == "slow") it.value() = QString::number(slow);
-    if (it.key() == "lots") it.value() = QString::number(lots);
-  }
-  // 未在表单展示的参数沿用 Schema 默认值。
-  const auto schema_defaults = schema_default_params(model);
-  for (auto it = schema_defaults.constBegin(); it != schema_defaults.constEnd(); ++it) {
-    if (!req.params.contains(it.key())) req.params.insert(it.key(), it.value());
-  }
-  if (req.params.contains("fast") && req.params.contains("slow") &&
-      req.params.value("fast").toLongLong() >= req.params.value("slow").toLongLong()) {
-    toast("模型参数非法：fast 必须小于 slow");
-    return;
-  }
-  std::map<std::string, std::string> raw_params;
-  for (auto it = req.params.constBegin(); it != req.params.constEnd(); ++it) {
-    raw_params[it.key().toStdString()] = it.value().trimmed().toStdString();
-  }
-  const auto validated = strat->schema().validate(raw_params);
-  if (!validated.has_value()) {
-    toast(QString::fromStdString("模型参数校验失败：" + validated.error().message));
-    return;
-  }
+  req.params = params;
+  req.enforce_lot_size = lot_switch_ == nullptr || lot_switch_->isChecked();
+  req.t_plus_one = t1_switch_ == nullptr || t1_switch_->isChecked();
+  req.price_limit = limit_switch_ == nullptr || limit_switch_->isChecked();
   if (req.pricing.isEmpty() || req.timeframe.isEmpty()) {
     toast("成交价规则或周期非法");
     return;

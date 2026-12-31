@@ -203,3 +203,29 @@ TEST(ExperimentArchive, SameInputsProduceIdenticalArchive) {
     EXPECT_EQ(ca, cb) << name;
   }
 }
+
+TEST(ExperimentArchive, TradingRulesAreDisclosedAndChangeComparabilityKey) {
+  const auto quotes = fixture_quotes();
+  const auto run = run_fixture(quotes);
+  strategy::MaCrossStrategy strategy;
+
+  archive::ExperimentArchive archive_a(fresh_dir("archive_rules_a").string());
+  archive::ExperimentArchive archive_b(fresh_dir("archive_rules_b").string());
+  const auto plain = archive_a.save(meta_for(strategy), quotes, run);
+  ASSERT_TRUE(plain.has_value()) << plain.error().message;
+
+  auto with_rules = meta_for(strategy);
+  with_rules.assumptions.rules.enforce_lot_size = true;
+  with_rules.assumptions.rules.t_plus_one = true;
+  with_rules.assumptions.rules.price_limit = true;
+  const auto ruled = archive_b.save(with_rules, quotes, run);
+  ASSERT_TRUE(ruled.has_value()) << ruled.error().message;
+
+  EXPECT_NE(plain->comparability_key, ruled->comparability_key);
+  const auto json = archive_b.experiment_json(ruled->experiment_id);
+  ASSERT_TRUE(json.has_value());
+  EXPECT_NE(json->find("\"rules\":{\"enforce_lot_size\":true"), std::string::npos);
+  EXPECT_NE(json->find("\"lot_size\":100"), std::string::npos);
+  EXPECT_NE(json->find("\"t_plus_one\":true"), std::string::npos);
+  EXPECT_NE(json->find("\"price_limit\":true"), std::string::npos);
+}

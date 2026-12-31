@@ -47,6 +47,10 @@ struct SettingsRequest {
   QString pricing{QStringLiteral("next_quote")};
   QString timeframe{QStringLiteral("m1")};
   QMap<QString, QString> params;
+  // A 股现实约束：默认全部开启；可在个人中心关闭后在「应用设置并重开」生效。
+  bool enforce_lot_size{true};
+  bool t_plus_one{true};
+  bool price_limit{true};
 };
 
 Q_DECLARE_METATYPE(QuoteEvent)

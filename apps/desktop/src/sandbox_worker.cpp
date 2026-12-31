@@ -185,6 +185,10 @@ void SandboxWorker::startRunner() {
   cfg.assumptions.min_fee = qft::core::Money{*min_fee};
   cfg.assumptions.max_volume_ratio_bps = settings_.max_volume_ratio_bps;
   cfg.assumptions.pricing = pricing;
+  cfg.assumptions.rules.enforce_lot_size = settings_.enforce_lot_size;
+  cfg.assumptions.rules.lot_size = 100;
+  cfg.assumptions.rules.t_plus_one = settings_.t_plus_one;
+  cfg.assumptions.rules.price_limit = settings_.price_limit;
   cfg.timeframe = timeframe;
   for (const auto& sym : symbols_) {
     if (is_tradable_symbol(sym)) cfg.strategy_symbols.insert(sym.toStdString());
@@ -235,23 +239,29 @@ void SandboxWorker::startRunner() {
   for (const auto& [k, v] : meta_.params) {
     params_line += QString(" %1=%2").arg(QString::fromStdString(k), QString::fromStdString(v));
   }
+  const QString rules_line = QString("整手%1/T+1%2/涨跌停%3")
+                                 .arg(settings_.enforce_lot_size ? "开" : "关",
+                                      settings_.t_plus_one ? "开" : "关",
+                                      settings_.price_limit ? "开" : "关");
   emit runtimeLog(QString("决策引擎已启动（%1 · 周期 %2 · 虚拟资金 %3 · 滑点 %4bp · 手续费 %5bp · "
-                          "成交价规则 %6 · 成交量上限 %7bp · 参数%8；不进市场）")
+                          "成交价规则 %6 · 成交量上限 %7bp · 约束 %8 · 参数%9；不进市场）")
                       .arg(settings_.model, settings_.timeframe, settings_.cash)
                       .arg(settings_.slippage_bps)
                       .arg(settings_.fee_bps)
                       .arg(pricing_label(settings_.pricing))
                       .arg(settings_.max_volume_ratio_bps)
+                      .arg(rules_line)
                       .arg(params_line));
   emit_account();
   emit settingsApplied(QString("模型 %1%2 · 周期 %3 · 初始资金 %4 · 滑点 %5bp · 手续费 %6bp · "
-                               "最小费 %7 · 成交价 %8 · 量占比上限 %9bp")
+                               "最小费 %7 · 成交价 %8 · 量占比上限 %9bp · 约束 %10")
                            .arg(settings_.model, params_line, settings_.timeframe, settings_.cash)
                            .arg(settings_.slippage_bps)
                            .arg(settings_.fee_bps)
                            .arg(settings_.min_fee)
                            .arg(pricing_label(settings_.pricing))
-                           .arg(settings_.max_volume_ratio_bps));
+                           .arg(settings_.max_volume_ratio_bps)
+                           .arg(rules_line));
   // 启动后立即补齐历史 K 线，图表不再从空图开始累积。
   load_history(symbols_);
   emit_stats();
@@ -440,13 +450,16 @@ void SandboxWorker::requestDecisionDetail(const QString& decisionId) {
       text += params_line + "\n";
       text += "理由: " + QString::fromStdString(decision->reason) + "\n";
       text += QString("成交假设: 滑点 %1bp · 手续费 %2bp · 最小手续费 %3 · 成交量占比上限 %4bp · "
-                      "成交价规则 %5\n")
+                      "成交价规则 %5 · 约束 整手%6/T+1%7/涨跌停%8\n")
                   .arg(meta_.assumptions.slippage_bps)
                   .arg(meta_.assumptions.fee_bps)
                   .arg(QString::fromStdString(meta_.assumptions.min_fee.v.to_string(2)))
                   .arg(meta_.assumptions.max_volume_ratio_bps)
                   .arg(QString::fromUtf8(
-                      qft::engine::to_string(meta_.assumptions.pricing).data()));
+                      qft::engine::to_string(meta_.assumptions.pricing).data()))
+                  .arg(meta_.assumptions.rules.enforce_lot_size ? "开" : "关",
+                       meta_.assumptions.rules.t_plus_one ? "开" : "关",
+                       meta_.assumptions.rules.price_limit ? "开" : "关");
 
       const qft::strategy::DecisionInputSnapshot* snap = nullptr;
       for (const auto& s : res.decision_inputs) {

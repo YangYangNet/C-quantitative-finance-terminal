@@ -1089,6 +1089,9 @@ SettingsRequest MainWindow::collect_settings() const {
   for (auto it = param_edits_.constBegin(); it != param_edits_.constEnd(); ++it) {
     req.params.insert(it.key(), it.value()->text().trimmed());
   }
+  req.enforce_lot_size = settings_.enforce_lot_size;
+  req.t_plus_one = settings_.t_plus_one;
+  req.price_limit = settings_.price_limit;
   return req;
 }
 
@@ -1147,6 +1150,9 @@ void MainWindow::save_session_settings() {
   s.setValue("settings/volume_cap", settings_.max_volume_ratio_bps);
   s.setValue("settings/pricing", settings_.pricing);
   s.setValue("settings/timeframe", settings_.timeframe);
+  s.setValue("settings/rules_lot", settings_.enforce_lot_size);
+  s.setValue("settings/rules_t1", settings_.t_plus_one);
+  s.setValue("settings/rules_limit", settings_.price_limit);
   s.setValue("settings/params", QString::fromUtf8(QJsonDocument(params).toJson(QJsonDocument::Compact)));
 }
 
@@ -1161,6 +1167,9 @@ void MainWindow::load_session_settings() {
   settings_.max_volume_ratio_bps = s.value("settings/volume_cap", 0).toLongLong();
   settings_.pricing = s.value("settings/pricing", "next_quote").toString();
   settings_.timeframe = s.value("settings/timeframe", "m1").toString();
+  settings_.enforce_lot_size = s.value("settings/rules_lot", true).toBool();
+  settings_.t_plus_one = s.value("settings/rules_t1", true).toBool();
+  settings_.price_limit = s.value("settings/rules_limit", true).toBool();
 
   const QString pjson = s.value("settings/params", "").toString();
   if (!pjson.isEmpty()) {

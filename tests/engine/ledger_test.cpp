@@ -313,3 +313,132 @@ TEST(PaperBroker, VolumeCapPartiallyFillsAndRejectsWhenNoLiquidity) {
   ASSERT_EQ(rejected.rejections.size(), 1u);
   EXPECT_EQ(rejected.rejections[0].reason, "volume_cap_exceeded");
 }
+
+TEST(PriceBand, UsesBoardSpecificLimitsAndCentRounding) {
+  engine::PriceBand band{};
+  ASSERT_TRUE(engine::price_band_of("sh600519", price("10.00"), band));
+  EXPECT_EQ(band.upper.v.to_string(2), "11.00");
+  EXPECT_EQ(band.lower.v.to_string(2), "9.00");
+
+  ASSERT_TRUE(engine::price_band_of("sz300750", price("100.00"), band));
+  EXPECT_EQ(band.upper.v.to_string(2), "120.00");
+  EXPECT_EQ(band.lower.v.to_string(2), "80.00");
+
+  ASSERT_TRUE(engine::price_band_of("sh688981", price("10.00"), band));
+  EXPECT_EQ(band.upper.v.to_string(2), "12.00");
+  EXPECT_EQ(band.lower.v.to_string(2), "8.00");
+
+  ASSERT_TRUE(engine::price_band_of("bj830799", price("10.00"), band));
+  EXPECT_EQ(band.upper.v.to_string(2), "13.00");
+  EXPECT_EQ(band.lower.v.to_string(2), "7.00");
+
+  // 非 A 股代码段与无效昨收：不猜测，返回 false。
+  EXPECT_FALSE(engine::price_band_of("xx123456", price("10.00"), band));
+  EXPECT_FALSE(engine::price_band_of("sh600519", price("0"), band));
+}
+
+TEST(TradingRules, LotSizeRejectsOddBuyButAllowsOddSell) {
+  engine::VirtualLedger ledger(money("1000000.00"));
+  engine::FillAssumptions a;
+  a.slippage_bps = 0;
+  a.fee_bps = 0;
+  a.rules.enforce_lot_size = true;
+  engine::PaperBroker broker(ledger, a);
+  const auto t0 = market::parse_cst_timestamp("20261231093010").value();
+
+  ASSERT_TRUE(broker.submit(decision("D-1", "sh600519", t0, engine::DecisionAction::buy, 150))
+                  .has_value());
+  const auto rejected = broker.on_quote(quote_at("sh600519", "20261231093011", "100.00"), true);
+  EXPECT_TRUE(rejected.fills.empty());
+  ASSERT_EQ(rejected.rejections.size(), 1u);
+  EXPECT_EQ(rejected.rejections[0].reason, "lot_size");
+  EXPECT_EQ(ledger.position_qty("sh600519"), 0);
+
+  // 整手买入成功；零股卖出（如配股所得）不在只读校验范围，允许整笔卖出。
+  ASSERT_TRUE(broker.submit(decision("D-2", "sh600519", t0, engine::DecisionAction::buy, 100))
+                  .has_value());
+  ASSERT_EQ(broker.on_quote(quote_at("sh600519", "20261231093012", "100.00"), true).fills.size(),
+            1u);
+  ASSERT_TRUE(broker.submit(decision("D-3", "sh600519", t0, engine::DecisionAction::sell, 50))
+                  .has_value());
+  const auto sold = broker.on_quote(quote_at("sh600519", "20261231093013", "100.00"), true);
+  ASSERT_EQ(sold.fills.size(), 1u);
+  EXPECT_EQ(sold.fills[0].qty, 50);
+}
+
+TEST(TradingRules, PriceLimitBlocksLimitUpBuyAndLimitDownSell) {
+  engine::VirtualLedger ledger(money("1000000.00"));
+  engine::FillAssumptions a;
+  a.slippage_bps = 0;
+  a.fee_bps = 0;
+  a.rules.price_limit = true;
+  engine::PaperBroker broker(ledger, a);
+  const auto t0 = market::parse_cst_timestamp("20261231093010").value();
+
+  // 先在正常价买入 100 股。
+  ASSERT_TRUE(broker.submit(decision("D-1", "sh600519", t0, engine::DecisionAction::buy, 100))
+                  .has_value());
+  ASSERT_EQ(broker.on_quote(quote_at("sh600519", "20261231093011", "10.00"), true).fills.size(),
+            1u);
+
+  // 涨停（昨收 10.00 → 涨停 11.00）：买入被拒。
+  auto limit_up = quote_at("sh600519", "20261231093012", "11.00");
+  limit_up.prev_close = price("10.00");
+  ASSERT_TRUE(broker.submit(decision("D-2", "sh600519", t0, engine::DecisionAction::buy, 100))
+                  .has_value());
+  const auto buy_blocked = broker.on_quote(limit_up, true);
+  EXPECT_TRUE(buy_blocked.fills.empty());
+  ASSERT_EQ(buy_blocked.rejections.size(), 1u);
+  EXPECT_EQ(buy_blocked.rejections[0].reason, "limit_up");
+
+  // 跌停（昨收 10.00 → 跌停 9.00）：卖出被拒。
+  auto limit_down = quote_at("sh600519", "20261231093013", "9.00");
+  limit_down.prev_close = price("10.00");
+  ASSERT_TRUE(broker.submit(decision("D-3", "sh600519", t0, engine::DecisionAction::exit, 0))
+                  .has_value());
+  const auto sell_blocked = broker.on_quote(limit_down, true);
+  EXPECT_TRUE(sell_blocked.fills.empty());
+  ASSERT_EQ(sell_blocked.rejections.size(), 1u);
+  EXPECT_EQ(sell_blocked.rejections[0].reason, "limit_down");
+  EXPECT_EQ(ledger.position_qty("sh600519"), 100);
+}
+
+TEST(TradingRules, TPlusOneBlocksSameDaySellAndAllowsNextDay) {
+  engine::VirtualLedger ledger(money("1000000.00"));
+  engine::FillAssumptions a;
+  a.slippage_bps = 0;
+  a.fee_bps = 0;
+  a.rules.t_plus_one = true;
+  engine::PaperBroker broker(ledger, a);
+  const auto t0 = market::parse_cst_timestamp("20261231093010").value();
+
+  ASSERT_TRUE(broker.submit(decision("D-1", "sh600519", t0, engine::DecisionAction::buy, 100))
+                  .has_value());
+  ASSERT_EQ(broker.on_quote(quote_at("sh600519", "20261231093011", "10.00"), true).fills.size(),
+            1u);
+  EXPECT_EQ(ledger.sellable_qty("sh600519", market::parse_cst_timestamp("20261231093012").value()),
+            0);
+
+  // 当日卖出：拒绝。
+  ASSERT_TRUE(broker.submit(decision("D-2", "sh600519", t0, engine::DecisionAction::exit, 0))
+                  .has_value());
+  const auto same_day = broker.on_quote(quote_at("sh600519", "20261231093013", "10.50"), true);
+  EXPECT_TRUE(same_day.fills.empty());
+  ASSERT_EQ(same_day.rejections.size(), 1u);
+  EXPECT_EQ(same_day.rejections[0].reason, "t_plus_one");
+  EXPECT_EQ(ledger.position_qty("sh600519"), 100);
+
+  // 次日卖出：成交。
+  ASSERT_TRUE(broker.submit(decision("D-3", "sh600519", t0, engine::DecisionAction::exit, 0))
+                  .has_value());
+  const auto next_day = broker.on_quote(quote_at("sh600519", "20270104093011", "10.60"), true);
+  ASSERT_EQ(next_day.fills.size(), 1u);
+  EXPECT_EQ(ledger.position_qty("sh600519"), 0);
+}
+
+TEST(PaperBroker, RulesDisabledByDefaultKeepLegacyBehavior) {
+  engine::FillAssumptions a;
+  EXPECT_FALSE(a.rules.enforce_lot_size);
+  EXPECT_FALSE(a.rules.t_plus_one);
+  EXPECT_FALSE(a.rules.price_limit);
+}

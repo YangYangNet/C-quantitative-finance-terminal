@@ -16,7 +16,15 @@ sys.path.insert(0, str(REPO / "research"))
 
 from qft_research.archive import ArchiveError, load_experiment, load_experiment_bundle, validate_experiment  # noqa: E402
 from qft_research.guard import HoldoutGuard, HoldoutViolation, SegmentedQuotes  # noqa: E402
-from qft_research.stats import bonferroni, one_sample_t_pvalue  # noqa: E402
+from qft_research.stats import (  # noqa: E402
+    bonferroni,
+    deflated_sharpe_ratio,
+    expected_max_sharpe,
+    normal_ppf,
+    one_sample_t_pvalue,
+    probabilistic_sharpe_ratio,
+    walk_forward_splits,
+)
 from qft_research.study import evaluate_holdout, run_study  # noqa: E402
 
 FIXTURE = REPO / "tests" / "data" / "ma_cross_65min.txt"
@@ -215,6 +223,44 @@ class HoldoutAndStats(unittest.TestCase):
             self.assertEqual(cand_meta["params"], study1["selected"]["params"])
         finally:
             shutil.rmtree(work, ignore_errors=True)
+
+
+class DeflatedSharpeAndWalkForwardTest(unittest.TestCase):
+    def test_normal_ppf_known_quantiles(self) -> None:
+        self.assertAlmostEqual(normal_ppf(0.5), 0.0, places=6)
+        self.assertAlmostEqual(normal_ppf(0.975), 1.959964, places=4)
+        self.assertAlmostEqual(normal_ppf(0.05), -1.644854, places=4)
+
+    def test_deflated_sharpe_penalizes_trials_and_small_samples(self) -> None:
+        strong = 0.30
+        one_strong = deflated_sharpe_ratio(strong, n_trials=1, trial_sr_std=0.0, n_obs=500)
+        many_strong = deflated_sharpe_ratio(strong, n_trials=100, trial_sr_std=0.05, n_obs=500)
+        self.assertGreater(one_strong, many_strong)
+        self.assertAlmostEqual(one_strong, probabilistic_sharpe_ratio(strong, 500))
+        short = deflated_sharpe_ratio(strong, n_trials=100, trial_sr_std=0.05, n_obs=60)
+        self.assertGreater(many_strong, short)
+        self.assertAlmostEqual(expected_max_sharpe(1, 0.05), 0.0)
+
+    def test_deflated_sharpe_handles_degenerate_inputs(self) -> None:
+        self.assertEqual(deflated_sharpe_ratio(0.1, 10, 0.05, 1), 0.0)
+        self.assertEqual(deflated_sharpe_ratio(0.1, 0, 0.05, 100), 0.0)
+        self.assertEqual(expected_max_sharpe(10, 0.0), 0.0)
+
+    def test_walk_forward_only_trains_on_past_with_embargo(self) -> None:
+        splits = list(walk_forward_splits(100, 5, embargo=5))
+        self.assertEqual(len(splits), 4)
+        for train, test in splits:
+            self.assertTrue(train and test)
+            self.assertLess(max(train), min(test))
+            self.assertEqual(len(train), min(test) - 5)
+            self.assertEqual(test, list(range(test[0], test[0] + len(test))))
+        self.assertEqual(splits[0][1], list(range(20, 40)))
+        self.assertEqual(splits[-1][1], list(range(80, 100)))
+        heavy = list(walk_forward_splits(100, 10, embargo=20))
+        self.assertTrue(all(train for train, _ in heavy))
+        self.assertEqual(heavy[0][1][0], 30)
+        with self.assertRaises(ValueError):
+            list(walk_forward_splits(10, 2, embargo=-1))
 
 
 if __name__ == "__main__":

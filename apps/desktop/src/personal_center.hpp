@@ -9,6 +9,7 @@
 
 class QComboBox;
 class QFrame;
+class QGridLayout;
 class QHBoxLayout;
 class QLabel;
 class QLineEdit;
@@ -98,6 +99,8 @@ class PersonalCenterPage : public QWidget {
   void refresh_profile();
   void refresh_trading_form();
   void fill_trading_form(const SettingsRequest& req, const QString& adjust);
+  // 按当前模型的 ParamSchema 动态生成参数输入框（新模型登记后自动出现）。
+  void rebuild_param_fields(const QString& model, const QMap<QString, QString>& values);
   void refresh_summary();
   void refresh_archive();
   void refresh_storage();
@@ -176,9 +179,12 @@ class PersonalCenterPage : public QWidget {
   QComboBox* f_pricing_{nullptr};
   QComboBox* f_model_{nullptr};
   QLabel* f_version_{nullptr};
-  QLineEdit* f_fast_{nullptr};
-  QLineEdit* f_slow_{nullptr};
-  QLineEdit* f_lots_{nullptr};
+  QWidget* param_host_{nullptr};
+  QGridLayout* param_grid_{nullptr};
+  QMap<QString, QLineEdit*> param_edits_;
+  ToggleSwitch* lot_switch_{nullptr};
+  ToggleSwitch* t1_switch_{nullptr};
+  ToggleSwitch* limit_switch_{nullptr};
   QComboBox* f_timeframe_{nullptr};
   QComboBox* f_adjust_{nullptr};
 

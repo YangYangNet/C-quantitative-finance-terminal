@@ -420,3 +420,26 @@ TEST(MaCrossSandbox, StrategySymbolAllowlistSkipsDecisionsForIndexLikeSymbols) {
   EXPECT_TRUE(runner.result().fills.empty());
   EXPECT_EQ(runner.result().bars.size(), 64u);
 }
+
+TEST(MaCrossSandbox, AShareTradingRulesRejectSameDayExitWithExplicitReason) {
+  strategy::MaCrossStrategy strat;
+  strategy::RunConfig cfg = config("10000000.00");
+  cfg.assumptions.rules.enforce_lot_size = true;
+  cfg.assumptions.rules.lot_size = 100;
+  cfg.assumptions.rules.t_plus_one = true;
+  cfg.assumptions.rules.price_limit = true;
+  strategy::SandboxRunner runner(cfg, strat, params({}));
+  ASSERT_TRUE(runner.start().has_value());
+  for (const auto& q : series()) ASSERT_TRUE(runner.on_quote(q).has_value());
+  ASSERT_TRUE(runner.stop().has_value());
+
+  const auto& res = runner.result();
+  ASSERT_EQ(res.decisions.size(), 2u);
+  ASSERT_EQ(res.fills.size(), 1u);
+  EXPECT_EQ(res.fills[0].action, engine::DecisionAction::buy);
+  ASSERT_EQ(res.rejections.size(), 1u);
+  EXPECT_EQ(res.rejections[0].reason, "t_plus_one");
+  EXPECT_EQ(res.rejections[0].decision_id, res.decisions[1].decision_id);
+  EXPECT_EQ(runner.ledger().position_qty("sh600519"), 100);
+  EXPECT_EQ(res.final_equity.v.raw(), runner.ledger().equity().v.raw());
+}

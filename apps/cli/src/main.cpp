@@ -53,6 +53,11 @@ struct Options {
   std::int64_t fee_bps{3};
   std::int64_t max_volume_ratio_bps{0};
   std::string pricing{"next_quote"};
+  bool enforce_rules{false};
+  bool no_lot_size{false};
+  bool no_t1{false};
+  bool no_price_limit{false};
+  std::string scenarios{"0,1,2,4"};
   std::int64_t timer_ms{0};
   std::string timeframe{"m1"};
   std::string archive_dir;
@@ -189,6 +194,16 @@ bool parse_args(int argc, char** argv, Options& opt) {
       if (!parse_i64(next(), opt.max_volume_ratio_bps)) return false;
     } else if (arg == "--pricing") {
       opt.pricing = next();
+    } else if (arg == "--enforce-rules") {
+      opt.enforce_rules = true;
+    } else if (arg == "--no-lot-size") {
+      opt.no_lot_size = true;
+    } else if (arg == "--no-t1") {
+      opt.no_t1 = true;
+    } else if (arg == "--no-price-limit") {
+      opt.no_price_limit = true;
+    } else if (arg == "--scenarios") {
+      opt.scenarios = next();
     } else if (arg == "--timer-ms") {
       if (!parse_i64(next(), opt.timer_ms)) return false;
     } else if (arg == "--instruments") {
@@ -218,9 +233,10 @@ bool parse_args(int argc, char** argv, Options& opt) {
       return false;
     }
   }
-  return opt.mode == "snapshot" || opt.mode == "sandbox" || opt.mode == "decision" ||
-         opt.mode == "experiment" || opt.mode == "import" || opt.mode == "instruments" ||
-         opt.mode == "export" || opt.mode == "backup" || opt.mode == "history";
+  return opt.mode == "snapshot" || opt.mode == "sandbox" || opt.mode == "cost-scenarios" ||
+         opt.mode == "decision" || opt.mode == "experiment" || opt.mode == "import" ||
+         opt.mode == "instruments" || opt.mode == "export" || opt.mode == "backup" ||
+         opt.mode == "history";
 }
 
 bool parse_timeframe(const std::string& text, qft::market::Timeframe& out) {
@@ -622,6 +638,10 @@ int run_sandbox(const Options& opt, const std::string& data_root) {
   cfg.assumptions.min_fee = qft::core::Money{*min_fee};
   cfg.assumptions.max_volume_ratio_bps = opt.max_volume_ratio_bps;
   cfg.assumptions.pricing = pricing;
+  cfg.assumptions.rules.enforce_lot_size = opt.enforce_rules && !opt.no_lot_size;
+  cfg.assumptions.rules.lot_size = 100;
+  cfg.assumptions.rules.t_plus_one = opt.enforce_rules && !opt.no_t1;
+  cfg.assumptions.rules.price_limit = opt.enforce_rules && !opt.no_price_limit;
   cfg.timeframe = timeframe;
   cfg.timer_interval_ns = opt.timer_ms * 1'000'000LL;
 
@@ -754,6 +774,146 @@ int run_sandbox(const Options& opt, const std::string& data_root) {
   return 0;
 }
 
+// 成本情景对比：同一批行情、同一模型，在滑点/手续费/最低费用的不同倍数下各跑一遍。
+// 每个情景都重新决策（不是事后改收益），因此能如实反映成本变化对换手与信号的连锁影响。
+int run_cost_scenarios(const Options& opt) {
+  if (opt.file.empty() && opt.lake.empty()) {
+    std::cerr << "cost-scenarios 需要 --file <原始行情样本> 或 --lake <湖目录>\n";
+    return 2;
+  }
+  qft::strategy::register_builtin_strategies();
+  auto probe = qft::strategy::StrategyRegistry::instance().create(opt.model);
+  if (!probe) {
+    std::cerr << "未知模型: " << opt.model << "\n";
+    return 2;
+  }
+  const auto cash = qft::core::Decimal::parse(opt.cash);
+  const auto min_fee = qft::core::Decimal::parse(opt.min_fee);
+  if (!cash.has_value() || cash->raw() <= 0) {
+    std::cerr << "非法初始资金: " << opt.cash << "\n";
+    return 2;
+  }
+  if (!min_fee.has_value() || min_fee->raw() < 0) {
+    std::cerr << "非法最小手续费: " << opt.min_fee << "\n";
+    return 2;
+  }
+  qft::market::Timeframe timeframe{};
+  if (!parse_timeframe(opt.timeframe, timeframe)) {
+    std::cerr << "非法周期: " << opt.timeframe << "\n";
+    return 2;
+  }
+  qft::engine::FillPricing pricing{};
+  if (!parse_pricing(opt.pricing, pricing)) {
+    std::cerr << "非法成交价规则: " << opt.pricing << "\n";
+    return 2;
+  }
+  const auto params = probe->schema().validate(opt.params);
+  if (!params.has_value()) {
+    std::cerr << "参数校验失败: " << params.error().message << "\n";
+    return 2;
+  }
+
+  std::vector<qft::market::Quote> quotes;
+  if (!opt.lake.empty()) {
+    qft::storage::ParquetLake lake(opt.lake);
+    auto loaded = lake.read_quotes();
+    if (!loaded.has_value()) {
+      std::cerr << "读取数据湖失败: " << loaded.error().message << "\n";
+      return 2;
+    }
+    quotes = *loaded;
+  } else {
+    auto loaded = load_file_quotes(opt.file);
+    if (!loaded.has_value()) {
+      std::cerr << "读取行情失败: " << loaded.error().message << "\n";
+      return 2;
+    }
+    quotes = *loaded;
+  }
+  if (quotes.empty()) {
+    std::cerr << "行情为空，无法做成本情景对比\n";
+    return 2;
+  }
+
+  std::vector<std::int64_t> multipliers;
+  std::string token;
+  const std::string& text = opt.scenarios;
+  for (std::size_t i = 0; i <= text.size(); ++i) {
+    if (i == text.size() || text[i] == ',') {
+      if (!token.empty()) {
+        std::int64_t value = 0;
+        if (!parse_i64(token, value) || value < 0 || value > 1000) {
+          std::cerr << "非法 --scenarios（需为 0..1000 的整数，逗号分隔）: " << token << "\n";
+          return 2;
+        }
+        multipliers.push_back(value);
+      }
+      token.clear();
+    } else if (text[i] != ' ') {
+      token.push_back(text[i]);
+    }
+  }
+  if (multipliers.empty()) {
+    std::cerr << "未提供有效的 --scenarios\n";
+    return 2;
+  }
+
+  std::cout << "成本情景对比：模型=" << opt.model << " 行情=" << quotes.size()
+            << " 条 约束(需 --enforce-rules) 整手="
+            << ((opt.enforce_rules && !opt.no_lot_size) ? "开" : "关")
+            << " T+1=" << ((opt.enforce_rules && !opt.no_t1) ? "开" : "关")
+            << " 涨跌停=" << ((opt.enforce_rules && !opt.no_price_limit) ? "开" : "关") << "\n";
+  for (const std::int64_t m : multipliers) {
+    qft::strategy::RunConfig cfg;
+    cfg.initial_cash = qft::core::Money{*cash};
+    cfg.assumptions.slippage_bps = opt.slippage_bps * m;
+    cfg.assumptions.fee_bps = opt.fee_bps * m;
+    cfg.assumptions.min_fee = qft::core::Money{*min_fee} * m;
+    cfg.assumptions.max_volume_ratio_bps = opt.max_volume_ratio_bps;
+    cfg.assumptions.pricing = pricing;
+    cfg.assumptions.rules.enforce_lot_size = opt.enforce_rules && !opt.no_lot_size;
+    cfg.assumptions.rules.lot_size = 100;
+    cfg.assumptions.rules.t_plus_one = opt.enforce_rules && !opt.no_t1;
+    cfg.assumptions.rules.price_limit = opt.enforce_rules && !opt.no_price_limit;
+    cfg.timeframe = timeframe;
+
+    auto strat = qft::strategy::StrategyRegistry::instance().create(opt.model);
+    if (!strat) {
+      std::cerr << "未知模型: " << opt.model << "\n";
+      return 2;
+    }
+    qft::strategy::SandboxRunner runner(cfg, *strat, *params);
+    if (auto started = runner.start(); !started.has_value()) {
+      std::cerr << "启动失败: " << started.error().message << "\n";
+      return 2;
+    }
+    for (const auto& q : quotes) {
+      if (auto r = runner.on_quote(q); !r.has_value()) {
+        std::cerr << "处理行情失败: " << r.error().message << "\n";
+        return 2;
+      }
+    }
+    if (auto stopped = runner.stop(); !stopped.has_value()) {
+      std::cerr << "停止失败: " << stopped.error().message << "\n";
+      return 2;
+    }
+    const auto& res = runner.result();
+    const std::int64_t diff = res.final_equity.v.raw() - cfg.initial_cash.v.raw();
+    const std::int64_t bp_raw =
+        qft::core::mul_div_round(diff, 10000LL * qft::core::Decimal::kScale,
+                                 cfg.initial_cash.v.raw());
+    std::cout << "情景 x" << m << " 滑点=" << cfg.assumptions.slippage_bps
+              << "bp 手续费=" << cfg.assumptions.fee_bps << "bp 最低费="
+              << qft::core::to_string(cfg.assumptions.min_fee)
+              << " 权益=" << qft::core::to_string(res.final_equity)
+              << " 收益=" << qft::core::Decimal::from_raw(bp_raw).to_string(2) << "bp"
+              << " 决策=" << res.decisions.size() << " 成交=" << res.fills.size()
+              << " 拒绝=" << res.rejections.size()
+              << " 指纹=" << res.fingerprint().substr(0, 16) << "\n";
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -772,7 +932,12 @@ int main(int argc, char** argv) {
               << "                   [--instruments config/instruments.csv] [--holidays config/holidays.csv]\n"
               << "                   [--file <原始行情样本> | --lake <湖目录>]\n"
               << "                   [--record-lake <湖目录>] [--archive-dir <实验根目录>]\n"
+              << "                   [--enforce-rules] [--no-lot-size] [--no-t1] [--no-price-limit]\n"
               << "                   [--seconds 60] [--interval-ms 3000]\n"
+              << "  qft-cli cost-scenarios --file <原始行情样本> | --lake <湖目录>\n"
+              << "                   [--model ma_cross] [--scenarios 0,1,2,4]\n"
+              << "                   [--cash 10000000.00] [--slippage-bps 2] [--fee-bps 3] [--min-fee 0.00]\n"
+              << "                   [--enforce-rules] [--no-lot-size] [--no-t1] [--no-price-limit]\n"
               << "  qft-cli import   --file <csv|parquet> --lake <湖目录> [--mapping 字段=表头]\n"
               << "                   [--report-dir <目录>] [--instruments <合约表>]\n"
               << "  qft-cli instruments [--instruments <合约表>] [--holidays <节假日表>] [--symbol <代码>]\n"
@@ -812,6 +977,8 @@ int main(int argc, char** argv) {
     code = run_decision(opt, cfg->data_root);
   } else if (opt.mode == "experiment") {
     code = run_experiment(opt, cfg->data_root);
+  } else if (opt.mode == "cost-scenarios") {
+    code = run_cost_scenarios(opt);
   } else {
     code = run_sandbox(opt, cfg->data_root);
   }

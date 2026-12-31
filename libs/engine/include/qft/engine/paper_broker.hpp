@@ -37,16 +37,39 @@ class VirtualLedger {
   [[nodiscard]] core::Money unrealized() const noexcept;
   [[nodiscard]] core::Money equity() const noexcept;
   [[nodiscard]] std::int64_t position_qty(const std::string& symbol) const noexcept;
+  // 可卖数量：开启 T+1 时扣除当日买入的股份，否则等于持仓数量。
+  [[nodiscard]] std::int64_t sellable_qty(const std::string& symbol,
+                                          core::Timestamp ts) const noexcept;
+  void set_t_plus_one(bool on) noexcept { t_plus_one_ = on; }
+  [[nodiscard]] bool t_plus_one() const noexcept { return t_plus_one_; }
   [[nodiscard]] const std::map<std::string, Position>& positions() const noexcept {
     return positions_;
   }
 
  private:
+  struct BoughtToday {
+    std::int64_t day{0};
+    std::int64_t qty{0};
+  };
+
   core::Money initial_cash_;
   core::Money cash_;
   core::Money realized_;
   std::map<std::string, Position> positions_;
+  std::map<std::string, BoughtToday> bought_;
+  bool t_plus_one_{false};
 };
+
+// 涨跌停价带：按昨收与板块规则（主板 10%、创业板/科创板 20%、北交所 30%）计算；
+// 无法判定（昨收非正、代码不识别）返回 false，调用方不得借此猜测默认值。
+struct PriceBand {
+  core::Price lower{};
+  core::Price upper{};
+};
+[[nodiscard]] bool price_band_of(const std::string& symbol, core::Price prev_close,
+                                 PriceBand& out) noexcept;
+// 北京时间的自然日序号（用于 T+1 判定）。
+[[nodiscard]] std::int64_t beijing_day_of(core::Timestamp ts) noexcept;
 
 struct StepResult {
   std::vector<VirtualFill> fills;
@@ -72,10 +95,14 @@ class PaperBroker {
  private:
   bool settle(const Decision& decision, core::Price base_price, core::Timestamp ts,
               StepResult& out);
+  // 规则拒单：整手、T+1、涨跌停、持仓/资金；通过返回 true。
+  [[nodiscard]] bool precheck(const Decision& decision, std::int64_t qty, core::Price base_price,
+                              core::Timestamp ts, StepResult& out);
 
   VirtualLedger& ledger_;
   FillAssumptions assumptions_;
   std::vector<Decision> pending_;
+  std::map<std::string, core::Price> prev_close_;
   std::uint64_t sample_seq_{0};
 };
 

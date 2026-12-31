@@ -35,6 +35,15 @@ enum class FillPricing : std::uint8_t {
   return "next_quote";
 }
 
+// A 股现实约束开关：默认全部关闭（保持通用回测语义）；
+// 桌面端与 CLI 默认开启，并在每条决策/拒绝记录与实验档案中显式披露。
+struct TradingRules {
+  bool enforce_lot_size{false};      // 买入数量必须为 lot_size 整数倍；卖出允许零股
+  std::int64_t lot_size{100};        // 1 手股数
+  bool t_plus_one{false};            // 当日买入的股份当日不可卖出
+  bool price_limit{false};           // 涨停不可买、跌停不可卖（按昨收与板块涨跌幅）
+};
+
 // 成交假设是沙盒与现实之间唯一的失真源，必须显式配置并随记录披露。
 struct FillAssumptions {
   std::int64_t slippage_bps{2};  // 成交价滑点，基点
@@ -42,6 +51,7 @@ struct FillAssumptions {
   core::Money min_fee{core::money_from_raw(0)};
   std::int64_t max_volume_ratio_bps{0};  // 成交量占比上限（基点）；0 表示不限制
   FillPricing pricing{FillPricing::next_quote};
+  TradingRules rules{};
 };
 
 // 模型唯一输出：只表达意图，不直接改账本。
