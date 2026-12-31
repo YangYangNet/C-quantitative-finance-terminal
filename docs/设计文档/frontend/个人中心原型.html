@@ -1,0 +1,994 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QFT 沙盒 · 个人中心原型</title>
+<style>
+:root{
+  --bg:#12151b; --surface:#161a22; --surface-2:#1b2029; --surface-3:#1c212b;
+  --border:#222731; --border-strong:#2c3442; --border-soft:#1d222c;
+  --text:#d7dce5; --title:#e8edf5; --muted:#8b94a6; --faint:#5c6678;
+  --accent:#4f8cff; --accent-soft:#26324a; --primary:#2b4a7a; --primary-border:#3b62a0; --primary-hover:#345a94;
+  --up:#f05454; --down:#26c281; --warn:#f5a524; --danger:#ef4444;
+  --tag-bg:#3a2420; --tag-fg:#ff9f7a; --tag-border:#7a3a2a;
+  --input-bg:#12151b; --hover:#2b3442;
+  --shadow:0 14px 40px rgba(0,0,0,.5);
+  --mono:"Cascadia Mono",Consolas,"JetBrains Mono",monospace;
+  --sans:"Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+}
+html[data-theme="light"]{
+  --bg:#f4f6fa; --surface:#ffffff; --surface-2:#f7f9fc; --surface-3:#e9edf4;
+  --border:#d8dee9; --border-strong:#cbd3e0; --border-soft:#e6ebf2;
+  --text:#1f2430; --title:#12151b; --muted:#657085; --faint:#98a2b3;
+  --accent:#2b5fbf; --accent-soft:#dbe6fb; --primary:#2b5fbf; --primary-border:#2b5fbf; --primary-hover:#2452a6;
+  --up:#d93838; --down:#149b63; --warn:#c97a00; --danger:#d93636;
+  --tag-bg:#fff0e8; --tag-fg:#b5471f; --tag-border:#f0c0a8;
+  --input-bg:#ffffff; --hover:#e2e8f1;
+  --shadow:0 14px 40px rgba(20,30,50,.18);
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--text);font:12px/1.5 var(--sans);overflow:hidden;-webkit-font-smoothing:antialiased}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;background:transparent;border:1px solid transparent;border-radius:4px;padding:0}
+input,select{background:var(--input-bg);border:1px solid var(--border-strong);border-radius:4px;padding:5px 9px;outline:none;min-height:30px}
+input:focus,select:focus{border-color:var(--accent)}
+select{appearance:none;padding-right:26px;background-image:linear-gradient(45deg,transparent 50%,var(--muted) 50%),linear-gradient(135deg,var(--muted) 50%,transparent 50%);background-position:calc(100% - 14px) 13px,calc(100% - 9px) 13px;background-size:5px 5px,5px 5px;background-repeat:no-repeat}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+.muted{color:var(--muted)} .faint{color:var(--faint)} .up{color:var(--up)} .down{color:var(--down)}
+.ic{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
+.ic.sm{width:14px;height:14px}
+::-webkit-scrollbar{width:8px;height:8px}
+::-webkit-scrollbar-thumb{background:var(--border-strong);border-radius:4px}
+::-webkit-scrollbar-track{background:transparent}
+
+.app{height:100vh;display:flex;flex-direction:column;min-width:1080px;background:var(--bg)}
+
+/* top bar：对齐主窗口顶栏 */
+.topbar{height:46px;flex:none;background:var(--surface);border-bottom:1px solid var(--border);display:flex;align-items:center;gap:12px;padding:0 14px}
+.brand{display:flex;align-items:center;gap:9px;min-width:0}
+.brand-mark{width:24px;height:24px;border-radius:5px;background:linear-gradient(140deg,#2b5fbf,#4f8cff);display:grid;place-items:center;color:#fff;flex:none}
+.brand-name{font-size:14px;font-weight:700;letter-spacing:.02em;color:var(--title);white-space:nowrap}
+.brand-sub{font-size:11px;color:var(--muted);white-space:nowrap}
+.proto-badge{font-size:10px;letter-spacing:.04em;color:var(--warn);border:1px solid color-mix(in srgb,var(--warn) 55%,transparent);background:color-mix(in srgb,var(--warn) 12%,transparent);border-radius:999px;padding:2px 9px;white-space:nowrap}
+.spacer{flex:1}
+.top-btn{display:inline-flex;align-items:center;gap:6px;padding:5px 10px;font-size:12px;color:var(--text);border:1px solid var(--border-strong);border-radius:4px;background:var(--surface-2);white-space:nowrap}
+.top-btn:hover{background:var(--hover)}
+.vtag{font-size:11px;padding:2px 8px;border-radius:4px;background:var(--tag-bg);color:var(--tag-fg);border:1px solid var(--tag-border);white-space:nowrap}
+.live-pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;color:#8fb6ff;white-space:nowrap}
+html[data-theme="light"] .live-pill{color:#1f5fbf}
+.dot{width:6px;height:6px;border-radius:50%;background:var(--down)}
+.avatar-mini{width:28px;height:28px;border-radius:50%;background:var(--accent-soft);border:1px solid var(--accent);color:var(--accent);font:600 12px var(--mono);display:grid;place-items:center;flex:none;cursor:default}
+
+/* shell */
+.body{flex:1;min-height:0;display:grid;grid-template-columns:250px minmax(0,1fr)}
+
+/* profile rail */
+.rail{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;padding:16px 12px 12px;overflow:auto}
+.profile{padding:4px 6px 16px;border-bottom:1px solid var(--border-soft)}
+.avatar-row{display:flex;align-items:center;gap:12px}
+.avatar-lg{width:52px;height:52px;border-radius:14px;background:linear-gradient(140deg,var(--accent-soft),var(--surface-3));border:1px solid var(--border-strong);display:grid;place-items:center;font:700 22px var(--mono);color:var(--accent);position:relative;flex:none}
+.avatar-dot{position:absolute;right:-2px;bottom:-2px;width:12px;height:12px;border-radius:50%;background:var(--down);border:2px solid var(--surface)}
+.profile-name{display:flex;align-items:center;gap:6px;font-size:15px;font-weight:600;color:var(--title);line-height:1.2}
+.icon-btn{width:24px;height:24px;display:inline-grid;place-items:center;color:var(--muted);border-radius:4px}
+.icon-btn:hover{background:var(--hover);color:var(--text)}
+.profile-sub{font-size:11px;color:var(--muted);margin-top:4px}
+.profile-meta{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px}
+.mini-chip{font-size:10px;color:var(--muted);background:var(--surface-2);border:1px solid var(--border);border-radius:3px;padding:1px 6px;font-family:var(--mono)}
+.mini-chip.ok{color:var(--down);border-color:color-mix(in srgb,var(--down) 40%,transparent);background:color-mix(in srgb,var(--down) 8%,transparent)}
+
+.nav-group{margin:14px 8px 6px;font-size:10px;letter-spacing:.08em;color:var(--faint)}
+.nav{display:flex;flex-direction:column;gap:2px}
+.nav-item{display:flex;align-items:center;gap:9px;width:100%;text-align:left;padding:8px 10px;border-radius:5px;color:var(--muted);font-size:12px;position:relative;border:1px solid transparent}
+.nav-item:hover{background:var(--surface-2);color:var(--title)}
+.nav-item.active{background:var(--surface-3);color:var(--title);font-weight:600;border-color:var(--border)}
+.nav-item.active::before{content:"";position:absolute;left:-1px;top:7px;bottom:7px;width:2px;border-radius:2px;background:var(--accent)}
+.nav-item .ic{color:inherit;opacity:.9}
+.nav-count{margin-left:auto;font:10px var(--mono);color:var(--faint);background:var(--surface-2);border:1px solid var(--border);border-radius:10px;padding:0 6px;line-height:16px}
+.nav-item.active .nav-count{color:var(--muted)}
+.rail-spacer{flex:1;min-height:18px}
+.safe-card{margin:4px 2px 10px;background:var(--surface-2);border:1px solid var(--border);border-radius:6px;padding:10px 10px 9px;font-size:11px;color:var(--muted);line-height:1.55}
+.safe-card b{display:flex;align-items:center;gap:6px;color:var(--tag-fg);font-size:11px;margin-bottom:4px}
+.safe-card p{margin:0}
+.rail-foot{font-size:10px;color:var(--faint);text-align:center;padding-top:2px}
+
+/* content */
+.content{min-width:0;overflow:auto;padding:22px 28px 34px;scroll-behavior:smooth}
+.page-head{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;margin-bottom:16px}
+.page-head h1{margin:0 0 4px;font-size:19px;font-weight:600;color:var(--title);letter-spacing:.01em}
+.page-head p{margin:0;font-size:12px;color:var(--muted)}
+.head-actions{display:flex;gap:8px;flex:none}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:30px;padding:5px 12px;border-radius:4px;border:1px solid var(--border-strong);background:var(--surface-2);color:var(--text);font-size:12px;white-space:nowrap}
+.btn:hover{background:var(--hover)}
+.btn.primary{background:var(--primary);border-color:var(--primary-border);color:#fff;font-weight:600}
+.btn.primary:hover{background:var(--primary-hover)}
+.btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
+.btn.ghost:hover{background:var(--surface-2);color:var(--text)}
+.btn.danger{border-color:color-mix(in srgb,var(--danger) 55%,transparent);color:var(--danger);background:color-mix(in srgb,var(--danger) 8%,transparent)}
+.btn.danger:hover{background:color-mix(in srgb,var(--danger) 16%,transparent)}
+.btn.sm{min-height:26px;padding:3px 9px;font-size:11px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+
+.panel{display:none;max-width:1080px}
+.panel.active{display:block;animation:rise .18s ease}
+@keyframes rise{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+
+.card{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:0;margin-bottom:14px;overflow:hidden}
+.card-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:11px 14px;border-bottom:1px solid var(--border-soft)}
+.card-head h2{margin:0;font-size:12px;font-weight:600;color:var(--title);display:flex;align-items:center;gap:7px}
+.card-head .hint{font-size:11px;color:var(--faint);font-weight:400}
+.card-body{padding:12px 14px}
+.card-foot{padding:9px 14px;border-top:1px solid var(--border-soft);font-size:11px;color:var(--faint);line-height:1.6;background:color-mix(in srgb,var(--surface-2) 55%,transparent)}
+
+/* overview */
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-bottom:14px}
+.stat{background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:12px 14px 11px;min-width:0}
+.stat .label{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--muted)}
+.stat .value{font:600 22px/1.25 var(--mono);color:var(--title);margin-top:6px;letter-spacing:-.01em;white-space:nowrap}
+.stat .value small{font-size:11px;font-weight:400;color:var(--muted);margin-left:3px;letter-spacing:0}
+.stat .sub{font-size:10px;color:var(--faint);margin-top:5px;line-height:1.4}
+.cols-2{display:grid;grid-template-columns:1.06fr .94fr;gap:14px}
+.cols-2 .card{margin-bottom:14px}
+
+.exp-row{display:grid;grid-template-columns:minmax(0,1.15fr) 86px 120px auto;align-items:center;gap:10px;padding:9px 14px;border-top:1px solid var(--border-soft);font-size:11px}
+.exp-row:first-child{border-top:0}
+.exp-row:hover{background:var(--surface-2)}
+.exp-id{font-family:var(--mono);color:var(--title);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.exp-sub{color:var(--faint);font-size:10px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.exp-time{color:var(--muted);font-family:var(--mono);font-size:10px;text-align:right}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:10px;padding:1px 7px;border-radius:999px;border:1px solid var(--border-strong);color:var(--muted);background:var(--surface-2);white-space:nowrap}
+.chip.warn{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 45%,transparent);background:color-mix(in srgb,var(--warn) 10%,transparent)}
+.chip.ok{color:var(--down);border-color:color-mix(in srgb,var(--down) 45%,transparent);background:color-mix(in srgb,var(--down) 10%,transparent)}
+.chip.info{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 45%,transparent);background:color-mix(in srgb,var(--accent) 10%,transparent)}
+
+.kv{display:flex;align-items:baseline;justify-content:space-between;gap:16px;padding:8px 14px;border-top:1px solid var(--border-soft);font-size:11px}
+.kv:first-child{border-top:0}
+.kv .k{color:var(--muted);flex:none}
+.kv .v{text-align:right;color:var(--title);font-family:var(--mono);font-size:11px;overflow-wrap:anywhere}
+.kv .v small{font-family:var(--sans);font-weight:400;color:var(--muted);font-size:10px}
+.kv .v .plain{font-family:var(--sans);font-weight:400;color:var(--text);font-size:11px}
+
+.path-grid{display:grid;grid-template-columns:1.35fr 1fr 1fr;gap:0}
+.path-cell{padding:12px 14px;border-left:1px solid var(--border-soft)}
+.path-cell:first-child{border-left:0}
+.path-label{font-size:10px;color:var(--faint);margin-bottom:4px;display:flex;align-items:center;gap:5px}
+.path-val{font-family:var(--mono);font-size:11px;color:var(--title);overflow-wrap:anywhere;line-height:1.5}
+.path-sub{font-size:10px;color:var(--muted);margin-top:3px}
+.link{color:var(--accent);cursor:pointer;font-size:11px;text-decoration:none;background:none;border:0;padding:0}
+.link:hover{text-decoration:underline}
+
+/* settings rows */
+.set-row{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:11px 14px;border-top:1px solid var(--border-soft)}
+.set-row:first-child{border-top:0}
+.set-main{min-width:0}
+.set-title{font-size:12px;color:var(--title);display:flex;align-items:center;gap:8px}
+.set-desc{font-size:11px;color:var(--muted);margin-top:2px;line-height:1.55}
+.set-ctl{flex:none;display:flex;align-items:center;gap:8px}
+.set-ctl input[type="text"],.set-ctl input[type="number"],.set-ctl select{width:150px}
+.set-ctl input.wide{width:210px}
+.set-ctl .suffix{font-size:11px;color:var(--muted);font-family:var(--mono)}
+
+.seg{display:inline-flex;background:var(--input-bg);border:1px solid var(--border-strong);border-radius:5px;padding:2px;gap:1px}
+.seg button{padding:3px 11px;border-radius:3px;font-size:11px;color:var(--muted);white-space:nowrap}
+.seg button:hover{color:var(--title)}
+.seg button.active{background:var(--surface-3);color:var(--title);font-weight:600}
+html[data-theme="light"] .seg button.active{background:#fff;box-shadow:0 0 0 1px var(--border)}
+
+.switch{position:relative;display:inline-block;width:34px;height:19px;flex:none}
+.switch input{position:absolute;opacity:0;inset:0;margin:0;cursor:pointer;z-index:2}
+.switch .track{position:absolute;inset:0;border-radius:999px;background:var(--border-strong);transition:background .16s}
+.switch .knob{position:absolute;top:2px;left:2px;width:15px;height:15px;border-radius:50%;background:#fff;transition:transform .16s;box-shadow:0 1px 2px rgba(0,0,0,.35)}
+.switch input:checked + .track{background:var(--accent)}
+.switch input:checked + .track + .knob{transform:translateX(15px)}
+.switch input:disabled + .track{opacity:.45}
+.switch input:focus-visible + .track{outline:2px solid var(--accent);outline-offset:2px}
+
+.form-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 16px;padding:13px 14px}
+.field{min-width:0}
+.field label{display:block;font-size:11px;color:var(--muted);margin-bottom:5px}
+.field input,.field select{width:100%}
+.field .hint{font-size:10px;color:var(--faint);margin-top:4px;line-height:1.45}
+.field.span-2{grid-column:span 2}
+.field.span-3{grid-column:span 3}
+.form-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:11px 14px;border-top:1px solid var(--border-soft);background:color-mix(in srgb,var(--surface-2) 55%,transparent)}
+.form-actions .note{margin-right:auto;font-size:11px;color:var(--faint);line-height:1.5}
+.divider-note{padding:10px 14px;border-top:1px solid var(--border-soft);font-size:11px;color:var(--muted);line-height:1.65;background:color-mix(in srgb,var(--surface-2) 55%,transparent)}
+.divider-note b{color:var(--text);font-weight:600}
+
+/* storage */
+.usage-bar{height:8px;border-radius:4px;overflow:hidden;display:flex;background:var(--surface-3);margin:2px 0 9px}
+.usage-bar span{display:block;height:100%}
+.use-legend{display:flex;gap:16px;flex-wrap:wrap;font-size:10px;color:var(--muted)}
+.use-legend i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.actions-row{display:flex;flex-wrap:wrap;gap:8px;padding:12px 14px}
+.danger-card{border-color:color-mix(in srgb,var(--danger) 40%,var(--border))}
+.danger-card .card-head h2{color:var(--danger)}
+.danger-row{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:12px 14px}
+.danger-row .set-title{color:var(--text)}
+
+/* about */
+.about-hero{display:flex;align-items:center;gap:14px;padding:16px 14px}
+.about-logo{width:48px;height:48px;border-radius:11px;background:linear-gradient(140deg,#2b5fbf,#4f8cff);display:grid;place-items:center;color:#fff;flex:none}
+.about-name{font-size:16px;font-weight:600;color:var(--title)}
+.about-sub{font-size:11px;color:var(--muted);margin-top:3px}
+.about-tags{display:flex;gap:6px;margin-top:7px;flex-wrap:wrap}
+.notice-list{margin:0;padding:2px 0;list-style:none}
+.notice-list li{display:flex;gap:8px;padding:8px 14px;border-top:1px solid var(--border-soft);font-size:11px;color:var(--muted);line-height:1.6}
+.notice-list li:first-child{border-top:0}
+.notice-list .ic{margin-top:2px;color:var(--accent)}
+.notice-list b{color:var(--text);font-weight:600}
+
+/* toast + modal */
+.toast-wrap{position:fixed;left:50%;bottom:26px;transform:translate(-50%,10px);opacity:0;pointer-events:none;transition:.18s;z-index:50}
+.toast-wrap.show{opacity:1;transform:translate(-50%,0)}
+.toast{background:var(--surface-3);border:1px solid var(--border-strong);color:var(--title);padding:8px 14px;border-radius:5px;font-size:12px;box-shadow:var(--shadow);max-width:640px}
+.overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;place-items:center;z-index:60}
+.overlay.show{display:grid}
+.modal{width:420px;max-width:calc(100vw - 32px);background:var(--surface);border:1px solid var(--border-strong);border-radius:8px;box-shadow:var(--shadow);overflow:hidden}
+.modal-head{padding:13px 15px;border-bottom:1px solid var(--border);font-weight:600;color:var(--title);display:flex;align-items:center;gap:8px}
+.modal-body{padding:14px 15px;font-size:12px;color:var(--muted);line-height:1.65}
+.modal-body input{width:100%;margin-top:9px}
+.modal-foot{padding:10px 15px;border-top:1px solid var(--border-soft);display:flex;justify-content:flex-end;gap:8px;background:var(--surface-2)}
+.modal .danger-text{color:var(--text)}
+
+@media (max-width:1120px){
+  .body{grid-template-columns:220px minmax(0,1fr)}
+  .content{padding:18px 18px 28px}
+  .stats{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .cols-2{grid-template-columns:1fr}
+  .path-grid{grid-template-columns:1fr}
+  .path-cell{border-left:0;border-top:1px solid var(--border-soft)}
+  .path-cell:first-child{border-top:0}
+  .brand-sub,.live-pill{display:none}
+}
+</style>
+</head>
+<body>
+
+<!-- 内联线性图标（Lucide 风格，24 viewBox，stroke 1.6） -->
+<svg style="display:none" aria-hidden="true">
+  <symbol id="i-candle" viewBox="0 0 24 24"><path d="M9 5v3M9 16v3M15 8v2M15 18v2"/><rect x="7" y="8" width="4" height="8" rx="1"/><rect x="13" y="10" width="4" height="8" rx="1"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9 21v-6h6v6"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3"/><path d="M2 14h4M10 8h4M18 16h4"/></symbol>
+  <symbol id="i-candles" viewBox="0 0 24 24"><path d="M8 3v3M8 18v3M16 8v2M16 16v3"/><rect x="6" y="6" width="4" height="12" rx="1"/><rect x="14" y="10" width="4" height="6" rx="1"/></symbol>
+  <symbol id="i-db" viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v7c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 12v7c0 1.66 3.58 3 8 3s8-1.34 8-3v-7"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-3.5 8-10V5l-8-3-8 3v7c0 6.5 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L8 18l-4 1 1-4z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 11l5 5 5-5M4 21h16"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 17V5M7 9l5-5 5 5M4 21h16"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 15H6L5 6M10 11v6M14 11v6"/></symbol>
+  <symbol id="i-save" viewBox="0 0 24 24"><path d="M5 3h11l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z"/><path d="M7 3v6h8V3M7 21v-7h10v7"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m6 4 14 8-14 8z"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="M12 3 2 21h20z"/><path d="M12 9v5M12 17h.01"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+</svg>
+
+<div class="app">
+  <!-- 顶栏：与主窗口一致 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark"><svg class="ic"><use href="#i-candle"/></svg></span>
+      <span class="brand-name">QFT <span class="muted" style="font-weight:500">沙盒</span></span>
+      <span class="brand-sub">虚拟资金决策沙盒</span>
+    </div>
+    <span class="proto-badge">个人中心 · 交互原型</span>
+    <div class="spacer"></div>
+    <button class="top-btn" data-toast="原型演示：返回工作台（五区行情工作区）"><svg class="ic sm"><use href="#i-back"/></svg>返回工作台</button>
+    <span class="vtag">虚拟资金 · 不进市场</span>
+    <span class="live-pill"><span class="dot"></span>真实行情 · 延迟 18 ms</span>
+    <span class="avatar-mini" title="当前页面：个人中心">Q</span>
+  </header>
+
+  <div class="body">
+    <!-- 左侧：本地档案 + 导航 -->
+    <aside class="rail">
+      <div class="profile">
+        <div class="avatar-row">
+          <div class="avatar-lg">Q<span class="avatar-dot"></span></div>
+          <div style="min-width:0">
+            <div class="profile-name">
+              <span id="profileName">本地用户</span>
+              <button class="icon-btn" id="editNameBtn" title="编辑昵称"><svg class="ic sm"><use href="#i-edit"/></svg></button>
+            </div>
+            <div class="profile-sub">本地档案 · 无需登录 · 无云端同步</div>
+          </div>
+        </div>
+        <div class="profile-meta">
+          <span class="mini-chip">ID QFT-LOCAL-8F3C</span>
+          <span class="mini-chip ok">单机运行</span>
+        </div>
+      </div>
+
+      <div class="nav-group">个人中心</div>
+      <nav class="nav" aria-label="个人中心导航">
+        <button class="nav-item active" data-tab="overview"><svg class="ic"><use href="#i-home"/></svg>概览</button>
+        <button class="nav-item" data-tab="preferences"><svg class="ic"><use href="#i-sliders"/></svg>偏好设置</button>
+        <button class="nav-item" data-tab="trading"><svg class="ic"><use href="#i-candles"/></svg>交易与模型</button>
+        <button class="nav-item" data-tab="storage"><svg class="ic"><use href="#i-db"/></svg>数据与存储<span class="nav-count" id="expCountBadge">12</span></button>
+        <button class="nav-item" data-tab="about"><svg class="ic"><use href="#i-info"/></svg>关于与声明</button>
+      </nav>
+
+      <div class="rail-spacer"></div>
+      <div class="safe-card">
+        <b><svg class="ic sm"><use href="#i-shield"/></svg>虚拟资金 · 不进市场</b>
+        <p>不连接券商、不发送真实委托、不涉及真实资金。所有盈亏均为虚拟模拟结果。</p>
+      </div>
+      <div class="rail-foot">QFT 沙盒 v1.0.0 · 本地单机</div>
+    </aside>
+
+    <!-- 右侧内容 -->
+    <main class="content" id="content">
+
+      <!-- 概览 -->
+      <section class="panel active" data-panel="overview">
+        <div class="page-head">
+          <div>
+            <h1>概览</h1>
+            <p>本地档案、实验摘要与当前默认配置。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" data-goto="preferences">偏好设置</button>
+            <button class="btn primary" data-toast="原型演示：返回工作台"><svg class="ic sm"><use href="#i-candles"/></svg>进入工作台</button>
+          </div>
+        </div>
+
+        <div class="stats">
+          <div class="stat">
+            <div class="label"><svg class="ic sm"><use href="#i-candles"/></svg>累计实验</div>
+            <div class="value">12<small>轮</small></div>
+            <div class="sub">本机归档，含已完成与已归档会话</div>
+          </div>
+          <div class="stat">
+            <div class="label"><svg class="ic sm"><use href="#i-play"/></svg>累计决策</div>
+            <div class="value">248<small>笔</small></div>
+            <div class="sub">成交 196 笔 · 拒绝 52 笔</div>
+          </div>
+          <div class="stat">
+            <div class="label"><svg class="ic sm"><use href="#i-save"/></svg>抛出样本</div>
+            <div class="value">36<small>条</small></div>
+            <div class="sub">每笔 SELL / EXIT 成交对应一条</div>
+          </div>
+          <div class="stat">
+            <div class="label"><svg class="ic sm"><use href="#i-shield"/></svg>累计已实现盈亏</div>
+            <div class="value up">+1,284.50</div>
+            <div class="sub">虚拟资金口径 · 不含未实现</div>
+          </div>
+        </div>
+
+        <div class="cols-2">
+          <section class="card">
+            <div class="card-head">
+              <h2>最近实验 <span class="hint">仅展示档案记录，不按收益排名</span></h2>
+              <button class="link" data-goto="storage">全部档案</button>
+            </div>
+            <div class="exp-row">
+              <div style="min-width:0">
+                <div class="exp-id">EXP-20261231-A7F3</div>
+                <div class="exp-sub">ma-cross · fast=5 slow=20 lots=100</div>
+              </div>
+              <span class="chip info">未评估</span>
+              <div class="exp-time">12-31 14:52</div>
+              <span class="faint mono" style="font-size:10px;text-align:right">2 笔决策</span>
+            </div>
+            <div class="exp-row">
+              <div style="min-width:0">
+                <div class="exp-id">EXP-20261230-91C2</div>
+                <div class="exp-sub">ma-cross · fast=3 slow=10 lots=100</div>
+              </div>
+              <span class="chip warn">本轮无有效 edge</span>
+              <div class="exp-time">12-30 15:01</div>
+              <span class="faint mono" style="font-size:10px;text-align:right">8 笔决策</span>
+            </div>
+            <div class="exp-row">
+              <div style="min-width:0">
+                <div class="exp-id">EXP-20261230-5B8E</div>
+                <div class="exp-sub">ma-cross · fast=5 slow=20 lots=100</div>
+              </div>
+              <span class="chip">样本不足</span>
+              <div class="exp-time">12-30 11:24</div>
+              <span class="faint mono" style="font-size:10px;text-align:right">1 笔决策</span>
+            </div>
+            <div class="card-foot">未运行研究层的实验显示「未评估」；走完留出段检验的实验显式给出「有效 edge / 本轮无有效 edge」。</div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>默认实验配置</h2>
+              <button class="link" data-goto="trading">编辑</button>
+            </div>
+            <div class="kv"><span class="k">初始虚拟资金</span><span class="v">10,000,000.00</span></div>
+            <div class="kv"><span class="k">默认模型</span><span class="v">ma-cross@1+9f3a2c1b <small>fast=5 · slow=20 · lots=100</small></span></div>
+            <div class="kv"><span class="k">成交假设</span><span class="v">滑点 2bp · 手续费 3bp · 最低 0.00</span></div>
+            <div class="kv"><span class="k">成交价规则</span><span class="v"><span class="plain">下一笔真实行情</span></span></div>
+            <div class="kv"><span class="k">周期 / 复权</span><span class="v">1 分钟 · 不复权</span></div>
+            <div class="kv"><span class="k">决策启动</span><span class="v"><span class="chip">默认未开始</span> <span class="plain muted">需手动点击「开始决策」</span></span></div>
+          </section>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2><svg class="ic sm"><use href="#i-db"/></svg>数据与存储</h2>
+            <button class="btn sm" data-toast="原型演示：在资源管理器中打开数据目录"><svg class="ic sm"><use href="#i-folder"/></svg>打开数据目录</button>
+          </div>
+          <div class="path-grid">
+            <div class="path-cell">
+              <div class="path-label"><svg class="ic sm"><use href="#i-folder"/></svg>数据根目录</div>
+              <div class="path-val">…\C-quantitative-finance-terminal\data</div>
+              <div class="path-sub">共占用 86.4 MB</div>
+            </div>
+            <div class="path-cell">
+              <div class="path-label">实验档案</div>
+              <div class="path-val">data\experiments\</div>
+              <div class="path-sub">12 轮 · 53.1 MB</div>
+            </div>
+            <div class="path-cell">
+              <div class="path-label">行情数据湖 / 日志</div>
+              <div class="path-val">data\lake\ · logs\</div>
+              <div class="path-sub">4 个 Parquet 分片 · 31.2 MB / 2.1 MB</div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- 偏好设置 -->
+      <section class="panel" data-panel="preferences">
+        <div class="page-head">
+          <div>
+            <h1>偏好设置</h1>
+            <p>外观、工作区与界面行为；修改只影响本机，不涉及任何真实账户。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" id="resetPrefsBtn">恢复默认</button>
+            <button class="btn primary" data-toast="已保存偏好到本地设置（原型演示）"><svg class="ic sm"><use href="#i-save"/></svg>保存设置</button>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="card-head"><h2>外观</h2></div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">主题</div>
+              <div class="set-desc">深浅双主题；切换即时生效，此处「浅色 / 深色」可直接预览本原型。</div>
+            </div>
+            <div class="set-ctl">
+              <div class="seg" id="themeSeg">
+                <button data-theme-value="dark" class="active">深色</button>
+                <button data-theme-value="light">浅色</button>
+                <button data-theme-value="system">跟随系统</button>
+              </div>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">涨跌颜色</div>
+              <div class="set-desc">图表、自选与盈亏数字统一生效；默认红涨绿跌。</div>
+            </div>
+            <div class="set-ctl">
+              <div class="seg" id="upDownSeg">
+                <button data-updown="cn" class="active"><span class="up">红</span>涨<span class="down">绿</span>跌</button>
+                <button data-updown="us"><span class="down">绿</span>涨<span class="up">红</span>跌</button>
+              </div>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">价格变动闪烁</div>
+              <div class="set-desc">自选列表价格跳动时短暂闪烁行背景；默认关闭，减少盯盘干扰。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" data-pref="flash"><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">数字千分位分组</div>
+              <div class="set-desc">表格与卡片中的大数字显示千分位（如 10,000,000.00）。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" data-pref="thousands" checked><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>工作区与启动</h2></div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">启动时打开</div>
+              <div class="set-desc">决定程序启动后停留在哪个界面；工作台为默认的五区行情界面。</div>
+            </div>
+            <div class="set-ctl">
+              <select data-pref="startPlace">
+                <option>工作台（日内）</option>
+                <option>工作台（研究）</option>
+                <option>工作台（回放）</option>
+                <option>个人中心</option>
+              </select>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">恢复上次布局与窗口尺寸</div>
+              <div class="set-desc">关闭后每次启动都使用所选预置布局的默认面板比例。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" data-pref="restoreLayout" checked><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">启动后自动开始决策 <span class="chip">固定关闭</span></div>
+              <div class="set-desc">安全设计：启动只接入行情并展示历史 K 线，默认不产生决策与虚拟成交；需在工作台手动点击「开始决策」。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" data-pref="autoStart" disabled><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">停止决策后持仓继续盯市 <span class="chip info">固定开启</span></div>
+              <div class="set-desc">停止只停止新决策（挂起未成交单作废），真实行情与已有虚拟持仓的估值照常更新。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" checked disabled><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>提示与反馈</h2></div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">失败时 Toast 提示</div>
+              <div class="set-desc">仅用于失败与需确认事项（3 秒消失、最多堆叠 3 条）；正常操作不弹 Toast。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" checked disabled><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">显示图表缺口标记</div>
+              <div class="set-desc">行情被质量门判定为缺口时在图上画竖线；缺口处均线断开，不补价、不合成示例数据。</div>
+            </div>
+            <div class="set-ctl">
+              <label class="switch"><input type="checkbox" data-pref="gapMarker" checked><span class="track"></span><span class="knob"></span></label>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- 交易与模型 -->
+      <section class="panel" data-panel="trading">
+        <div class="page-head">
+          <div>
+            <h1>交易与模型</h1>
+            <p>新实验的默认资金、成交假设、模型参数与图表周期。不会追溯修改已归档实验。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" data-toast="已恢复默认值（原型演示）">恢复默认</button>
+            <button class="btn primary" data-toast="已保存默认配置（原型演示）：仅对之后启动的实验生效"><svg class="ic sm"><use href="#i-save"/></svg>保存配置</button>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2><svg class="ic sm"><use href="#i-sliders"/></svg>资金与成交假设</h2>
+            <span class="hint">每一轮实验都会把实际使用的假设写入档案</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="f-cash">初始虚拟资金（元）</label>
+              <input id="f-cash" class="mono" type="text" value="10000000.00">
+              <div class="hint">仅虚拟记账，不涉及真实资金。</div>
+            </div>
+            <div class="field">
+              <label for="f-slip">滑点（基点 bp）</label>
+              <input id="f-slip" class="mono" type="number" min="0" max="500" value="2">
+              <div class="hint">1bp = 0.01%；买入上滑、卖出下滑。</div>
+            </div>
+            <div class="field">
+              <label for="f-fee">手续费（基点 bp）</label>
+              <input id="f-fee" class="mono" type="number" min="0" max="500" value="3">
+              <div class="hint">按成交金额计算，买入与卖出各收一次。</div>
+            </div>
+            <div class="field">
+              <label for="f-minfee">最低手续费（元）</label>
+              <input id="f-minfee" class="mono" type="text" value="0.00">
+              <div class="hint">不足最低值时按最低值收。</div>
+            </div>
+            <div class="field">
+              <label for="f-vol">最大成交量占比（bp，0 表示不限制）</label>
+              <input id="f-vol" class="mono" type="number" min="0" max="10000" value="0">
+              <div class="hint">按当前行情成交量折算可成交上限；超限部分按上限部分成交。</div>
+            </div>
+            <div class="field">
+              <label for="f-pricing">成交价规则</label>
+              <select id="f-pricing">
+                <option>下一笔真实行情</option>
+                <option>下一根 Bar 开盘价</option>
+                <option>限价触发</option>
+              </select>
+              <div class="hint">严格用决策之后到达的真实价格，不使用决策当刻价格，防未来函数。</div>
+            </div>
+          </div>
+          <div class="divider-note">
+            <b>可比性：</b>成交假设（滑点、手续费、最低手续费、成交量上限、成交价规则）不同，实验的 <span class="mono">comparability_key</span> 也会不同；实验对比页会把它们标注为「不可直接比较」，不会直接按收益排名。
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2><svg class="ic sm"><use href="#i-candles"/></svg>默认模型与参数</h2>
+            <span class="hint">参数表单由模型 Schema 自动生成</span>
+          </div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="f-model">默认模型</label>
+              <select id="f-model">
+                <option>ma_cross（双均线基线）</option>
+              </select>
+              <div class="hint">新模型只要实现 Strategy 接口并登记，就会出现在此列表。</div>
+            </div>
+            <div class="field span-2">
+              <label>模型版本（只读）</label>
+              <input class="mono" type="text" value="ma-cross@1+9f3a2c1b" readonly style="opacity:.8">
+              <div class="hint">包含代码哈希，逻辑变化时版本号自动变化，保证决策可溯源。</div>
+            </div>
+            <div class="field">
+              <label for="f-fast">快线窗口 fast（根）</label>
+              <input id="f-fast" class="mono" type="number" min="2" max="60" value="5">
+            </div>
+            <div class="field">
+              <label for="f-slow">慢线窗口 slow（根）</label>
+              <input id="f-slow" class="mono" type="number" min="3" max="240" value="20">
+            </div>
+            <div class="field">
+              <label for="f-lots">每次买入 lots（股）</label>
+              <input id="f-lots" class="mono" type="number" min="100" step="100" value="100">
+            </div>
+            <div class="field">
+              <label for="f-tf">默认图表周期</label>
+              <select id="f-tf">
+                <option>1 分钟</option>
+                <option>5 分钟</option>
+                <option>15 分钟</option>
+                <option>60 分钟</option>
+                <option>日线</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="f-adj">默认复权方式</label>
+              <select id="f-adj">
+                <option>不复权</option>
+                <option>前复权</option>
+                <option>后复权</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>决策启动方式</label>
+              <input type="text" value="手动开始（默认未开始）" readonly style="opacity:.8">
+            </div>
+          </div>
+          <div class="form-actions">
+            <span class="note">修改后在下次「应用设置并重开」或新实验中生效，不会追溯修改已归档记录；历史预热与实时 Bar 仍按所设周期对齐。</span>
+            <button class="btn primary" data-toast="已保存默认配置（原型演示）：仅对之后启动的实验生效"><svg class="ic sm"><use href="#i-save"/></svg>保存配置</button>
+          </div>
+        </section>
+      </section>
+
+      <!-- 数据与存储 -->
+      <section class="panel" data-panel="storage">
+        <div class="page-head">
+          <div>
+            <h1>数据与存储</h1>
+            <p>本机档案、行情数据湖与日志的位置、占用和备份。所有数据只保存在这台电脑上。</p>
+          </div>
+          <div class="head-actions">
+            <button class="btn" data-toast="原型演示：已在资源管理器中打开 data 目录"><svg class="ic sm"><use href="#i-folder"/></svg>打开数据目录</button>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="card-head">
+            <h2><svg class="ic sm"><use href="#i-db"/></svg>存储位置与占用</h2>
+            <span class="hint">最近统计 2026-12-31 15:20</span>
+          </div>
+          <div class="card-body">
+            <div class="usage-bar" aria-label="存储占用">
+              <span style="width:61.5%;background:var(--accent)"></span>
+              <span style="width:36.1%;background:#7aa7ff"></span>
+              <span style="width:2.4%;background:var(--warn)"></span>
+            </div>
+            <div class="use-legend">
+              <span><i style="background:var(--accent)"></i>实验档案 53.1 MB · 12 轮</span>
+              <span><i style="background:#7aa7ff"></i>行情数据湖 31.2 MB · 4 个 Parquet 分片</span>
+              <span><i style="background:var(--warn)"></i>运行日志 2.1 MB</span>
+            </div>
+          </div>
+          <div class="kv">
+            <span class="k">数据根目录</span>
+            <span class="v">D:\Visual Studio\code\C-quantitative-finance-terminal\data <button class="link" data-toast="原型演示：打开数据根目录" style="margin-left:10px">打开</button></span>
+          </div>
+          <div class="kv">
+            <span class="k">实验档案</span>
+            <span class="v">data\experiments\&lt;experiment_id&gt;\ <span class="muted">（每次实验一个目录：experiment.json / 决策 / 成交 / 样本 / 指标）</span></span>
+          </div>
+          <div class="kv">
+            <span class="k">行情数据湖</span>
+            <span class="v">data\lake\ <span class="muted">（只追加完整分片；崩溃遗留的 *.tmp* 分片会被忽略与清理）</span></span>
+          </div>
+          <div class="kv">
+            <span class="k">运行日志</span>
+            <span class="v">logs\ <button class="link" data-toast="原型演示：打开 logs 目录" style="margin-left:10px">打开</button></span>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-head">
+            <h2><svg class="ic sm"><use href="#i-download"/></svg>备份与导出</h2>
+            <span class="hint">上次手动备份：2026-12-30 18:12</span>
+          </div>
+          <div class="actions-row">
+            <button class="btn" data-toast="原型演示：导出全部实验档案到指定目录"><svg class="ic sm"><use href="#i-download"/></svg>导出全部实验档案</button>
+            <button class="btn" data-toast="原型演示：备份 data 与 config 到指定目录"><svg class="ic sm"><use href="#i-save"/></svg>备份数据目录</button>
+            <button class="btn" data-toast="原型演示：选择备份目录并校验指纹后恢复"><svg class="ic sm"><use href="#i-upload"/></svg>从备份恢复…</button>
+          </div>
+          <div class="card-foot">备份仅包含本机档案与配置，不涉及任何真实账户信息。恢复时会校验数据指纹，指纹不一致会明确拒绝而不是静默合并。</div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2>维护</h2></div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">清理崩溃残留临时分片</div>
+              <div class="set-desc">清理 data\lake 下未完成写入的 *.tmp* 文件；不影响已封口分片与实验档案，可重复执行。</div>
+            </div>
+            <div class="set-ctl">
+              <button class="btn" data-toast="原型演示：清理完成，未发现残留临时分片">清理</button>
+            </div>
+          </div>
+          <div class="set-row">
+            <div class="set-main">
+              <div class="set-title">重新计算档案指纹</div>
+              <div class="set-desc">核对每轮实验的 run_fingerprint 与 data_fingerprint，异常时列出具体实验，不修改任何文件。</div>
+            </div>
+            <div class="set-ctl">
+              <button class="btn" data-toast="原型演示：12 轮实验指纹校验全部通过">校验</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card danger-card">
+          <div class="card-head">
+            <h2><svg class="ic sm"><use href="#i-warn"/></svg>危险操作</h2>
+            <span class="hint">不可撤销，需输入确认</span>
+          </div>
+          <div class="danger-row">
+            <div class="set-main">
+              <div class="set-title">删除全部实验档案与训练样本</div>
+              <div class="set-desc">将删除 data\experiments 下全部 12 轮实验档案、决策记录与抛出样本（约 53.1 MB）。自选、偏好与行情数据湖不受影响。此操作不可恢复。</div>
+            </div>
+            <div class="set-ctl">
+              <button class="btn danger" id="openDeleteModal"><svg class="ic sm"><use href="#i-trash"/></svg>删除全部档案</button>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <!-- 关于与声明 -->
+      <section class="panel" data-panel="about">
+        <div class="page-head">
+          <div>
+            <h1>关于与声明</h1>
+            <p>产品版本、技术构成与风险声明。</p>
+          </div>
+        </div>
+
+        <section class="card">
+          <div class="about-hero">
+            <div class="about-logo"><svg class="ic" style="width:26px;height:26px"><use href="#i-candle"/></svg></div>
+            <div>
+              <div class="about-name">QFT 沙盒 <span class="muted" style="font-size:11px;font-weight:400">虚拟资金决策沙盒</span></div>
+              <div class="about-sub">真实实时行情 · 虚拟资金记账 · 不进市场 · 训练样本沉淀</div>
+              <div class="about-tags">
+                <span class="mini-chip">v1.0.0</span>
+                <span class="mini-chip ok">本地单机运行</span>
+                <span class="mini-chip">无账号体系</span>
+              </div>
+            </div>
+          </div>
+          <div class="kv"><span class="k">版本</span><span class="v">QFT 沙盒 1.0.0</span></div>
+          <div class="kv"><span class="k">构建</span><span class="v">C++23 · Qt 6.12 Widgets（桌面端）· MSVC 2022 · CMake</span></div>
+          <div class="kv"><span class="k">数据与存储</span><span class="v">DuckDB · Parquet 数据湖 · 本地 JSON / CSV 档案</span></div>
+          <div class="kv"><span class="k">当前模型版本</span><span class="v">ma-cross@1+9f3a2c1b</span></div>
+          <div class="kv"><span class="k">行情来源</span><span class="v">腾讯公开实时行情快照与历史 K 线 <span class="muted">（只读）</span></span></div>
+          <div class="kv"><span class="k">研究层</span><span class="v">Python 标准库参考实现 · 留出段守卫 · 多重检验校正</span></div>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2><svg class="ic sm"><use href="#i-shield"/></svg>风险与合规声明</h2></div>
+          <ul class="notice-list">
+            <li><svg class="ic sm"><use href="#i-check"/></svg><span><b>纯虚拟沙盒：</b>本软件不接入任何券商柜台，不提供真实报单、撤单或资金划转功能，所有持仓、成交与盈亏均为虚拟模拟结果。</span></li>
+            <li><svg class="ic sm"><use href="#i-check"/></svg><span><b>不构成投资建议：</b>内置模型仅为技术演示与研究基线，历史回测或样本外评估不预示未来表现，据此做出的任何真实投资决策与本公司无关。</span></li>
+            <li><svg class="ic sm"><use href="#i-check"/></svg><span><b>行情延迟与误差：</b>行情来自第三方公开接口，可能存在延迟、缺失或错误；质量门只做标记与披露，不保证数据完整性，也不会补价或合成数据。</span></li>
+            <li><svg class="ic sm"><use href="#i-check"/></svg><span><b>数据仅在本机：</b>应用不登录账号、不上传档案到云端；删除本地数据目录前请自行备份。</span></li>
+            <li><svg class="ic sm"><use href="#i-check"/></svg><span><b>数据源条款：</b>使用公开行情数据时请遵守数据提供方的使用条款与相关法律法规，不得将数据用于商业转售。</span></li>
+          </ul>
+        </section>
+
+        <section class="card">
+          <div class="card-head"><h2><svg class="ic sm"><use href="#i-clock"/></svg>版本记录</h2></div>
+          <div class="card-body" style="font-size:11px;color:var(--muted);line-height:1.7">
+            <div style="display:flex;gap:12px"><span class="mono" style="color:var(--title)">v1.0.0</span><span>首个完整版本：实时行情与历史预热、虚拟账本与决策沙盒、实验档案与数据湖、研究层样本外检验、个人中心（本页）。</span></div>
+          </div>
+        </section>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<div class="toast-wrap" id="toastWrap"><div class="toast" id="toast"></div></div>
+
+<!-- 危险操作确认 -->
+<div class="overlay" id="deleteModal" role="dialog" aria-modal="true" aria-labelledby="delTitle">
+  <div class="modal">
+    <div class="modal-head" id="delTitle"><svg class="ic sm" style="color:var(--danger)"><use href="#i-warn"/></svg>删除全部实验档案</div>
+    <div class="modal-body">
+      <div class="danger-text">将永久删除 <b>data\experiments</b> 下的 12 轮实验档案、决策记录与 36 条训练样本，共约 53.1 MB，无法恢复。</div>
+      <div style="margin-top:6px">自选、偏好设置与行情数据湖不受影响。请输入 <b class="mono" style="color:var(--danger)">DELETE</b> 确认：</div>
+      <input id="deleteConfirmInput" class="mono" type="text" placeholder="输入 DELETE" autocomplete="off">
+    </div>
+    <div class="modal-foot">
+      <button class="btn" id="cancelDelete">取消</button>
+      <button class="btn danger" id="confirmDelete" disabled>确认删除</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var toastTimer = null;
+  function toast(msg){
+    var wrap = document.getElementById('toastWrap');
+    document.getElementById('toast').textContent = msg;
+    wrap.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function(){ wrap.classList.remove('show'); }, 2200);
+  }
+  document.querySelectorAll('[data-toast]').forEach(function(el){
+    el.addEventListener('click', function(){ toast(el.getAttribute('data-toast')); });
+  });
+
+  // 左侧导航切换
+  function showTab(name){
+    document.querySelectorAll('.nav-item').forEach(function(b){
+      b.classList.toggle('active', b.getAttribute('data-tab') === name);
+    });
+    document.querySelectorAll('.panel').forEach(function(p){
+      p.classList.toggle('active', p.getAttribute('data-panel') === name);
+    });
+    document.getElementById('content').scrollTop = 0;
+  }
+  document.querySelectorAll('.nav-item').forEach(function(b){
+    b.addEventListener('click', function(){ showTab(b.getAttribute('data-tab')); });
+  });
+  document.querySelectorAll('[data-goto]').forEach(function(b){
+    b.addEventListener('click', function(){ showTab(b.getAttribute('data-goto')); });
+  });
+
+  // 主题预览
+  var themeSeg = document.getElementById('themeSeg');
+  themeSeg.addEventListener('click', function(e){
+    var btn = e.target.closest('button'); if(!btn) return;
+    themeSeg.querySelectorAll('button').forEach(function(b){ b.classList.toggle('active', b === btn); });
+    var val = btn.getAttribute('data-theme-value');
+    if (val === 'system') {
+      var dark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+    } else {
+      document.documentElement.setAttribute('data-theme', val);
+    }
+  });
+
+  // 涨跌颜色预览
+  var upDownSeg = document.getElementById('upDownSeg');
+  upDownSeg.addEventListener('click', function(e){
+    var btn = e.target.closest('button'); if(!btn) return;
+    upDownSeg.querySelectorAll('button').forEach(function(b){ b.classList.toggle('active', b === btn); });
+    toast(btn.getAttribute('data-updown') === 'cn'
+      ? '涨跌色已切换为：红涨绿跌（原型演示）'
+      : '涨跌色已切换为：绿涨红跌（原型演示）');
+  });
+
+  // 编辑昵称
+  var editBtn = document.getElementById('editNameBtn');
+  editBtn.addEventListener('click', function(){
+    var nameEl = document.getElementById('profileName');
+    var current = nameEl.textContent.trim();
+    var input = document.createElement('input');
+    input.value = current;
+    input.style.cssText = 'width:112px;min-height:24px;padding:2px 6px;font-size:12px';
+    nameEl.style.display = 'none';
+    nameEl.parentNode.insertBefore(input, nameEl);
+    input.focus(); input.select();
+    var finished = false;
+    function done(save){
+      if (finished) return;
+      finished = true;
+      var v = input.value.trim();
+      if (save && v) nameEl.textContent = v.slice(0, 12);
+      input.remove();
+      nameEl.style.display = '';
+      if (save && v) toast('昵称已更新（原型演示，仅保存在本机）');
+    }
+    input.addEventListener('keydown', function(e){
+      if (e.key === 'Enter') done(true);
+      if (e.key === 'Escape') done(false);
+    });
+    input.addEventListener('blur', function(){ done(true); });
+  });
+
+  // 恢复默认偏好（原型演示）
+  document.getElementById('resetPrefsBtn').addEventListener('click', function(){
+    document.querySelectorAll('[data-pref]').forEach(function(el){
+      if (el.disabled) return;
+      el.checked = ['restoreLayout','thousands','gapMarker'].indexOf(el.getAttribute('data-pref')) >= 0;
+    });
+    themeSeg.querySelectorAll('button').forEach(function(b){
+      b.classList.toggle('active', b.getAttribute('data-theme-value') === 'dark');
+    });
+    document.documentElement.setAttribute('data-theme', 'dark');
+    toast('已恢复默认偏好（原型演示）');
+  });
+
+  // 危险操作确认
+  var modal = document.getElementById('deleteModal');
+  var input = document.getElementById('deleteConfirmInput');
+  var confirmBtn = document.getElementById('confirmDelete');
+  document.getElementById('openDeleteModal').addEventListener('click', function(){
+    input.value = ''; confirmBtn.disabled = true;
+    modal.classList.add('show');
+    setTimeout(function(){ input.focus(); }, 30);
+  });
+  document.getElementById('cancelDelete').addEventListener('click', function(){
+    modal.classList.remove('show');
+  });
+  modal.addEventListener('click', function(e){ if (e.target === modal) modal.classList.remove('show'); });
+  input.addEventListener('input', function(){
+    confirmBtn.disabled = input.value.trim() !== 'DELETE';
+  });
+  confirmBtn.addEventListener('click', function(){
+    modal.classList.remove('show');
+    toast('原型演示：已请求删除全部实验档案（不会真正删除）');
+  });
+  document.addEventListener('keydown', function(e){
+    if (e.key === 'Escape' && modal.classList.contains('show')) modal.classList.remove('show');
+  });
+
+  // 原型评审用：?tab=preferences&theme=light 直接定位到指定页签与主题
+  try {
+    var qs = new URLSearchParams(location.search);
+    var tab = qs.get('tab');
+    if (tab) showTab(tab);
+    var theme = qs.get('theme');
+    if (theme === 'light') {
+      document.documentElement.setAttribute('data-theme', 'light');
+      themeSeg.querySelectorAll('button').forEach(function(b){
+        b.classList.toggle('active', b.getAttribute('data-theme-value') === 'light');
+      });
+    }
+  } catch (err) {}
+})();
+</script>
+</body>
+</html>
