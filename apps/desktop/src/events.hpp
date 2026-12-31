@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QMap>
 #include <QMetaType>
 #include <QString>
 #include <QtGlobal>
@@ -28,5 +29,19 @@ struct BarEvent {
   int quality{0};
 };
 
+// 实验设置请求：UI → 工作线程；重启沙盒前归档上一轮。
+struct SettingsRequest {
+  QString model{QStringLiteral("ma_cross")};
+  QString cash{QStringLiteral("10000000.00")};
+  QString min_fee{QStringLiteral("0.00")};
+  qint64 slippage_bps{2};
+  qint64 fee_bps{3};
+  qint64 max_volume_ratio_bps{0};
+  QString pricing{QStringLiteral("next_quote")};
+  QString timeframe{QStringLiteral("m1")};
+  QMap<QString, QString> params;
+};
+
 Q_DECLARE_METATYPE(QuoteEvent)
 Q_DECLARE_METATYPE(BarEvent)
+Q_DECLARE_METATYPE(SettingsRequest)

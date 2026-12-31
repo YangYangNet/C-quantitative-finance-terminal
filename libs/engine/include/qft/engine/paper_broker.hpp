@@ -62,12 +62,17 @@ class PaperBroker {
 
   [[nodiscard]] core::VoidResult submit(const Decision& decision);
   [[nodiscard]] StepResult on_quote(const market::Quote& quote, bool decision_running);
+  // 下一根开盘成交规则：Bar 封口时按开盘价结算满足条件的挂起决策。
+  [[nodiscard]] StepResult on_bar(const market::Bar& bar, bool decision_running);
   // 停止决策：作废所有未成交挂起决策（恢复后不补算）。
   void discard_pending() noexcept { pending_.clear(); }
   [[nodiscard]] std::size_t pending_count() const noexcept { return pending_.size(); }
   [[nodiscard]] const FillAssumptions& assumptions() const noexcept { return assumptions_; }
 
  private:
+  bool settle(const Decision& decision, core::Price base_price, core::Timestamp ts,
+              StepResult& out);
+
   VirtualLedger& ledger_;
   FillAssumptions assumptions_;
   std::vector<Decision> pending_;

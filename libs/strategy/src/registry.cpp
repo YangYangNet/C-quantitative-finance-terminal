@@ -21,6 +21,10 @@ std::unique_ptr<Strategy> StrategyRegistry::create(const std::string& name) cons
   return it->second();
 }
 
+bool StrategyRegistry::contains(const std::string& name) const {
+  return factories_.find(name) != factories_.end();
+}
+
 std::vector<std::string> StrategyRegistry::names() const {
   std::vector<std::string> out;
   out.reserve(factories_.size());

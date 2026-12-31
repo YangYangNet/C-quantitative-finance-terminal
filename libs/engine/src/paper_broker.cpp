@@ -82,6 +82,7 @@ core::Result<core::Money> VirtualLedger::apply(const VirtualFill& fill) {
 core::Money VirtualLedger::unrealized() const noexcept {
   core::Money total{};
   for (const auto& [symbol, pos] : positions_) {
+    (void)symbol;
     total = total + (pos.last * core::Qty{pos.qty} - pos.cost_basis);
   }
   return total;
@@ -90,6 +91,7 @@ core::Money VirtualLedger::unrealized() const noexcept {
 core::Money VirtualLedger::equity() const noexcept {
   core::Money total = cash_;
   for (const auto& [symbol, pos] : positions_) {
+    (void)symbol;
     total = total + pos.last * core::Qty{pos.qty};
   }
   return total;
@@ -119,6 +121,86 @@ core::VoidResult PaperBroker::submit(const Decision& decision) {
   return core::make_void_ok();
 }
 
+bool PaperBroker::settle(const Decision& d, core::Price base_price, core::Timestamp ts,
+                         StepResult& out) {
+  std::int64_t qty = d.qty;
+  if (d.action == DecisionAction::exit) {
+    qty = ledger_.position_qty(d.symbol);
+    if (qty <= 0) {
+      out.rejections.push_back(Rejection{d.decision_id, "exit_without_position"});
+      return false;
+    }
+  }
+  if (d.action == DecisionAction::sell && ledger_.position_qty(d.symbol) < qty) {
+    out.rejections.push_back(Rejection{d.decision_id, "insufficient_position"});
+    return false;
+  }
+
+  const bool is_buy = d.action == DecisionAction::buy;
+  const core::Money px = apply_slippage(base_price, assumptions_.slippage_bps, is_buy);
+  const core::Price fill_price{px.v};
+  if (fill_price.v.raw() <= 0) {
+    out.rejections.push_back(Rejection{d.decision_id, "invalid_fill_price"});
+    return false;
+  }
+  const core::Money fee = calc_fee(fill_price, qty, assumptions_);
+  if (is_buy) {
+    const core::Money cost = fill_price * core::Qty{qty} + fee;
+    if (!ledger_.can_buy(cost)) {
+      out.rejections.push_back(Rejection{d.decision_id, "insufficient_cash"});
+      return false;
+    }
+  }
+
+  VirtualFill fill;
+  fill.decision_id = d.decision_id;
+  fill.decision_ts = d.ts;
+  fill.ts = ts;
+  fill.symbol = d.symbol;
+  fill.action = d.action;
+  fill.qty = qty;
+  fill.price = fill_price;
+  fill.fee = fee;
+
+  auto applied = ledger_.apply(fill);
+  if (!applied.has_value()) {
+    out.rejections.push_back(Rejection{d.decision_id, applied.error().message});
+    return false;
+  }
+  fill.realized_pnl = *applied;
+  // 新开仓位补一次盯市，保证持仓成本与最新真实价一致。
+  if (base_price.v.raw() > 0) ledger_.mark(d.symbol, base_price);
+  out.fills.push_back(fill);
+
+  if (d.action == DecisionAction::sell || d.action == DecisionAction::exit) {
+    TrainingSample sample;
+    sample.sample_id = "S-" + std::to_string(++sample_seq_);
+    sample.decision_id = d.decision_id;
+    sample.ts = ts;
+    sample.symbol = d.symbol;
+    sample.fill_price = fill_price;
+    sample.qty = qty;
+    sample.reason = d.reason;
+    sample.assumptions = assumptions_;
+    sample.realized_pnl = fill.realized_pnl;
+    out.samples.push_back(std::move(sample));
+  }
+  return true;
+}
+
+namespace {
+
+// 成交量占比上限：返回允许的最大股数；0 表示不限制。
+std::int64_t volume_cap(std::int64_t volume_lots, const FillAssumptions& a) noexcept {
+  if (a.max_volume_ratio_bps <= 0) return 0;
+  if (volume_lots <= 0) return -1;
+  // 1 手 = 100 股；cap = volume_lots * 100 * ratio_bps / 10000。
+  const std::int64_t shares = volume_lots * 100;
+  return static_cast<std::int64_t>((shares * a.max_volume_ratio_bps) / 10000);
+}
+
+}  // namespace
+
 StepResult PaperBroker::on_quote(const market::Quote& quote, bool decision_running) {
   StepResult out;
 
@@ -135,68 +217,63 @@ StepResult PaperBroker::on_quote(const market::Quote& quote, bool decision_runni
     if (it->symbol != quote.symbol) continue;
     // 成交时刻必须严格晚于决策时刻。
     if (quote.ts <= it->ts) continue;
+    if (assumptions_.pricing == FillPricing::next_bar_open) continue;
+
+    core::Price base_price = quote.last;
+    if (assumptions_.pricing == FillPricing::limit) {
+      if (it->limit_price.v.raw() <= 0) continue;
+      if (it->action == DecisionAction::buy) {
+        if (quote.last.v > it->limit_price.v) continue;
+        if (it->limit_price.v < base_price.v) base_price = it->limit_price;
+      } else {
+        if (quote.last.v < it->limit_price.v) continue;
+        if (it->limit_price.v > base_price.v) base_price = it->limit_price;
+      }
+    }
 
     const Decision d = *it;
     pending_.erase(it);
 
-    std::int64_t qty = d.qty;
-    if (d.action == DecisionAction::exit) {
-      qty = ledger_.position_qty(d.symbol);
-      if (qty <= 0) {
-        out.rejections.push_back(Rejection{d.decision_id, "exit_without_position"});
+    // 成交量占比上限：超限时按上限部分成交；可用量不足则拒绝。
+    if (assumptions_.max_volume_ratio_bps > 0) {
+      const std::int64_t cap = volume_cap(quote.volume_lots, assumptions_);
+      if (cap <= 0) {
+        out.rejections.push_back(Rejection{d.decision_id, "volume_cap_exceeded"});
+        break;
+      }
+      const std::int64_t want = d.action == DecisionAction::exit
+                                    ? ledger_.position_qty(d.symbol)
+                                    : d.qty;
+      if (want > cap) {
+        Decision capped = d;
+        if (capped.action == DecisionAction::exit) {
+          capped.action = DecisionAction::sell;
+          capped.qty = cap;
+        } else {
+          capped.qty = cap;
+        }
+        settle(capped, base_price, quote.ts, out);
         break;
       }
     }
-    if (d.action == DecisionAction::sell && ledger_.position_qty(d.symbol) < qty) {
-      out.rejections.push_back(Rejection{d.decision_id, "insufficient_position"});
-      break;
-    }
 
-    const bool is_buy = d.action == DecisionAction::buy;
-    const core::Money px = apply_slippage(quote.last, assumptions_.slippage_bps, is_buy);
-    const core::Price fill_price{px.v};
-    const core::Money fee = calc_fee(fill_price, qty, assumptions_);
-    if (is_buy) {
-      const core::Money cost = fill_price * core::Qty{qty} + fee;
-      if (!ledger_.can_buy(cost)) {
-        out.rejections.push_back(Rejection{d.decision_id, "insufficient_cash"});
-        break;
-      }
-    }
+    settle(d, base_price, quote.ts, out);
+    break;
+  }
+  return out;
+}
 
-    VirtualFill fill;
-    fill.decision_id = d.decision_id;
-    fill.decision_ts = d.ts;
-    fill.ts = quote.ts;
-    fill.symbol = d.symbol;
-    fill.action = d.action;
-    fill.qty = qty;
-    fill.price = fill_price;
-    fill.fee = fee;
+StepResult PaperBroker::on_bar(const market::Bar& bar, bool decision_running) {
+  StepResult out;
+  if (!decision_running || assumptions_.pricing != FillPricing::next_bar_open) return out;
+  if (bar.open.v.raw() <= 0) return out;
 
-    auto applied = ledger_.apply(fill);
-    if (!applied.has_value()) {
-      out.rejections.push_back(Rejection{d.decision_id, applied.error().message});
-      break;
-    }
-    fill.realized_pnl = *applied;
-    // 新开仓位补一次盯市，保证持仓成本与最新真实价一致。
-    ledger_.mark(d.symbol, quote.last);
-    out.fills.push_back(fill);
-
-    if (d.action == DecisionAction::sell || d.action == DecisionAction::exit) {
-      TrainingSample sample;
-      sample.sample_id = "S-" + std::to_string(++sample_seq_);
-      sample.decision_id = d.decision_id;
-      sample.ts = quote.ts;
-      sample.symbol = d.symbol;
-      sample.fill_price = fill_price;
-      sample.qty = qty;
-      sample.reason = d.reason;
-      sample.assumptions = assumptions_;
-      sample.realized_pnl = fill.realized_pnl;
-      out.samples.push_back(std::move(sample));
-    }
+  for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+    if (it->symbol != bar.symbol) continue;
+    if (bar.ts <= it->ts) continue;
+    const Decision d = *it;
+    pending_.erase(it);
+    settle(d, bar.open, bar.ts, out);
     break;
   }
   return out;

@@ -233,3 +233,83 @@ TEST(PaperBroker, RejectsWithExplicitReason) {
   ASSERT_EQ(r2.rejections.size(), 1u);
   EXPECT_EQ(r2.rejections[0].reason, "exit_without_position");
 }
+
+TEST(PaperBroker, NextBarOpenPricingFillsAtNextClosedBarOpen) {
+  engine::VirtualLedger ledger(money("1000000.00"));
+  engine::FillAssumptions a;
+  a.slippage_bps = 0;
+  a.fee_bps = 0;
+  a.pricing = engine::FillPricing::next_bar_open;
+  engine::PaperBroker broker(ledger, a);
+  const auto t0 = market::parse_cst_timestamp("20261231093010").value();
+  ASSERT_TRUE(broker.submit(decision("D-1", "sh600519", t0, engine::DecisionAction::buy, 100))
+                  .has_value());
+
+  // 普通行情不触发 next_bar_open 成交。
+  const auto q = broker.on_quote(quote_at("sh600519", "20261231093011", "100.00"), true);
+  EXPECT_TRUE(q.fills.empty());
+
+  market::Bar bar;
+  bar.ts = market::parse_cst_timestamp("20261231093100").value();
+  bar.symbol = "sh600519";
+  bar.open = price("101.00");
+  bar.high = price("102.00");
+  bar.low = price("100.00");
+  bar.close = price("101.50");
+  const auto filled = broker.on_bar(bar, true);
+  ASSERT_EQ(filled.fills.size(), 1u);
+  EXPECT_EQ(filled.fills[0].price.v.to_string(2), "101.00");
+  EXPECT_EQ(filled.fills[0].ts, bar.ts);
+  EXPECT_GT(filled.fills[0].ts, filled.fills[0].decision_ts);
+}
+
+TEST(PaperBroker, LimitPricingWaitsForCrossAndFillsAtLimitOrBetter) {
+  engine::VirtualLedger ledger(money("1000000.00"));
+  engine::FillAssumptions a;
+  a.slippage_bps = 0;
+  a.fee_bps = 0;
+  a.pricing = engine::FillPricing::limit;
+  engine::PaperBroker broker(ledger, a);
+  const auto t0 = market::parse_cst_timestamp("20261231093010").value();
+  auto d = decision("D-1", "sh600519", t0, engine::DecisionAction::buy, 100);
+  d.limit_price = price("99.00");
+  ASSERT_TRUE(broker.submit(d).has_value());
+
+  const auto above = broker.on_quote(quote_at("sh600519", "20261231093011", "100.00"), true);
+  EXPECT_TRUE(above.fills.empty());
+  EXPECT_EQ(broker.pending_count(), 1u);
+
+  const auto hit = broker.on_quote(quote_at("sh600519", "20261231093012", "98.50"), true);
+  ASSERT_EQ(hit.fills.size(), 1u);
+  EXPECT_EQ(hit.fills[0].price.v.to_string(2), "98.50");
+}
+
+TEST(PaperBroker, VolumeCapPartiallyFillsAndRejectsWhenNoLiquidity) {
+  engine::VirtualLedger ledger(money("1000000.00"));
+  engine::FillAssumptions a;
+  a.slippage_bps = 0;
+  a.fee_bps = 0;
+  a.max_volume_ratio_bps = 1000;  // 10% 成交量
+  engine::PaperBroker broker(ledger, a);
+  const auto t0 = market::parse_cst_timestamp("20261231093010").value();
+  ASSERT_TRUE(broker.submit(decision("D-1", "sh600519", t0, engine::DecisionAction::buy, 100))
+                  .has_value());
+
+  auto quote = quote_at("sh600519", "20261231093011", "100.00");
+  quote.volume_lots = 1;  // 100 股 × 10% = 10 股
+  const auto partial = broker.on_quote(quote, true);
+  ASSERT_EQ(partial.fills.size(), 1u);
+  EXPECT_EQ(partial.fills[0].qty, 10);
+  EXPECT_EQ(partial.fills[0].price.v.to_string(2), "100.00");
+
+  ASSERT_TRUE(broker.submit(decision("D-2", "sh600519",
+                                     market::parse_cst_timestamp("20261231093012").value(),
+                                     engine::DecisionAction::buy, 100))
+                  .has_value());
+  auto empty = quote_at("sh600519", "20261231093013", "100.00");
+  empty.volume_lots = 0;
+  const auto rejected = broker.on_quote(empty, true);
+  EXPECT_TRUE(rejected.fills.empty());
+  ASSERT_EQ(rejected.rejections.size(), 1u);
+  EXPECT_EQ(rejected.rejections[0].reason, "volume_cap_exceeded");
+}

@@ -152,11 +152,35 @@ std::vector<std::string> ParquetLake::list_parquets() const {
   for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
     if (!entry.is_regular_file()) continue;
     if (entry.path().extension() != ".parquet") continue;
+    const std::string name = entry.path().filename().generic_string();
+    // 临时分片（写入中断遗留）一律忽略，只有原子 rename 后的完整分片才可读。
+    if (name.find(".tmp") != std::string::npos) continue;
     files.push_back(generic_path(fs::relative(entry.path(), root)));
   }
   std::sort(files.begin(), files.end());
   return files;
 }
+
+std::size_t ParquetLake::prune_incomplete() const {
+  std::size_t removed = 0;
+  const fs::path root(root_);
+  std::error_code ec;
+  if (!fs::exists(root, ec)) return 0;
+  std::vector<fs::path> stale;
+  for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const std::string name = entry.path().filename().generic_string();
+    if (name.find(".tmp") == std::string::npos) continue;
+    stale.push_back(entry.path());
+  }
+  for (const auto& p : stale) {
+    std::error_code rm_ec;
+    if (fs::remove(p, rm_ec)) ++removed;
+  }
+  return removed;
+}
+
+std::vector<std::string> ParquetLake::shards() const { return list_parquets(); }
 
 core::Result<std::vector<market::Quote>> ParquetLake::read_quotes() const {
   const auto files = list_parquets();

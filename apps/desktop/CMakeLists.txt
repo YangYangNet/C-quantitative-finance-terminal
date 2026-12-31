@@ -13,6 +13,14 @@ qt_add_executable(qft-desktop
   src/sandbox_worker.hpp
   src/candle_chart.cpp
   src/candle_chart.hpp
+  src/command_palette.cpp
+  src/command_palette.hpp
+  src/equity_curve.cpp
+  src/equity_curve.hpp
+  src/icons.cpp
+  src/icons.hpp
+  src/toast.cpp
+  src/toast.hpp
   src/events.hpp
   "${CMAKE_CURRENT_BINARY_DIR}/app_icon.rc"
 )
@@ -30,11 +38,15 @@ target_link_libraries(qft-desktop PRIVATE
   qft_market
   qft_engine
   qft_strategy
+  qft_storage
   qft_archive
   Qt6::Core
   Qt6::Gui
   Qt6::Widgets
 )
+if(WIN32)
+  target_link_libraries(qft-desktop PRIVATE psapi)
+endif()
 
 # 构建后自动部署 Qt 运行时（LGPLv3 动态链接），使 exe 可直接双击启动。
 if(WIN32)

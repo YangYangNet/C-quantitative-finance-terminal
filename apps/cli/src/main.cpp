@@ -1,3 +1,4 @@
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -24,7 +25,9 @@
 #include "qft/core/config.hpp"
 #include "qft/core/log.hpp"
 #include "qft/market/http_feed.hpp"
+#include "qft/market/instrument.hpp"
 #include "qft/market/tencent_quote.hpp"
+#include "qft/storage/import.hpp"
 #include "qft/storage/lake.hpp"
 #include "qft/strategy/sandbox.hpp"
 #include "qft/strategy/strategy.hpp"
@@ -47,10 +50,19 @@ struct Options {
   std::string min_fee{"0.00"};
   std::int64_t slippage_bps{2};
   std::int64_t fee_bps{3};
+  std::int64_t max_volume_ratio_bps{0};
+  std::string pricing{"next_quote"};
+  std::int64_t timer_ms{0};
   std::string timeframe{"m1"};
   std::string archive_dir;
   std::string experiment;
   std::string decision;
+  std::string instruments{"config/instruments.csv"};
+  std::string holidays{"config/holidays.csv"};
+  std::string report_dir;
+  std::string out;
+  std::map<std::string, std::string> mapping;
+  std::string symbol;
 };
 
 std::string trim(std::string text) {
@@ -171,13 +183,38 @@ bool parse_args(int argc, char** argv, Options& opt) {
       opt.experiment = next();
     } else if (arg == "--decision") {
       opt.decision = next();
+    } else if (arg == "--max-volume-ratio-bps") {
+      if (!parse_i64(next(), opt.max_volume_ratio_bps)) return false;
+    } else if (arg == "--pricing") {
+      opt.pricing = next();
+    } else if (arg == "--timer-ms") {
+      if (!parse_i64(next(), opt.timer_ms)) return false;
+    } else if (arg == "--instruments") {
+      opt.instruments = next();
+    } else if (arg == "--holidays") {
+      opt.holidays = next();
+    } else if (arg == "--report-dir") {
+      opt.report_dir = next();
+    } else if (arg == "--out") {
+      opt.out = next();
+    } else if (arg == "--symbol") {
+      opt.symbol = next();
+    } else if (arg == "--mapping") {
+      const std::string raw = next();
+      const std::size_t eq = raw.find('=');
+      if (eq == std::string::npos || eq == 0 || eq + 1 >= raw.size()) {
+        std::cerr << "非法 --mapping（需要 字段=源表头）: " << raw << "\n";
+        return false;
+      }
+      opt.mapping[raw.substr(0, eq)] = raw.substr(eq + 1);
     } else {
       std::cerr << "未知参数: " << arg << "\n";
       return false;
     }
   }
   return opt.mode == "snapshot" || opt.mode == "sandbox" || opt.mode == "decision" ||
-         opt.mode == "experiment";
+         opt.mode == "experiment" || opt.mode == "import" || opt.mode == "instruments" ||
+         opt.mode == "export" || opt.mode == "backup";
 }
 
 bool parse_timeframe(const std::string& text, qft::market::Timeframe& out) {
@@ -191,6 +228,19 @@ bool parse_timeframe(const std::string& text, qft::market::Timeframe& out) {
     out = qft::market::Timeframe::h1;
   } else if (text == "d1") {
     out = qft::market::Timeframe::d1;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+bool parse_pricing(const std::string& text, qft::engine::FillPricing& out) {
+  if (text == "next_quote") {
+    out = qft::engine::FillPricing::next_quote;
+  } else if (text == "next_bar_open") {
+    out = qft::engine::FillPricing::next_bar_open;
+  } else if (text == "limit") {
+    out = qft::engine::FillPricing::limit;
   } else {
     return false;
   }
@@ -363,6 +413,106 @@ int run_experiment(const Options& opt, const std::string& data_root) {
   return 0;
 }
 
+int run_import(const Options& opt) {
+  if (opt.file.empty() || opt.lake.empty()) {
+    std::cerr << "用法: qft-cli import --file <csv|parquet> --lake <湖目录> [--mapping 字段=表头]"
+                 " [--report-dir <目录>] [--instruments <合约表>]\n";
+    return 2;
+  }
+  auto registry = qft::market::InstrumentRegistry::load_csv(opt.instruments);
+  if (!registry.has_value()) {
+    std::cerr << "合约元数据加载失败: " << registry.error().message << "\n";
+    return 2;
+  }
+  qft::storage::ParquetLake lake(opt.lake);
+  const auto pruned = lake.prune_incomplete();
+  if (pruned > 0) std::cout << "清理中断临时分片: " << pruned << "\n";
+
+  qft::storage::ImportOptions io;
+  io.column_map = opt.mapping;
+  io.report_dir = opt.report_dir;
+  io.instruments = &(*registry);
+
+  std::string lower_path = opt.file;
+  for (char& c : lower_path) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  const bool is_parquet = lower_path.size() >= 8 &&
+                          lower_path.compare(lower_path.size() - 8, 8, ".parquet") == 0;
+  auto report = is_parquet ? qft::storage::import_parquet(opt.file, lake, io)
+                           : qft::storage::import_csv(opt.file, lake, io);
+  if (!report.has_value()) {
+    std::cerr << "导入失败: " << report.error().message << "\n";
+    return 2;
+  }
+  std::cout << qft::storage::import_report_json(*report);
+  std::cout << "导入完成 接受=" << report->accepted << " 拒绝=" << report->rejected
+            << " 分片=" << report->partitions.size() << " 报告=" << report->report_path << "\n";
+  return report->rejected > 0 && report->accepted == 0 ? 1 : 0;
+}
+
+int run_instruments(const Options& opt) {
+  auto registry = qft::market::InstrumentRegistry::load_csv(opt.instruments);
+  if (!registry.has_value()) {
+    std::cerr << "合约元数据加载失败: " << registry.error().message << "\n";
+    return 2;
+  }
+  auto calendar = qft::market::TradingCalendar::load_csv(opt.holidays);
+  if (!calendar.has_value()) {
+    std::cerr << "交易日历加载失败: " << calendar.error().message << "\n";
+    return 2;
+  }
+  if (!opt.symbol.empty()) {
+    auto found = registry->require(qft::market::normalize_symbol(opt.symbol));
+    if (!found.has_value()) {
+      std::cerr << found.error().message << "\n";
+      return 1;
+    }
+    std::cout << "合约 " << found->code << " 交易所=" << found->exchange
+              << " 名称=" << found->name << " 品种=" << found->product
+              << " 乘数=" << found->multiplier
+              << " 最小变动=" << qft::core::to_string(found->tick_size, 2)
+              << " 每手=" << found->lot_size << " 时段数=" << found->sessions.size() << "\n";
+    return 0;
+  }
+  for (const auto& [code, inst] : registry->all()) {
+    std::cout << code << " " << inst.exchange << " " << inst.name << " " << inst.product
+              << " tick=" << qft::core::to_string(inst.tick_size, 2) << " lot=" << inst.lot_size
+              << " sessions=" << inst.sessions.size() << "\n";
+  }
+  return 0;
+}
+
+int run_export(const Options& opt, const std::string& data_root) {
+  const std::string root = opt.archive_dir.empty() ? data_root : opt.archive_dir;
+  if (opt.experiment.empty() || opt.out.empty()) {
+    std::cerr << "用法: qft-cli export --archive-dir <根> --experiment <id> --out <目录>\n";
+    return 2;
+  }
+  qft::archive::ExperimentArchive archive(root);
+  auto exported = archive.export_experiment(opt.experiment, opt.out);
+  if (!exported.has_value()) {
+    std::cerr << "导出失败: " << exported.error().message << "\n";
+    return 2;
+  }
+  std::cout << "已导出实验档案: " << *exported << "\n";
+  return 0;
+}
+
+int run_backup(const Options& opt, const std::string& data_root) {
+  const std::string root = opt.archive_dir.empty() ? data_root : opt.archive_dir;
+  if (opt.out.empty()) {
+    std::cerr << "用法: qft-cli backup --archive-dir <根> --out <目录>\n";
+    return 2;
+  }
+  qft::archive::ExperimentArchive archive(root);
+  auto backed = archive.backup(opt.out);
+  if (!backed.has_value()) {
+    std::cerr << "备份失败: " << backed.error().message << "\n";
+    return 2;
+  }
+  std::cout << "备份完成: " << opt.out << "/experiments 新增文件=" << *backed << "\n";
+  return 0;
+}
+
 int run_sandbox(const Options& opt, const std::string& data_root) {
   qft::strategy::register_builtin_strategies();
   auto strategy = qft::strategy::StrategyRegistry::instance().create(opt.model);
@@ -385,6 +535,32 @@ int run_sandbox(const Options& opt, const std::string& data_root) {
     std::cerr << "非法周期: " << opt.timeframe << "\n";
     return 2;
   }
+  qft::engine::FillPricing pricing{};
+  if (!parse_pricing(opt.pricing, pricing)) {
+    std::cerr << "非法成交价规则: " << opt.pricing << "\n";
+    return 2;
+  }
+  if (opt.max_volume_ratio_bps < 0 || opt.timer_ms < 0) {
+    std::cerr << "成交量占比上限与定时间隔不能为负\n";
+    return 2;
+  }
+  auto registry = qft::market::InstrumentRegistry::load_csv(opt.instruments);
+  if (!registry.has_value()) {
+    std::cerr << "合约元数据加载失败: " << registry.error().message << "\n";
+    return 2;
+  }
+  auto calendar = qft::market::TradingCalendar::load_csv(opt.holidays);
+  if (!calendar.has_value()) {
+    std::cerr << "交易日历加载失败: " << calendar.error().message << "\n";
+    return 2;
+  }
+  for (const auto& sym : opt.symbols) {
+    auto inst = registry->require(qft::market::normalize_symbol(sym));
+    if (!inst.has_value()) {
+      std::cerr << "启动决策失败: " << inst.error().message << "\n";
+      return 2;
+    }
+  }
   const auto params = strategy->schema().validate(opt.params);
   if (!params.has_value()) {
     std::cerr << "参数校验失败: " << params.error().message << "\n";
@@ -396,7 +572,10 @@ int run_sandbox(const Options& opt, const std::string& data_root) {
   cfg.assumptions.slippage_bps = opt.slippage_bps;
   cfg.assumptions.fee_bps = opt.fee_bps;
   cfg.assumptions.min_fee = qft::core::Money{*min_fee};
+  cfg.assumptions.max_volume_ratio_bps = opt.max_volume_ratio_bps;
+  cfg.assumptions.pricing = pricing;
   cfg.timeframe = timeframe;
+  cfg.timer_interval_ns = opt.timer_ms * 1'000'000LL;
 
   qft::strategy::SandboxRunner runner(cfg, *strategy, *params);
   if (auto started = runner.start(); !started.has_value()) {
@@ -410,6 +589,8 @@ int run_sandbox(const Options& opt, const std::string& data_root) {
   std::unique_ptr<qft::storage::ParquetLake> recorder;
   if (!opt.record_lake.empty()) {
     recorder = std::make_unique<qft::storage::ParquetLake>(opt.record_lake);
+    const auto pruned = recorder->prune_incomplete();
+    if (pruned > 0) std::cout << "录制湖清理中断临时分片: " << pruned << "\n";
   }
 
   const auto record_batch = [&](const std::vector<qft::market::Quote>& batch) -> bool {
@@ -499,6 +680,7 @@ int run_sandbox(const Options& opt, const std::string& data_root) {
             << " 成交=" << res.fills.size() << " 样本=" << res.samples.size()
             << " 拒绝=" << res.rejections.size() << " 现金=" << qft::core::to_string(res.final_cash)
             << " 权益=" << qft::core::to_string(res.final_equity)
+            << " 模型禁用=" << (res.model_disabled ? "是" : "否")
             << " 指纹=" << res.fingerprint().substr(0, 16) << "\n";
 
   qft::archive::ExperimentMeta meta;
@@ -537,12 +719,19 @@ int main(int argc, char** argv) {
               << "  qft-cli sandbox  [--model ma_cross] [--fast 5] [--slow 20] [--lots 100]\n"
               << "                   [--candidate <candidate.toml>] [--cash 10000000.00]\n"
               << "                   [--slippage-bps 2] [--fee-bps 3] [--min-fee 0.00]\n"
-              << "                   [--timeframe m1] [--symbols ...]\n"
+              << "                   [--max-volume-ratio-bps 0] [--pricing next_quote|next_bar_open|limit]\n"
+              << "                   [--timer-ms 0] [--timeframe m1|m5|m15|h1|d1] [--symbols ...]\n"
+              << "                   [--instruments config/instruments.csv] [--holidays config/holidays.csv]\n"
               << "                   [--file <原始行情样本> | --lake <湖目录>]\n"
               << "                   [--record-lake <湖目录>] [--archive-dir <实验根目录>]\n"
               << "                   [--seconds 60] [--interval-ms 3000]\n"
+              << "  qft-cli import   --file <csv|parquet> --lake <湖目录> [--mapping 字段=表头]\n"
+              << "                   [--report-dir <目录>] [--instruments <合约表>]\n"
+              << "  qft-cli instruments [--instruments <合约表>] [--holidays <节假日表>] [--symbol <代码>]\n"
               << "  qft-cli decision --archive-dir <根> --experiment <id> --decision <id>\n"
-              << "  qft-cli experiment --archive-dir <根> --experiment <id>\n";
+              << "  qft-cli experiment --archive-dir <根> --experiment <id>\n"
+              << "  qft-cli export   --archive-dir <根> --experiment <id> --out <目录>\n"
+              << "  qft-cli backup   --archive-dir <根> --out <目录>\n";
     return 2;
   }
 
@@ -560,6 +749,14 @@ int main(int argc, char** argv) {
   int code = 0;
   if (opt.mode == "snapshot") {
     code = run_snapshot(opt);
+  } else if (opt.mode == "import") {
+    code = run_import(opt);
+  } else if (opt.mode == "instruments") {
+    code = run_instruments(opt);
+  } else if (opt.mode == "export") {
+    code = run_export(opt, cfg->data_root);
+  } else if (opt.mode == "backup") {
+    code = run_backup(opt, cfg->data_root);
   } else if (opt.mode == "decision") {
     code = run_decision(opt, cfg->data_root);
   } else if (opt.mode == "experiment") {

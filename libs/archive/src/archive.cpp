@@ -53,6 +53,10 @@ void append_assumptions(std::string& out, const engine::FillAssumptions& a) {
   out += std::to_string(a.fee_bps);
   out += ",\"min_fee\":";
   append_json_string(out, decimal8(a.min_fee.v));
+  out += ",\"max_volume_ratio_bps\":";
+  out += std::to_string(a.max_volume_ratio_bps);
+  out += ",\"pricing\":";
+  append_json_string(out, engine::to_string(a.pricing));
   out.push_back('}');
 }
 
@@ -510,8 +514,10 @@ core::Result<StoredExperiment> ExperimentArchive::save(
   experiment_json += ",\"total_fee\":";
   append_json_string(experiment_json, decimal8(total_fee));
   experiment_json += "},\"files\":[\"decisions/<decision_id>.json\",\"decisions.jsonl\",";
-  experiment_json += "\"experiment.json\",\"fills.jsonl\",\"metrics.json\",\"quotes.jsonl\",";
-  experiment_json += "\"rejections.jsonl\",\"samples.jsonl\",\"trades.csv\"]}\n";
+  experiment_json +=
+      "\"experiment.json\",\"fills.jsonl\",\"metrics.json\",\"model_state.txt\","
+      "\"quality_report.json\",\"quotes.jsonl\",\"rejections.jsonl\",\"samples.jsonl\","
+      "\"trades.csv\"]}\n";
 
   std::string metrics_json = "{\"initial_cash\":";
   append_json_string(metrics_json, decimal8(meta.initial_cash.v));
@@ -535,11 +541,51 @@ core::Result<StoredExperiment> ExperimentArchive::save(
   append_json_string(metrics_json, data_fingerprint);
   metrics_json += "}\n";
 
+  std::string quality_report_json = "{\"schema_version\":1,\"total_quotes\":" +
+                                    std::to_string(quotes.size()) +
+                                    ",\"flagged_quotes\":" +
+                                    std::to_string(run.flagged_quotes.size()) +
+                                    ",\"flag_counts\":{";
+  const std::pair<const char*, market::QualityFlag> flag_names[] = {
+      {"duplicate", market::QualityFlag::duplicate},
+      {"out_of_order", market::QualityFlag::out_of_order},
+      {"stale", market::QualityFlag::stale},
+      {"gap", market::QualityFlag::gap},
+      {"anomalous_jump", market::QualityFlag::anomalous_jump},
+      {"zero_volume", market::QualityFlag::zero_volume},
+      {"turnover_saturated", market::QualityFlag::turnover_saturated},
+  };
+  for (std::size_t i = 0; i < std::size(flag_names); ++i) {
+    if (i != 0) quality_report_json.push_back(',');
+    std::size_t count = 0;
+    for (const auto& q : run.flagged_quotes) {
+      if (market::has_flag(q.quality, flag_names[i].second)) ++count;
+    }
+    if (flag_names[i].second == market::QualityFlag::turnover_saturated) {
+      for (const auto& q : quotes) {
+        if (market::has_flag(q.quality, market::QualityFlag::turnover_saturated)) ++count;
+      }
+    }
+    quality_report_json += "\"" + std::string(flag_names[i].first) + "\":" + std::to_string(count);
+  }
+  quality_report_json += "},\"flagged\":[";
+  for (std::size_t i = 0; i < run.flagged_quotes.size() && i < 500; ++i) {
+    if (i != 0) quality_report_json.push_back(',');
+    const auto& q = run.flagged_quotes[i];
+    quality_report_json += "{\"ts\":";
+    append_json_string(quality_report_json, std::to_string(q.ts));
+    quality_report_json += ",\"symbol\":";
+    append_json_string(quality_report_json, q.symbol);
+    quality_report_json += ",\"quality\":" + std::to_string(q.quality) + "}";
+  }
+  quality_report_json += "]}\n";
+
   const std::pair<const char*, const std::string*> files[] = {
       {"quotes.jsonl", &quotes_jsonl},       {"decisions.jsonl", &decisions_jsonl},
       {"fills.jsonl", &fills_jsonl},         {"samples.jsonl", &samples_jsonl},
       {"rejections.jsonl", &rejections_jsonl}, {"trades.csv", &trades_csv},
       {"metrics.json", &metrics_json},       {"experiment.json", &experiment_json},
+      {"quality_report.json", &quality_report_json}, {"model_state.txt", &run.final_state},
   };
   for (const auto& [name, content] : files) {
     auto written = write_atomic(dir / name, *content);
@@ -573,6 +619,66 @@ core::Result<std::string> ExperimentArchive::decision_json(
   }
   return read_text(fs::path(experiment_dir(root_, experiment_id)) / "decisions" /
                    (decision_id + ".json"));
+}
+
+core::Result<std::string> ExperimentArchive::export_experiment(
+    const std::string& experiment_id, const std::string& target_root) const {
+  if (!safe_component(experiment_id)) {
+    return core::Result<std::string>::fail(
+        core::make_error(core::Status::invalid_argument, "非法 experiment_id", __FILE__, __LINE__));
+  }
+  const fs::path src = fs::path(experiment_dir(root_, experiment_id));
+  std::error_code ec;
+  if (!fs::is_directory(src, ec)) {
+    return core::Result<std::string>::fail(io_error("实验档案不存在: " + experiment_id));
+  }
+  const fs::path dst = fs::path(target_root) / experiment_id;
+  fs::create_directories(dst, ec);
+  if (ec) return core::Result<std::string>::fail(io_error("无法创建导出目录: " + ec.message()));
+  std::size_t copied = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(src, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const fs::path rel = fs::relative(entry.path(), src);
+    const fs::path out = dst / rel;
+    std::error_code dir_ec;
+    fs::create_directories(out.parent_path(), dir_ec);
+    fs::copy_file(entry.path(), out, fs::copy_options::overwrite_existing, dir_ec);
+    if (dir_ec) {
+      return core::Result<std::string>::fail(
+          io_error("导出文件失败: " + rel.generic_string() + " " + dir_ec.message()));
+    }
+    ++copied;
+  }
+  if (copied == 0) return core::Result<std::string>::fail(io_error("实验档案为空: " + experiment_id));
+  return core::Result<std::string>::ok(dst.generic_string());
+}
+
+core::Result<std::size_t> ExperimentArchive::backup(const std::string& out_dir) const {
+  const fs::path src = fs::path(root_) / "experiments";
+  std::error_code ec;
+  if (!fs::is_directory(src, ec)) {
+    return core::Result<std::size_t>::fail(io_error("实验档案根目录不存在: " + src.string()));
+  }
+  const fs::path dst = fs::path(out_dir) / "experiments";
+  fs::create_directories(dst, ec);
+  if (ec) return core::Result<std::size_t>::fail(io_error("无法创建备份目录: " + ec.message()));
+  std::size_t copied = 0;
+  for (const auto& entry : fs::recursive_directory_iterator(src, ec)) {
+    if (!entry.is_regular_file()) continue;
+    const fs::path rel = fs::relative(entry.path(), src);
+    const fs::path out = dst / rel;
+    std::error_code dir_ec;
+    fs::create_directories(out.parent_path(), dir_ec);
+    if (!fs::exists(out, dir_ec)) {
+      fs::copy_file(entry.path(), out, fs::copy_options::overwrite_existing, dir_ec);
+      if (dir_ec) {
+        return core::Result<std::size_t>::fail(
+            io_error("备份文件失败: " + rel.generic_string() + " " + dir_ec.message()));
+      }
+      ++copied;
+    }
+  }
+  return core::Result<std::size_t>::ok(copied);
 }
 
 }  // namespace qft::archive

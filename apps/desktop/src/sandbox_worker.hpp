@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QHash>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -8,12 +9,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "events.hpp"
 #include "qft/archive/archive.hpp"
 #include "qft/market/http_feed.hpp"
+#include "qft/market/instrument.hpp"
 #include "qft/market/types.hpp"
+#include "qft/storage/lake.hpp"
 #include "qft/strategy/sandbox.hpp"
 #include "qft/strategy/strategy.hpp"
 
@@ -29,10 +33,12 @@ class SandboxWorker : public QObject {
   void begin();
   void shutdown();
   void setDecisionRunning(bool running);
-  // 应用新的初始资金/成交假设/模型参数：归档旧实验后按新设置重启沙盒。
-  void applySettings(const QString& cash, int slippageBps, int feeBps, const QString& minFee,
-                     int fast, int slow, int lots);
-  // 返回单笔决策完整记录（真实价格证据 + 模型输入窗口 + 假设 + 结果）。
+  // 应用新的模型/参数/初始资金/成交假设/周期：归档旧实验后按新设置重启沙盒。
+  void applySettings(const SettingsRequest& req);
+  void setSymbols(const QStringList& symbols);
+  void setRecording(bool on);
+  void retryNow();
+  // 返回单笔决策完整记录（当前会话或已归档实验，按 decision_id 检索）。
   void requestDecisionDetail(const QString& decisionId);
 
  signals:
@@ -42,8 +48,9 @@ class SandboxWorker : public QObject {
                      qint64 qty, const QString& model, const QString& reason);
   void fillEvent(const QString& decisionId, qint64 ts, const QString& symbol, const QString& action,
                  qint64 qty, qint64 priceRaw, qint64 feeRaw, qint64 pnlRaw);
-  void sampleEvent(const QString& sampleId, qint64 ts, const QString& symbol, qint64 qty,
-                   const QString& reason, qint64 pnlRaw);
+  void sampleEvent(const QString& sampleId, const QString& decisionId, qint64 ts,
+                   const QString& symbol, qint64 qty, qint64 priceRaw, const QString& reason,
+                   qint64 pnlRaw);
   void accountEvent(qint64 cashRaw, qint64 realizedRaw, qint64 unrealizedRaw, qint64 equityRaw,
                     int sampleCount);
   void positionsEvent(const QStringList& rows);
@@ -52,19 +59,28 @@ class SandboxWorker : public QObject {
   void settingsApplied(const QString& summary);
   void sessionReset();
   void decisionDetail(const QString& decisionId, const QString& text);
+  void statsEvent(int qualityFlags, int gaps, bool recording, int pending, qint64 latencyMs);
+  void experimentArchived(const QString& experimentId, const QString& dir);
 
  private slots:
   void poll();
 
  private:
   void startRunner();
-  void saveArchive();
+  bool saveArchive();
   void flush_events();
   void emit_account();
+  void emit_stats();
+  bool ensure_instruments();
+  [[nodiscard]] bool is_valid_symbol(const QString& symbol) const;
 
   QStringList symbols_;
   QString data_root_;
   QTimer* timer_{nullptr};
+  std::unique_ptr<qft::market::InstrumentRegistry> instruments_;
+  std::unique_ptr<qft::market::TradingCalendar> calendar_;
+  std::unique_ptr<qft::storage::ParquetLake> recorder_;
+  bool recording_{false};
   std::unique_ptr<qft::strategy::Strategy> strategy_;
   std::unique_ptr<qft::strategy::SandboxRunner> runner_;
   qft::market::Backoff backoff_{1000, 30000};
@@ -76,14 +92,13 @@ class SandboxWorker : public QObject {
   std::size_t flag_seen_{0};
   std::size_t bar_seen_{0};
 
-  // 当前实验设置（默认 1000 万、滑点 2bp、手续费 3bp、MA5/20、每次 100 股）。
-  std::string cash_text_{"10000000.00"};
-  std::string min_fee_text_{"0.00"};
-  std::int64_t slippage_bps_{2};
-  std::int64_t fee_bps_{3};
-  std::int64_t fast_{5};
-  std::int64_t slow_{20};
-  std::int64_t lots_{100};
+  SettingsRequest settings_;
   qft::archive::ExperimentMeta meta_;
   std::vector<qft::market::Quote> quotes_;
+  int last_quality_flags_{0};
+  int last_gaps_{0};
+  qint64 last_latency_ms_{0};
+  bool disabled_logged_{false};
+  // 轮询去重：同一快照（时间/最新价/量/额全同）不重复送入引擎，避免自然重复轮询刷屏。
+  QHash<QString, QString> last_snapshot_sig_;
 };

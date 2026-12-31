@@ -139,3 +139,134 @@ def write_candidate_toml(path: str | Path, model: str, params: dict[str, str]) -
     for key in sorted(params):
         lines.append(f'{key} = "{params[key]}"')
     Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+
+
+def _decimal8(text: Any) -> str:
+    from .reference import fmt_fixed, parse_fixed
+
+    return fmt_fixed(parse_fixed(str(text)), 8)
+
+
+def _canonical_quotes(quotes: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for q in quotes:
+        try:
+            lines.append(
+                "|".join(
+                    [
+                        str(q["ts"]),
+                        str(q["symbol"]),
+                        _decimal8(q["last"]),
+                        _decimal8(q["prev_close"]),
+                        _decimal8(q["open"]),
+                        _decimal8(q["high"]),
+                        _decimal8(q["low"]),
+                        str(int(q["volume_lots"])),
+                        _decimal8(q["turnover"]),
+                        str(int(q["quality"])),
+                    ]
+                )
+                + "\n"
+            )
+        except (KeyError, ValueError, TypeError) as exc:
+            raise ArchiveError(f"quotes.jsonl 字段缺失或不合法: {exc}") from exc
+    return "".join(lines)
+
+
+def _canonical_run(
+    decisions: list[dict[str, Any]],
+    fills: list[dict[str, Any]],
+    samples: list[dict[str, Any]],
+    rejections: list[dict[str, Any]],
+) -> str:
+    from .reference import parse_fixed
+
+    digest: list[str] = []
+    for d in decisions:
+        for key in ("decision_id", "ts", "symbol", "action", "qty", "reason", "model_version"):
+            if key not in d:
+                raise ArchiveError(f"决策记录缺少字段: {key}")
+        digest.append(
+            f"D|{d['decision_id']}|{d['ts']}|{d['symbol']}|{d['action']}|{d['qty']}|"
+            f"{d['reason']}|{d['model_version']}\n"
+        )
+    for f in fills:
+        for key in (
+            "decision_id", "decision_ts", "ts", "symbol", "action", "qty",
+            "price", "fee", "realized_pnl",
+        ):
+            if key not in f:
+                raise ArchiveError(f"成交记录缺少字段: {key}")
+        digest.append(
+            f"F|{f['decision_id']}|{f['decision_ts']}|{f['ts']}|{f['symbol']}|{f['action']}|"
+            f"{f['qty']}|{parse_fixed(str(f['price']))}|{parse_fixed(str(f['fee']))}|"
+            f"{parse_fixed(str(f['realized_pnl']))}\n"
+        )
+    for s in samples:
+        for key in (
+            "sample_id", "decision_id", "ts", "symbol", "fill_price", "qty", "reason",
+            "assumptions", "realized_pnl",
+        ):
+            if key not in s:
+                raise ArchiveError(f"样本记录缺少字段: {key}")
+        assumptions = s["assumptions"]
+        for key in ("slippage_bps", "fee_bps"):
+            if key not in assumptions:
+                raise ArchiveError(f"样本成交假设缺少字段: {key}")
+        digest.append(
+            f"S|{s['sample_id']}|{s['decision_id']}|{s['ts']}|{s['symbol']}|"
+            f"{parse_fixed(str(s['fill_price']))}|{s['qty']}|{s['reason']}|"
+            f"{parse_fixed(str(s['realized_pnl']))}|{assumptions['slippage_bps']}|"
+            f"{assumptions['fee_bps']}\n"
+        )
+    for r in rejections:
+        for key in ("decision_id", "reason"):
+            if key not in r:
+                raise ArchiveError(f"拒绝记录缺少字段: {key}")
+        digest.append(f"R|{r['decision_id']}|{r['reason']}\n")
+    return "".join(digest)
+
+
+def validate_experiment(experiment_dir: str | Path) -> dict[str, Any]:
+    """MD-06 完整性校验：字段缺失或指纹不符时显式报错，不静默继续。"""
+    exp = Path(experiment_dir)
+    meta = load_experiment(exp)
+    quotes = load_jsonl(exp / "quotes.jsonl")
+    decisions = load_jsonl(exp / "decisions.jsonl")
+    fills = load_jsonl(exp / "fills.jsonl")
+    samples = load_jsonl(exp / "samples.jsonl")
+    rejections = load_jsonl(exp / "rejections.jsonl")
+
+    data_fp = hashlib.sha256(_canonical_quotes(quotes).encode("utf-8")).hexdigest()
+    if data_fp != meta["data_fingerprint"]:
+        raise ArchiveError(
+            f"数据指纹不符: 记录={meta['data_fingerprint']} 重算={data_fp}"
+        )
+    run_fp = hashlib.sha256(
+        _canonical_run(decisions, fills, samples, rejections).encode("utf-8")
+    ).hexdigest()
+    if run_fp != meta["run_fingerprint"]:
+        raise ArchiveError(f"运行指纹不符: 记录={meta['run_fingerprint']} 重算={run_fp}")
+
+    exit_fills = [f for f in fills if f["action"] in ("SELL", "EXIT")]
+    sample_ids = [s["decision_id"] for s in samples]
+    if sorted(sample_ids) != sorted(f["decision_id"] for f in exit_fills):
+        raise ArchiveError("每笔 SELL/EXIT 成交必须且只能对应一条训练样本")
+
+    return meta
+
+
+def load_experiment_bundle(experiment_dir: str | Path) -> dict[str, Any]:
+    """一次性只读消费整轮实验档案（供优化/评估流程使用，传入前先做完整性校验）。"""
+    exp = Path(experiment_dir)
+    validate_experiment(exp)
+    return {
+        "meta": load_experiment(exp),
+        "quotes": load_jsonl(exp / "quotes.jsonl"),
+        "decisions": load_jsonl(exp / "decisions.jsonl"),
+        "fills": load_jsonl(exp / "fills.jsonl"),
+        "samples": load_jsonl(exp / "samples.jsonl"),
+        "rejections": load_jsonl(exp / "rejections.jsonl"),
+        "trades_csv": (exp / "trades.csv").read_text(encoding="utf-8"),
+        "metrics": json.loads((exp / "metrics.json").read_text(encoding="utf-8")),
+    }

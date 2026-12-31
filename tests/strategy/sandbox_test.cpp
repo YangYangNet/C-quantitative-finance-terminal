@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -234,4 +235,135 @@ TEST(MaCrossSandbox, FlaggedQuotesAreDisclosedButNeverTradedOrAggregated) {
   EXPECT_EQ(dirty.result().bars.size(), clean.result().bars.size());
   EXPECT_EQ(dirty.result().decisions.size(), clean.result().decisions.size());
   EXPECT_EQ(dirty.result().fingerprint(), clean.result().fingerprint());
+}
+
+namespace {
+
+class LifecycleStrategy final : public strategy::Strategy {
+ public:
+  [[nodiscard]] std::string_view name() const noexcept override { return "probe_lifecycle"; }
+  [[nodiscard]] std::string_view version() const noexcept override { return "probe-life@1"; }
+  [[nodiscard]] strategy::ParamSchema schema() const override {
+    strategy::ParamSchema s;
+    s.add(strategy::ParamSpec{"lots", strategy::ParamType::integer, "200", true, 1.0, 10000.0, ""});
+    return s;
+  }
+  void on_bar(strategy::StrategyContext& ctx, const market::Bar& bar) override {
+    ++bars_seen;
+    if (bars_seen == 1) ctx.target_position(bar.symbol, 200, "目标 200");
+    if (bars_seen == 5) ctx.target_position(bar.symbol, 100, "目标 100");
+    if (bars_seen == 10) ctx.target_position(bar.symbol, 0, "目标 0");
+  }
+  void on_fill(strategy::StrategyContext& ctx, const engine::VirtualFill& fill) override {
+    (void)ctx;
+    (void)fill;
+    ++fill_count;
+  }
+  void on_timer(strategy::StrategyContext& ctx) override {
+    (void)ctx;
+    ++timer_count;
+  }
+  [[nodiscard]] std::string save_state() const override {
+    return "fills=" + std::to_string(fill_count) + ";timers=" + std::to_string(timer_count);
+  }
+  void load_state(std::string_view state) override {
+    loaded = true;
+    const std::string s(state);
+    const auto read_num = [&](const std::string& key) -> int {
+      const auto pos = s.find(key + "=");
+      if (pos == std::string::npos) return 0;
+      return std::stoi(s.substr(pos + key.size() + 1));
+    };
+    fill_count = read_num("fills");
+    timer_count = read_num("timers");
+  }
+  int bars_seen{0};
+  int fill_count{0};
+  int timer_count{0};
+  bool loaded{false};
+};
+
+}  // namespace
+
+TEST(MaCrossSandbox, TargetPositionFillCallbackTimerAndStateRoundTrip) {
+  LifecycleStrategy strat;
+  strategy::RunConfig cfg = config("1000000.00");
+  cfg.timer_interval_ns = 10 * kMinuteNs;
+  strategy::ParamSet p = strat.schema().validate({}).value();
+  strategy::SandboxRunner runner(cfg, strat, p);
+  ASSERT_TRUE(runner.start().has_value());
+  for (const auto& q : series()) ASSERT_TRUE(runner.on_quote(q).has_value());
+  ASSERT_TRUE(runner.stop().has_value());
+
+  const auto& res = runner.result();
+  ASSERT_EQ(res.decisions.size(), 3u);
+  EXPECT_EQ(res.decisions[0].action, engine::DecisionAction::buy);
+  EXPECT_EQ(res.decisions[0].qty, 200);
+  EXPECT_EQ(res.decisions[1].action, engine::DecisionAction::sell);
+  EXPECT_EQ(res.decisions[1].qty, 100);
+  EXPECT_EQ(res.decisions[2].action, engine::DecisionAction::exit);
+  ASSERT_EQ(res.fills.size(), 3u);
+  ASSERT_EQ(res.samples.size(), 2u);
+  EXPECT_EQ(strat.fill_count, 3);
+  EXPECT_GE(strat.timer_count, 3);
+  EXPECT_FALSE(res.model_disabled);
+  EXPECT_EQ(res.final_state, strat.save_state());
+  EXPECT_NE(res.final_state.find("fills=3"), std::string::npos);
+
+  // 状态恢复：新实例从字符串载入内部状态。
+  LifecycleStrategy resumed;
+  resumed.load_state(res.final_state);
+  EXPECT_TRUE(resumed.loaded);
+  EXPECT_EQ(resumed.fill_count, 3);
+  EXPECT_EQ(resumed.timer_count, strat.timer_count);
+}
+
+TEST(MaCrossSandbox, StrategyExceptionDisablesModelWithoutCrashingEngine) {
+  class ThrowingStrategy final : public strategy::Strategy {
+   public:
+    [[nodiscard]] std::string_view name() const noexcept override { return "probe_throw"; }
+    [[nodiscard]] std::string_view version() const noexcept override { return "throw@1"; }
+    [[nodiscard]] strategy::ParamSchema schema() const override { return {}; }
+    void on_bar(strategy::StrategyContext& ctx, const market::Bar& bar) override {
+      (void)ctx;
+      (void)bar;
+      throw std::runtime_error("boom in on_bar");
+    }
+  };
+  ThrowingStrategy strat;
+  strategy::RunConfig cfg = config("1000000.00");
+  strategy::ParamSet p = strat.schema().validate({}).value();
+  strategy::SandboxRunner runner(cfg, strat, p);
+  ASSERT_TRUE(runner.start().has_value());
+  for (const auto& q : series()) ASSERT_TRUE(runner.on_quote(q).has_value());
+  ASSERT_TRUE(runner.stop().has_value());
+
+  const auto& res = runner.result();
+  EXPECT_TRUE(res.model_disabled);
+  EXPECT_NE(res.disabled_reason.find("boom in on_bar"), std::string::npos);
+  EXPECT_TRUE(res.decisions.empty());
+  EXPECT_TRUE(res.fills.empty());
+  bool logged = false;
+  for (const auto& line : res.logs) {
+    if (line.find("禁用") != std::string::npos) logged = true;
+  }
+  EXPECT_TRUE(logged);
+  EXPECT_EQ(res.final_cash.v.raw(), core::Decimal::parse("1000000.00")->raw());
+  EXPECT_EQ(res.bars.size(), 64u);
+}
+
+TEST(MaCrossSandbox, FiveMinuteTimeframeAggregatesAlignedBars) {
+  strategy::MaCrossStrategy strat;
+  strategy::RunConfig cfg = config("10000000.00");
+  cfg.timeframe = market::Timeframe::m5;
+  strategy::SandboxRunner runner(cfg, strat, params({}));
+  ASSERT_TRUE(runner.start().has_value());
+  for (const auto& q : series()) ASSERT_TRUE(runner.on_quote(q).has_value());
+  ASSERT_TRUE(runner.stop().has_value());
+  const auto& bars = runner.result().bars;
+  ASSERT_EQ(bars.size(), 12u);
+  for (const auto& b : bars) {
+    const std::int64_t offset = (b.ts + 8 * 3600 * 1'000'000'000LL) % (5 * kMinuteNs);
+    EXPECT_EQ(offset, 0);
+  }
 }

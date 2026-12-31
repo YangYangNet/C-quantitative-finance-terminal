@@ -14,7 +14,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "research"))
 
-from qft_research.archive import load_experiment  # noqa: E402
+from qft_research.archive import ArchiveError, load_experiment, load_experiment_bundle, validate_experiment  # noqa: E402
 from qft_research.guard import HoldoutGuard, HoldoutViolation, SegmentedQuotes  # noqa: E402
 from qft_research.stats import bonferroni, one_sample_t_pvalue  # noqa: E402
 from qft_research.study import evaluate_holdout, run_study  # noqa: E402
@@ -119,6 +119,32 @@ class HoldoutAndStats(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             exp_dir = next((exp_root / "experiments").iterdir())
+
+            # MD-06 消费接口：完整性校验通过；篡改行情后指纹不符必须显式报错。
+            bundle = load_experiment_bundle(exp_dir)
+            self.assertEqual(len(bundle["quotes"]), 65)
+            self.assertGreaterEqual(len(bundle["fills"]), 2)
+            self.assertEqual(len(bundle["samples"]), len([
+                f for f in bundle["fills"] if f["action"] in ("SELL", "EXIT")
+            ]))
+            tampered = work / "tampered"
+            shutil.copytree(exp_dir, tampered)
+            qpath = tampered / "quotes.jsonl"
+            lines = qpath.read_text(encoding="utf-8").splitlines()
+            first = json.loads(lines[0])
+            first["last"] = "999.00000000"
+            lines[0] = json.dumps(first, ensure_ascii=False, separators=(",", ":"))
+            qpath.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+            with self.assertRaises(ArchiveError):
+                validate_experiment(tampered)
+            broken = work / "broken"
+            shutil.copytree(exp_dir, broken)
+            spath = broken / "samples.jsonl"
+            sline = json.loads(spath.read_text(encoding="utf-8").splitlines()[0])
+            del sline["realized_pnl"]
+            spath.write_text(json.dumps(sline, ensure_ascii=False) + "\n", encoding="utf-8")
+            with self.assertRaises(ArchiveError):
+                validate_experiment(broken)
 
             # 守卫：直接尝试在定稿前读取留出段必须失败并留痕。
             guard = HoldoutGuard()

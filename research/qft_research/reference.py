@@ -28,6 +28,16 @@ FLAG_OUT_OF_ORDER = 1 << 1
 FLAG_STALE = 1 << 2
 FLAG_GAP = 1 << 3
 FLAG_ANOMALOUS_JUMP = 1 << 4
+FLAG_ZERO_VOLUME = 1 << 5
+FLAG_TURNOVER_SATURATED = 1 << 6
+BLOCKING_FLAGS = (
+    FLAG_DUPLICATE
+    | FLAG_OUT_OF_ORDER
+    | FLAG_STALE
+    | FLAG_GAP
+    | FLAG_ANOMALOUS_JUMP
+    | FLAG_ZERO_VOLUME
+)
 
 
 def parse_fixed(text: str) -> int:
@@ -118,6 +128,8 @@ class _QualityGate:
 
     def inspect(self, q: dict[str, Any]) -> int:
         flags = int(q.get("_quality_in", q.get("quality", 0)))
+        if int(q.get("volume_lots", 0)) <= 0:
+            flags |= FLAG_ZERO_VOLUME
         ts = q["ts"]
         symbol = q["symbol"]
         state = self.states.get(symbol)
@@ -146,7 +158,7 @@ class _BarAggregator:
         self.working: dict[str, dict[str, Any]] = {}
 
     def on_quote(self, q: dict[str, Any]) -> list[dict[str, Any]]:
-        if q["quality"] != 0:
+        if q["quality"] & BLOCKING_FLAGS:
             return []
         period = align_beijing(q["ts"], self.tf_ns)
         closed: list[dict[str, Any]] = []
@@ -330,7 +342,7 @@ def run_reference(
 
         flags = gate.inspect(quote)
         quote["quality"] = flags
-        if flags != 0:
+        if flags & BLOCKING_FLAGS:
             equity_points.append(equity_raw())
             continue
 

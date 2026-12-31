@@ -2,7 +2,6 @@
 
 #include <cstdint>
 #include <string>
-#include <string_view>
 
 #include "qft/core/types.hpp"
 
@@ -20,11 +19,29 @@ enum class DecisionAction : std::uint8_t { buy, sell, exit, hold };
   return "HOLD";
 }
 
+// 成交价规则：全部显式可配并写入每条决策记录与每轮档案。
+enum class FillPricing : std::uint8_t {
+  next_quote = 0,     // 下一笔严格更晚的真实行情最新价
+  next_bar_open = 1,  // 下一根已封口 Bar 的开盘价
+  limit = 2           // 限价：买入 <= 限价、卖出/撤出 >= 限价才成交
+};
+
+[[nodiscard]] constexpr std::string_view to_string(FillPricing p) noexcept {
+  switch (p) {
+    case FillPricing::next_quote: return "next_quote";
+    case FillPricing::next_bar_open: return "next_bar_open";
+    case FillPricing::limit: return "limit";
+  }
+  return "next_quote";
+}
+
 // 成交假设是沙盒与现实之间唯一的失真源，必须显式配置并随记录披露。
 struct FillAssumptions {
   std::int64_t slippage_bps{2};  // 成交价滑点，基点
   std::int64_t fee_bps{3};       // 手续费率，基点
   core::Money min_fee{core::money_from_raw(0)};
+  std::int64_t max_volume_ratio_bps{0};  // 成交量占比上限（基点）；0 表示不限制
+  FillPricing pricing{FillPricing::next_quote};
 };
 
 // 模型唯一输出：只表达意图，不直接改账本。
@@ -36,6 +53,7 @@ struct Decision {
   std::int64_t qty{0};
   std::string reason;
   std::string model_version;
+  core::Price limit_price{};  // pricing == limit 时的限价；0 表示不适用
 };
 
 struct VirtualFill {

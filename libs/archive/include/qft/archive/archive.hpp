@@ -48,6 +48,11 @@ class ExperimentArchive {
   [[nodiscard]] core::Result<std::string> experiment_json(const std::string& experiment_id) const;
   [[nodiscard]] core::Result<std::string> decision_json(const std::string& experiment_id,
                                                         const std::string& decision_id) const;
+  // 导出单轮实验档案到 <target_root>/<experiment_id>/（完整复制，包含决策单笔记录）。
+  [[nodiscard]] core::Result<std::string> export_experiment(const std::string& experiment_id,
+                                                            const std::string& target_root) const;
+  // 备份全部实验档案到 <out_dir>/experiments/，已存在的文件跳过，返回复制的文件数。
+  [[nodiscard]] core::Result<std::size_t> backup(const std::string& out_dir) const;
 
  private:
   std::string root_;

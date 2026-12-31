@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from .archive import load_experiment, write_candidate_toml
+from .archive import load_experiment, validate_experiment, write_candidate_toml
 from .guard import HoldoutGuard, SegmentedQuotes
 from .reference import SCALE, div_round_half_away, fmt_fixed, parse_fixed, run_reference
 from .stats import bonferroni, one_sample_t_pvalue
@@ -142,6 +142,7 @@ def run_study(
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
+    validate_experiment(exp_dir)
     meta = load_experiment(exp_dir)
     initial_cash_raw = parse_fixed(meta["initial_cash"])
     assumptions = dict(meta["assumptions"])

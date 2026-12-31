@@ -89,9 +89,33 @@ TEST(ExperimentArchive, PersistsAndRetrievesFullDecisionChain) {
 
   const fs::path dir(stored->dir);
   for (const char* name : {"experiment.json", "quotes.jsonl", "decisions.jsonl", "fills.jsonl",
-                           "samples.jsonl", "rejections.jsonl", "trades.csv", "metrics.json"}) {
+                           "samples.jsonl", "rejections.jsonl", "trades.csv", "metrics.json",
+                           "quality_report.json", "model_state.txt"}) {
     EXPECT_TRUE(fs::exists(dir / name)) << name;
   }
+  const auto quality = archive.experiment_json("x");
+  EXPECT_FALSE(quality.has_value());
+  std::ifstream qin(dir / "quality_report.json", std::ios::binary);
+  const std::string qtext((std::istreambuf_iterator<char>(qin)), std::istreambuf_iterator<char>());
+  EXPECT_NE(qtext.find("\"flag_counts\":{"), std::string::npos);
+  EXPECT_NE(qtext.find("\"zero_volume\":0"), std::string::npos);
+
+  // 导出与备份：完整复制实验档案，不改变源文件。
+  const auto export_root = fresh_dir("archive_export");
+  const auto exported = archive.export_experiment(stored->experiment_id, export_root.string());
+  ASSERT_TRUE(exported.has_value()) << exported.error().message;
+  EXPECT_TRUE(fs::exists(fs::path(*exported) / "decisions" / "D-1.json"));
+  const auto export_again = archive.export_experiment("not-exist", export_root.string());
+  EXPECT_FALSE(export_again.has_value());
+
+  const auto backup_root = fresh_dir("archive_backup");
+  const auto backed = archive.backup(backup_root.string());
+  ASSERT_TRUE(backed.has_value()) << backed.error().message;
+  EXPECT_GT(*backed, 0u);
+  EXPECT_TRUE(fs::exists(backup_root / "experiments" / stored->experiment_id / "experiment.json"));
+  const auto second_backup = archive.backup(backup_root.string());
+  ASSERT_TRUE(second_backup.has_value());
+  EXPECT_EQ(*second_backup, 0u);
 
   const auto experiment = archive.experiment_json(stored->experiment_id);
   ASSERT_TRUE(experiment.has_value()) << experiment.error().message;

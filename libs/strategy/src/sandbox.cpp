@@ -1,6 +1,7 @@
 #include "qft/strategy/sandbox.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <utility>
 
 #include "qft/core/sha256.hpp"
@@ -63,6 +64,10 @@ StrategyContext SandboxRunner::make_context() {
   };
   ctx.publish = [this](engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
                        std::string reason) { publish(action, symbol, qty, std::move(reason)); };
+  ctx.target_position_publish = [this](const std::string& symbol, std::int64_t target,
+                                       std::string reason) {
+    publish_target(symbol, target, std::move(reason));
+  };
   ctx.param_int = [this](const std::string& key) { return params_.integer(key); };
   ctx.param_decimal = [this](const std::string& key) { return params_.decimal(key); };
   ctx.param_bool = [this](const std::string& key) { return params_.boolean(key); };
@@ -94,14 +99,96 @@ void SandboxRunner::publish(engine::DecisionAction action, const std::string& sy
   }
 }
 
+void SandboxRunner::publish_target(const std::string& symbol, std::int64_t target,
+                                   std::string reason) {
+  if (target < 0) target = 0;
+  const std::int64_t held = ledger_.position_qty(symbol);
+  if (target == held) return;
+  if (target > held) {
+    publish(engine::DecisionAction::buy, symbol, target - held, std::move(reason));
+  } else if (target == 0) {
+    publish(engine::DecisionAction::exit, symbol, 0, std::move(reason));
+  } else {
+    publish(engine::DecisionAction::sell, symbol, held - target, std::move(reason));
+  }
+}
+
+void SandboxRunner::disable_model(const std::string& reason) {
+  if (result_.model_disabled) return;
+  result_.model_disabled = true;
+  result_.disabled_reason = reason;
+  result_.logs.push_back("模型回调异常，已禁用: " + reason);
+}
+
+void SandboxRunner::absorb(engine::StepResult&& step) {
+  const std::size_t fill_from = result_.fills.size();
+  for (auto& f : step.fills) result_.fills.push_back(std::move(f));
+  for (auto& s : step.samples) result_.samples.push_back(std::move(s));
+  for (auto& r : step.rejections) result_.rejections.push_back(std::move(r));
+  notify_fills(fill_from, result_.fills.size());
+}
+
+void SandboxRunner::notify_fills(std::size_t from_index, std::size_t to_index) {
+  if (result_.model_disabled || !running_) return;
+  for (std::size_t i = from_index; i < to_index; ++i) {
+    if (result_.model_disabled || !running_) return;
+    try {
+      StrategyContext ctx = make_context();
+      strategy_.on_fill(ctx, result_.fills[i]);
+    } catch (const std::exception& e) {
+      disable_model(e.what());
+    } catch (...) {
+      disable_model("on_fill 未知异常");
+    }
+  }
+}
+
+void SandboxRunner::maybe_timer() {
+  if (config_.timer_interval_ns <= 0 || result_.model_disabled || !running_) return;
+  if (next_timer_ts_ == 0) {
+    next_timer_ts_ = now_ts_ + config_.timer_interval_ns;
+    return;
+  }
+  while (now_ts_ >= next_timer_ts_ && !result_.model_disabled) {
+    try {
+      StrategyContext ctx = make_context();
+      strategy_.on_timer(ctx);
+    } catch (const std::exception& e) {
+      disable_model(e.what());
+      return;
+    } catch (...) {
+      disable_model("on_timer 未知异常");
+      return;
+    }
+    next_timer_ts_ += config_.timer_interval_ns;
+  }
+}
+
 core::VoidResult SandboxRunner::start() {
   if (started_) {
     return core::VoidResult::fail(core::make_error(
         core::Status::engine_error, "沙盒已启动，不能重复启动", __FILE__, __LINE__));
   }
   started_ = true;
-  StrategyContext ctx = make_context();
-  strategy_.on_start(ctx);
+  if (!config_.initial_state.empty()) {
+    try {
+      strategy_.load_state(config_.initial_state);
+    } catch (const std::exception& e) {
+      disable_model(std::string("load_state: ") + e.what());
+    } catch (...) {
+      disable_model("load_state 未知异常");
+    }
+  }
+  if (!result_.model_disabled) {
+    try {
+      StrategyContext ctx = make_context();
+      strategy_.on_start(ctx);
+    } catch (const std::exception& e) {
+      disable_model(e.what());
+    } catch (...) {
+      disable_model("on_start 未知异常");
+    }
+  }
   return core::make_void_ok();
 }
 
@@ -117,9 +204,10 @@ core::VoidResult SandboxRunner::on_quote(const market::Quote& quote) {
   ++result_.quotes_processed;
   now_ts_ = quote.ts;
 
-  // 质量把关：被标记的行情照单落盘披露，但不参与盯市、成交与聚合，绝不插值补价。
+  // 质量把关：被阻断标记的行情照单落盘披露，但不参与盯市、成交与聚合，绝不插值补价。
+  // turnover_saturated 仅披露成交额饱和，不阻断价格与聚合。
   const market::Quote gated = gate_.inspect(quote, quote.ts);
-  if (gated.quality != 0) {
+  if ((gated.quality & market::kBlockingFlags) != 0) {
     result_.flagged_quotes.push_back(gated);
     result_.final_cash = ledger_.cash();
     result_.final_equity = ledger_.equity();
@@ -129,19 +217,24 @@ core::VoidResult SandboxRunner::on_quote(const market::Quote& quote) {
   last_clean_quote_ = gated;
 
   // 行情与盯市常驻；成交只在决策运行时发生。
-  engine::StepResult step = broker_.on_quote(gated, running_);
-  for (auto& f : step.fills) result_.fills.push_back(std::move(f));
-  for (auto& s : step.samples) result_.samples.push_back(std::move(s));
-  for (auto& r : step.rejections) result_.rejections.push_back(std::move(r));
+  absorb(broker_.on_quote(gated, running_));
 
   // 只有干净行情才聚合；封口 Bar 是模型唯一可见的历史来源。
   for (auto& bar : aggregator_.on_quote(gated)) {
     closed_bars_.push_back(bar);
     result_.bars.push_back(bar);
-    if (running_) {
-      StrategyContext ctx = make_context();
-      strategy_.on_bar(ctx, bar);
+    absorb(broker_.on_bar(bar, running_));
+    if (running_ && !result_.model_disabled) {
+      try {
+        StrategyContext ctx = make_context();
+        strategy_.on_bar(ctx, bar);
+      } catch (const std::exception& e) {
+        disable_model(e.what());
+      } catch (...) {
+        disable_model("on_bar 未知异常");
+      }
     }
+    maybe_timer();
   }
 
   result_.final_cash = ledger_.cash();
@@ -161,8 +254,21 @@ core::VoidResult SandboxRunner::stop() {
   }
   running_ = false;
   broker_.discard_pending();
-  StrategyContext ctx = make_context();
-  strategy_.on_stop(ctx);
+  if (!result_.model_disabled) {
+    try {
+      StrategyContext ctx = make_context();
+      strategy_.on_stop(ctx);
+    } catch (const std::exception& e) {
+      disable_model(e.what());
+    } catch (...) {
+      disable_model("on_stop 未知异常");
+    }
+  }
+  try {
+    result_.final_state = strategy_.save_state();
+  } catch (const std::exception& e) {
+    result_.logs.push_back(std::string("save_state 失败: ") + e.what());
+  }
   finished_ = true;
   return core::make_void_ok();
 }

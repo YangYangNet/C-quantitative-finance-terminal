@@ -169,6 +169,8 @@ TEST(TencentQuote, LargeTurnoverIsFlaggedInsteadOfSilentlySaturated) {
   const auto parsed = parse_tencent_quotes(payload);
   ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
   ASSERT_EQ(parsed->size(), 2u);
-  EXPECT_TRUE(has_flag((*parsed)[0].quality, QualityFlag::anomalous_jump));
-  EXPECT_FALSE(has_flag((*parsed)[1].quality, QualityFlag::anomalous_jump));
+  // 指数成交额常见超出 int64 定点范围：饱和保存并披露，但不再打阻断性的 anomalous_jump。
+  EXPECT_TRUE(has_flag((*parsed)[0].quality, QualityFlag::turnover_saturated));
+  EXPECT_FALSE(has_flag((*parsed)[0].quality, QualityFlag::anomalous_jump));
+  EXPECT_FALSE(has_flag((*parsed)[1].quality, QualityFlag::turnover_saturated));
 }

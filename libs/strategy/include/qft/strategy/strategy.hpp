@@ -24,6 +24,7 @@ struct StrategyContext {
   // 最近 n 根已封口 bar（含当前刚封口那根），绝不泄露未来。
   std::function<std::vector<market::Bar>(const std::string&, std::size_t)> history;
   std::function<void(engine::DecisionAction, const std::string&, std::int64_t, std::string)> publish;
+  std::function<void(const std::string&, std::int64_t, std::string)> target_position_publish;
   std::function<std::int64_t(const std::string&)> param_int;
   std::function<core::Decimal(const std::string&)> param_decimal;
   std::function<bool(const std::string&)> param_bool;
@@ -33,6 +34,12 @@ struct StrategyContext {
   void decide(engine::DecisionAction action, const std::string& symbol, std::int64_t qty,
               std::string reason) const {
     if (publish) publish(action, symbol, qty, std::move(reason));
+  }
+  // 目标仓位语法糖：按目标持股数自动换算为买入/卖出/清仓增量。
+  void target_position(const std::string& symbol, std::int64_t target, std::string reason) const {
+    if (target_position_publish) {
+      target_position_publish(symbol, target, std::move(reason));
+    }
   }
 };
 
@@ -50,7 +57,18 @@ class Strategy {
     (void)ctx;
     (void)bar;
   }
+  // 虚拟成交回执回调（仅决策运行期间产生）。
+  virtual void on_fill(StrategyContext& ctx, const engine::VirtualFill& fill) {
+    (void)ctx;
+    (void)fill;
+  }
+  // 定时回调：按逻辑时间对齐间隔触发，不读系统时钟。
+  virtual void on_timer(StrategyContext& ctx) { (void)ctx; }
   virtual void on_stop(StrategyContext& ctx) { (void)ctx; }
+
+  // 沙盒重启时可保存/恢复模型内部状态（由实现自行序列化为字符串）。
+  [[nodiscard]] virtual std::string save_state() const { return {}; }
+  virtual void load_state(std::string_view state) { (void)state; }
 };
 
 // 模型注册表：按名字创建模型实例，供沙盒/回测/CLI 共用。
@@ -63,6 +81,7 @@ class StrategyRegistry {
   void register_factory(const std::string& name, Factory factory);
   [[nodiscard]] std::unique_ptr<Strategy> create(const std::string& name) const;
   [[nodiscard]] std::vector<std::string> names() const;
+  [[nodiscard]] bool contains(const std::string& name) const;
 
  private:
   std::map<std::string, Factory> factories_;
