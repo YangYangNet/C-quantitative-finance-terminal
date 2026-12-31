@@ -1,3 +1,5 @@
 find_package(GTest CONFIG REQUIRED)
 add_subdirectory(core)
 add_subdirectory(market)
+add_subdirectory(storage)
+add_subdirectory(engine)

@@ -28,6 +28,8 @@ enable_testing()
 
 add_subdirectory(libs/core)
 add_subdirectory(libs/market)
+add_subdirectory(libs/storage)
+add_subdirectory(libs/engine)
 if(QFT_BUILD_TESTS)
   add_subdirectory(tests)
 endif()

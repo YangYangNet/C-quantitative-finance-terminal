@@ -76,6 +76,8 @@ namespace qft::core {
 // 两个 1e-8 定点数相乘再除回 1e-8：mul_fixed8(a, b) = round(a * b / 1e8)。
 // 用 128 位中间量，避免 a*b 在 int64 内截断；饱和并置线程局部溢出标志。
 [[nodiscard]] std::int64_t mul_fixed8(std::int64_t a_raw, std::int64_t b_raw) noexcept;
+// round(a * b / c)，128 位中间量；c 必须 > 0；舍入为 half away from zero，越界饱和。
+[[nodiscard]] std::int64_t mul_div_round(std::int64_t a, std::int64_t b, std::int64_t c) noexcept;
 [[nodiscard]] bool arithmetic_overflow() noexcept;
 void clear_arithmetic_overflow() noexcept;
 

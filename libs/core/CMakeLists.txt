@@ -7,6 +7,7 @@ add_library(qft_core STATIC
   src/config.cpp
   src/decimal.cpp
   src/log.cpp
+  src/sha256.cpp
   src/types.cpp
 )
 target_include_directories(qft_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

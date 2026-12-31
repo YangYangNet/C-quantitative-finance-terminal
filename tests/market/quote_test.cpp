@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <string>
 
+#include "qft/market/http_feed.hpp"
 #include "qft/market/tencent_quote.hpp"
 
 using namespace qft;
@@ -125,4 +127,31 @@ TEST(BarAggregator, BlockedQuoteDoesNotBuildBar) {
   ASSERT_EQ(closed.size(), 1u);
   EXPECT_EQ(closed[0].open.v.to_string(2), "1564.02");
   EXPECT_EQ(closed[0].close.v.to_string(2), "1564.02");
+}
+
+TEST(Backoff, ExponentialWithCapAndReset) {
+  Backoff backoff(1000, 5000);
+  EXPECT_EQ(backoff.on_failure(), 1000);
+  EXPECT_EQ(backoff.on_failure(), 2000);
+  EXPECT_EQ(backoff.on_failure(), 4000);
+  EXPECT_EQ(backoff.on_failure(), 5000);
+  EXPECT_EQ(backoff.consecutive_failures(), 4);
+  backoff.on_success();
+  EXPECT_EQ(backoff.consecutive_failures(), 0);
+  EXPECT_EQ(backoff.on_failure(), 1000);
+}
+
+TEST(TencentFeed, LiveFetchWhenEnabled) {
+  if (std::getenv("QFT_LIVE_MARKET_TEST") == nullptr) {
+    GTEST_SKIP() << "set QFT_LIVE_MARKET_TEST=1 to run live fetch";
+  }
+  const auto res = fetch_tencent_quotes({"sh600519", "sz000001"});
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  ASSERT_GE(res->quotes.size(), 2u);
+  for (const auto& q : res->quotes) {
+    EXPECT_GT(q.last.v.raw(), 0);
+    EXPECT_GT(q.prev_close.v.raw(), 0);
+  }
+  EXPECT_GE(res->latency_ms, 0);
+  EXPECT_EQ(res->quotes[0].symbol, "sh600519");
 }
