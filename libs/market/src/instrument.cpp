@@ -164,6 +164,7 @@ std::string normalize_symbol(const std::string& raw) {
   if (suffix == "sz") return "sz" + digits;
   if (suffix == "bj") return "bj" + digits;
   const char first = digits.front();
+  if (digits.rfind("92", 0) == 0) return "bj" + digits;  // 北交所 920xxx 新代码段
   if (first == '6' || first == '5' || first == '9') return "sh" + digits;
   if (first == '0' || first == '1' || first == '2' || first == '3') return "sz" + digits;
   if (first == '4' || first == '8') return "bj" + digits;

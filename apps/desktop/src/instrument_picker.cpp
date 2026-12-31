@@ -39,7 +39,7 @@ QString board_of(const qft::market::Instrument& inst) {
   return QString::fromStdString(inst.exchange);
 }
 
-// 主题：把细分行业归到更直观的大板块，方便用户按“科技/消费/新能源”等筛选。
+// 主题：把申万一级行业归到更直观的大板块，方便用户按“科技/消费/新能源”等筛选。
 QString theme_of(const std::string& industry) {
   if (industry == "电子" || industry == "计算机" || industry == "通信" ||
       industry == "传媒") {
@@ -50,14 +50,15 @@ QString theme_of(const std::string& industry) {
   }
   if (industry == "食品饮料" || industry == "家用电器" || industry == "商贸零售" ||
       industry == "农林牧渔" || industry == "社会服务" || industry == "纺织服饰" ||
-      industry == "汽车") {
+      industry == "汽车" || industry == "轻工制造" || industry == "美容护理") {
     return QStringLiteral("消费");
   }
   if (industry == "医药生物") return QStringLiteral("医药");
-  if (industry == "电力设备" || industry == "国防军工") return QStringLiteral("新能源");
+  if (industry == "电力设备") return QStringLiteral("新能源");
   if (industry == "石油石化" || industry == "煤炭" || industry == "有色金属" ||
       industry == "基础化工" || industry == "钢铁" || industry == "建筑材料" ||
-      industry == "建筑装饰" || industry == "房地产" || industry == "机械设备") {
+      industry == "建筑装饰" || industry == "房地产" || industry == "机械设备" ||
+      industry == "国防军工" || industry == "综合") {
     return QStringLiteral("周期");
   }
   if (industry == "公用事业" || industry == "交通运输" || industry == "环保") {
@@ -91,12 +92,18 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
   resize(920, 620);
   setMinimumSize(800, 500);
 
-  // 稳定排序：股票在前、指数在后，同类按代码。
+  // 稳定排序：沪市 → 深市 → 北交所 → 指数，各自按代码。
+  auto group_rank = [](const qft::market::Instrument& inst) {
+    if (inst.product == "index") return 3;
+    if (inst.exchange == "SH") return 0;
+    if (inst.exchange == "SZ") return 1;
+    return 2;
+  };
   std::stable_sort(items_.begin(), items_.end(),
-                   [](const qft::market::Instrument& a, const qft::market::Instrument& b) {
-                     const int ka = a.product == "stock" ? 0 : 1;
-                     const int kb = b.product == "stock" ? 0 : 1;
-                     if (ka != kb) return ka < kb;
+                   [&](const qft::market::Instrument& a, const qft::market::Instrument& b) {
+                     const int ra = group_rank(a);
+                     const int rb = group_rank(b);
+                     if (ra != rb) return ra < rb;
                      return a.code < b.code;
                    });
 
@@ -176,7 +183,7 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
   board_->addItem("全部板块", "all");
   for (const QString& b : {QStringLiteral("沪市主板"), QStringLiteral("深市主板"),
                            QStringLiteral("科创板"), QStringLiteral("创业板"),
-                           QStringLiteral("指数")}) {
+                           QStringLiteral("北交所"), QStringLiteral("指数")}) {
     board_->addItem(b, b);
   }
 

@@ -128,13 +128,20 @@ TEST(Symbols, NormalizesCommonForms) {
   EXPECT_EQ(normalize_symbol("000001"), "sz000001");
   EXPECT_EQ(normalize_symbol("000001.SZ"), "sz000001");
   EXPECT_EQ(normalize_symbol("830001"), "bj830001");
+  EXPECT_EQ(normalize_symbol("920000"), "bj920000");
+  EXPECT_EQ(normalize_symbol("920000.BJ"), "bj920000");
   EXPECT_EQ(normalize_symbol("bad"), "");
 }
 
 TEST(InstrumentRegistry, BundledCatalogCarriesIndustryAndMarketCap) {
   auto reg = market::InstrumentRegistry::load_csv("config/instruments.csv");
   ASSERT_TRUE(reg.has_value()) << reg.error().message;
-  EXPECT_GE(reg->size(), 70u);
+  EXPECT_GE(reg->size(), 5000u);  // 全市场 A 股 + 指数
+
+  // 抽查各板块与北交所都有覆盖。
+  EXPECT_NE(reg->find("sh688981"), nullptr);  // 科创板 中芯国际
+  EXPECT_NE(reg->find("sz300750"), nullptr);  // 创业板 宁德时代
+  EXPECT_NE(reg->find("bj920000"), nullptr);  // 北交所
 
   const auto* moutai = reg->find("sh600519");
   ASSERT_NE(moutai, nullptr);
