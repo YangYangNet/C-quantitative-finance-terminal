@@ -175,7 +175,7 @@ tr.active-row{background:var(--accent-bg)}
         <button data-ws="回放">回放</button>
       </div>
       <div class="spacer"></div>
-      <span class="pill"><span class="dot"></span> 真实行情 · 演示快照 12ms</span>
+      <span class="pill"><span class="dot"></span> 实时行情 · 演示流 12ms</span>
       <button class="tool-btn" id="themeBtn" title="切换深浅主题">◐ 主题</button>
       <div class="window-btns"><button title="最小化">─</button><button title="最大化">□</button><button title="关闭">✕</button></div>
     </div>
@@ -226,7 +226,7 @@ tr.active-row{background:var(--accent-bg)}
       <div class="virtual-banner"><b>虚拟 · 不进市场</b><span>不报单、不推动真实价格</span></div>
       <div class="pane-scroll">
         <div class="field-row"><label>初始虚拟资金（¥）</label><input id="capitalInput" class="mono" value="10000000"></div>
-        <button class="run-btn" id="runBtn">▶ 启动实验</button>
+        <button class="run-btn" id="runBtn">▶ 开始决策</button>
         <div class="kv-grid">
           <div class="kv"><div class="k">总资产</div><div class="v" id="kEquity">10,000,000</div></div>
           <div class="kv"><div class="k">可用资金</div><div class="v" id="kCash">9,420,000</div></div>
@@ -238,6 +238,8 @@ tr.active-row{background:var(--accent-bg)}
         <div class="subhead"><span>当前决策依据</span><span class="badge" id="modelVer">ma_cross v0.3</span></div>
         <div class="decision-card" id="curDecision"></div>
         <div class="model-tags"><span>快线 5</span><span>慢线 20</span><span>滑点 2bp</span><span>手续费 3bp</span></div>
+        <div class="subhead"><span>抛出样本沉淀</span><span class="badge mono" id="sampleCount">0 条</span></div>
+        <div class="muted" style="font-size:11px">每次抛出虚拟持仓生成一条带真实结果的训练样本，供后续优化参考。</div>
       </div>
     </aside>
 
@@ -256,7 +258,7 @@ tr.active-row{background:var(--accent-bg)}
   </div>
 
   <footer class="statusbar">
-    <span>行情：演示快照</span><span>队列：0</span><span id="gapStat">缺口：1（已标记）</span><span>录制：关</span>
+    <span>行情：实时演示流（常驻）</span><span id="decisionStat">决策：已停止 · 持仓盯市持续</span><span>队列：0</span><span id="gapStat">缺口：1（已标记）</span>
     <span>FPS：60</span><span>内存：--</span><div class="spacer"></div><span id="clock">--:--:--</span>
   </footer>
 </div>
@@ -317,7 +319,7 @@ const state = {
   showMA:true, showMarks:true, zoom:70, offset:0, hover:null,
   capital:10000000, cash:9420000, realized:18400, unrealized:42600,
   equity:[9980000,9992000,10005000,10014000,10038000,10012000,10046000,10081000,10042000,10000000],
-  decisions:[], fills:[], positions:[]
+  decisions:[], fills:[], positions:[], samples:[], tickCount:0
 };
 function fmt(n,d=2){return Number(n).toLocaleString('zh-CN',{minimumFractionDigits:d,maximumFractionDigits:d});}
 function fmtInt(n){return Math.round(n).toLocaleString('zh-CN');}
@@ -345,6 +347,8 @@ function buildRecords(){
     if(fill) fs.push({id:'F-'+id.slice(2), decision:id, t:bar.t+TF_MIN[state.tf]*60000, sym:state.sym,
                       action, qty, px:fill.px, fee:fill.fee, pnl:(k-3)*4130});
   });
+  state.samples=[];
+  ds.forEach(d=>{if(d.action!=='BUY'){const sid='S-'+d.id.slice(2);d.sample=sid;state.samples.push({id:sid,decision:d.id,t:d.t,sym:d.sym,price:d.price,realized:d.pnl,assume:d.assume});}});
   state.decisions=ds.reverse(); state.fills=fs.reverse();
   state.positions=[{sym:'600519',qty:100,avg:1668.20,last:1682.40,pnl:1420},{sym:'IF2603',qty:2,avg:3962.0,last:3985.2,pnl:4640}];
 }
@@ -375,6 +379,7 @@ function renderAccount(){
   document.getElementById('wlEquity').textContent=fmtInt(eq);
   document.getElementById('wlPnl').textContent=(state.realized+state.unrealized>=0?'+':'')+fmtInt(state.realized+state.unrealized);
   document.getElementById('wlPnl').className=(state.realized+state.unrealized>=0?'up':'down');
+  document.getElementById('sampleCount').textContent=state.samples.length+' 条';
   const d=state.decisions[0];
   document.getElementById('curDecision').innerHTML=d?
     `<div class="top"><b class="${d.action==='BUY'?'up':'down'}">${d.action==='BUY'?'买入':d.action==='SELL'?'卖出':'撤出'} ${d.sym} ${d.qty?d.qty+' 股':''}</b><span class="faint mono">${tsStr(d.t)}</span></div>
@@ -394,8 +399,8 @@ function renderTable(){
   const wrap=document.getElementById('tableWrap');
   let head='',body='';
   if(state.tab==='decisions'){
-    head='<tr><th>决策 ID</th><th>时间</th><th>合约</th><th>真实价格</th><th>动作</th><th class="num">数量</th><th>模型版本</th><th class="num">结果盈亏</th><th>理由摘要</th></tr>';
-    body=state.decisions.map(d=>`<tr class="clickable" data-id="${d.id}"><td class="mono">${d.id}</td><td class="mono">${tsStr(d.t)}</td><td class="mono">${d.sym}</td><td class="num">${fmt(d.price)}</td><td class="${d.action==='BUY'?'up':'down'}">${d.action==='BUY'?'买入':d.action==='SELL'?'卖出':'撤出'}</td><td class="num">${d.qty}</td><td class="mono">${d.model}</td><td class="num ${d.pnl>=0?'up':'down'}">${d.pnl>=0?'+':''}${fmtInt(d.pnl)}</td><td class="muted">${d.reason.slice(0,26)}…</td></tr>`).join('');
+    head='<tr><th>决策 ID</th><th>时间</th><th>合约</th><th>真实价格</th><th>动作</th><th class="num">数量</th><th>模型版本</th><th class="num">结果盈亏</th><th>抛出样本</th><th>理由摘要</th></tr>';
+    body=state.decisions.map(d=>`<tr class="clickable" data-id="${d.id}"><td class="mono">${d.id}</td><td class="mono">${tsStr(d.t)}</td><td class="mono">${d.sym}</td><td class="num">${fmt(d.price)}</td><td class="${d.action==='BUY'?'up':'down'}">${d.action==='BUY'?'买入':d.action==='SELL'?'卖出':'撤出'}</td><td class="num">${d.qty}</td><td class="mono">${d.model}</td><td class="num ${d.pnl>=0?'up':'down'}">${d.pnl>=0?'+':''}${fmtInt(d.pnl)}</td><td class="mono ${d.sample?'':'faint'}">${d.sample||'—'}</td><td class="muted">${d.reason.slice(0,26)}…</td></tr>`).join('');
   }else if(state.tab==='fills'){
     head='<tr><th>成交 ID</th><th>决策 ID</th><th>成交时刻</th><th>合约</th><th>动作</th><th class="num">虚拟成交价</th><th class="num">数量</th><th class="num">费用</th><th class="num">盈亏</th></tr>';
     body=state.fills.map(f=>`<tr><td class="mono">${f.id}</td><td class="mono">${f.decision}</td><td class="mono">${tsStr(f.t)}</td><td class="mono">${f.sym}</td><td class="${f.action==='BUY'?'up':'down'}">${f.action==='BUY'?'买入':'卖出'}</td><td class="num">${fmt(f.px)}</td><td class="num">${f.qty}</td><td class="num">${fmt(f.fee)}</td><td class="num ${f.pnl>=0?'up':'down'}">${f.pnl>=0?'+':''}${fmtInt(f.pnl)}</td></tr>`).join('');
@@ -404,7 +409,7 @@ function renderTable(){
     body=state.positions.map(p=>`<tr><td class="mono">${p.sym}</td><td class="num">${p.qty}</td><td class="num">${fmt(p.avg)}</td><td class="num">${fmt(p.last)}</td><td class="num ${p.pnl>=0?'up':'down'}">${p.pnl>=0?'+':''}${fmtInt(p.pnl)}</td></tr>`).join('');
   }else{
     head='<tr><th>时间</th><th>级别</th><th>事件</th><th>说明</th></tr>';
-    body=`<tr><td class="mono">${tsStr(Date.now())}</td><td>INFO</td><td>原型初始化</td><td class="muted">演示快照已加载；资金与决策为界面原型数据，未连接后端</td></tr>
+    body=`<tr><td class="mono">${tsStr(Date.now())}</td><td>INFO</td><td>原型初始化</td><td class="muted">实时行情演示流常驻；停止决策不影响行情接入与持仓盯市</td></tr>
           <tr><td class="mono">${tsStr(Date.now()-60000)}</td><td>WARN</td><td>行情缺口</td><td class="muted">检测到 1 处缺口，已显式标记，不插值补价</td></tr>`;
   }
   wrap.innerHTML=`<table><thead>${head}</thead><tbody>${body}</tbody></table>`;
@@ -501,20 +506,60 @@ document.getElementById('capitalInput').onchange=e=>{
   document.getElementById('wlEquity').textContent=fmtInt(v); renderAccount();renderEquity();
   toast('虚拟初始资金已更新（仅原型演示，不进入市场）');
 };
-let timer=null;
+/* 决策开关只控制模型决策；实时行情与持仓盯市常驻 */
 document.getElementById('runBtn').onclick=e=>{
-  state.running=!state.running; e.currentTarget.textContent=state.running?'■ 停止实验':'▶ 启动实验';
+  state.running=!state.running;
+  e.currentTarget.textContent=state.running?'■ 停止决策':'▶ 开始决策';
   e.currentTarget.classList.toggle('running',state.running);
-  if(state.running){toast('实验已启动（原型演示：逐笔推进决策与虚拟成交）');
-    timer=setInterval(()=>{
-      state.offset=Math.max(0,state.offset-1);
-      state.unrealized+=Math.round((Math.random()-.45)*1800);
-      state.equity.push(state.capital+state.realized+state.unrealized); if(state.equity.length>24)state.equity.shift();
-      buildRecords();renderAll();
-      if(state.offset===0){clearInterval(timer);state.running=false;e.currentTarget.textContent='▶ 启动实验';e.currentTarget.classList.remove('running');}
-    },900);
-  }else{clearInterval(timer);toast('实验已停止');}
+  document.getElementById('decisionStat').textContent=state.running?'决策：运行中 · 盯市持续':'决策：已停止 · 持仓盯市持续';
+  toast(state.running?'已开始决策：模型随实时价格判断买入与抛出':'已停止决策：行情接入与持仓盯市照常，不再产生新决策');
 };
+function liveDecision(b){
+  const held=state.positions.find(p=>p.sym===state.sym);
+  const action=(held&&state.tickCount%9===0)?'SELL':'BUY';
+  const qty=action==='BUY'?100:held.qty;
+  const px=b.c*(action==='BUY'?1.0002:0.9998), fee=px*qty*0.0003;
+  const assume='触发后下一笔真实价格 + 2bp 滑点 / 3bp 手续费';
+  if(action==='BUY'&&state.cash<px*qty+fee)return;
+  const id=`D-${state.sym}-L${String(state.tickCount).padStart(4,'0')}`;
+  let pnl=0,sid=null;
+  if(action==='SELL'){
+    pnl=Math.round((px-held.avg)*qty-fee);
+    state.realized+=pnl; state.cash+=px*qty-fee;
+    state.positions=state.positions.filter(p=>p.sym!==state.sym);
+    sid='S-'+id.slice(2);
+    state.samples.unshift({id:sid,decision:id,t:b.t,sym:state.sym,price:b.c,realized:pnl,assume});
+  }else{
+    state.cash-=px*qty+fee;
+    if(held){const total=held.qty+qty;held.avg=(held.avg*held.qty+px*qty)/total;held.qty=total;}
+    else state.positions.push({sym:state.sym,qty,avg:px,last:b.c,pnl:0});
+  }
+  state.unrealized=state.positions.reduce((s,p)=>{const x=INSTRUMENTS.find(i=>i.sym===p.sym);const bb=barsOf(p.sym,state.tf);p.last=bb[bb.length-1].c;p.pnl=Math.round((p.last-p.avg)*p.qty);return s+p.pnl;},0);
+  const reason=action==='BUY'
+    ? `实时价格 ${fmt(b.c)} 满足模型买入条件；按只读账本快照决定投入虚拟资金，不进入真实市场。`
+    : `实时价格 ${fmt(b.c)} 触发抛出条件；按显式成交假设结算并沉淀带真实结果的训练样本。`;
+  const d={id,t:b.t,sym:state.sym,price:b.c,action,qty,model:'ma_cross v0.3',reason,assume,pnl,fill:{px,qty,fee},sample:sid};
+  state.decisions.unshift(d);
+  state.fills.unshift({id:'F-'+id.slice(2),decision:id,t:b.t+TF_MIN[state.tf]*60000,sym:state.sym,action,qty,px,fee,pnl});
+  state.equity.push(state.capital+state.realized+state.unrealized);if(state.equity.length>24)state.equity.shift();
+  toast(`${action==='BUY'?'买入':'抛出'} ${state.sym}（虚拟）${sid?' · 已沉淀训练样本 '+sid:''}`);
+}
+function marketTick(){
+  state.tickCount++;
+  const bars=barsOf(state.sym,state.tf),last=bars[bars.length-1],step=inst().base*0.0005;
+  last.c=Math.max(inst().tick,last.c+(Math.random()-0.49)*step);
+  last.h=Math.max(last.h,last.c);last.l=Math.min(last.l,last.c);last.v+=Math.round(30+Math.random()*80);
+  if(state.tickCount%4===0){
+    bars.push({t:last.t+TF_MIN[state.tf]*60000,o:last.c,h:last.c,l:last.c,c:last.c,v:180});
+    if(bars.length>260)bars.shift();
+  }
+  INSTRUMENTS.forEach(x=>{if(x.sym!==state.sym){const bb=barsOf(x.sym,state.tf),l=bb[bb.length-1];l.c=Math.max(x.tick,l.c+(Math.random()-0.49)*x.base*0.0004);l.h=Math.max(l.h,l.c);l.l=Math.min(l.l,l.c);}});
+  state.positions.forEach(p=>{const x=INSTRUMENTS.find(i=>i.sym===p.sym);if(x){const bb=barsOf(p.sym,state.tf);p.last=bb[bb.length-1].c;p.pnl=Math.round((p.last-p.avg)*p.qty);}});
+  state.unrealized=state.positions.reduce((s,p)=>s+p.pnl,0);
+  if(state.running&&state.tickCount%3===0)liveDecision(bars[bars.length-1]);
+  renderWatchlist();renderAccount();renderEquity();renderTable();renderChart();
+}
+setInterval(marketTick,900);
 
 /* 图表悬停与点击决策标记 */
 const chartEl=document.getElementById('chart');
@@ -544,7 +589,7 @@ chartEl.onwheel=e=>{e.preventDefault();state.zoom=Math.max(25,Math.min(140,state
 const cmdOverlay=document.getElementById('cmdOverlay'),cmdInput=document.getElementById('cmdInput'),cmdList=document.getElementById('cmdList');
 const CMDS=[
   ...INSTRUMENTS.map(x=>({label:`${x.sym}  ${x.name}`,tag:'合约',run:()=>{state.sym=x.sym;state.offset=0;buildRecords();renderAll();}})),
-  {label:'启动 / 停止实验',tag:'命令',run:()=>document.getElementById('runBtn').click()},
+  {label:'开始 / 停止决策',tag:'命令',run:()=>document.getElementById('runBtn').click()},
   {label:'切换深浅主题',tag:'命令',run:()=>document.getElementById('themeBtn').click()},
   {label:'打开决策日志',tag:'命令',run:()=>document.querySelector('#bottomTabs [data-tab="decisions"]').click()},
   {label:'打开虚拟成交',tag:'命令',run:()=>document.querySelector('#bottomTabs [data-tab="fills"]').click()},
@@ -579,6 +624,7 @@ function showDetail(id){
     <div class="k">成交假设</div><div class="v">${d.assume}</div>
     <div class="k">虚拟成交</div><div class="v">${d.fill?`${fmt(d.fill.px)} × ${d.fill.qty} · 费用 ${fmt(d.fill.fee)}`:'无成交（撤出）'}</div>
     <div class="k">结果盈亏</div><div class="v ${d.pnl>=0?'up':'down'}">${d.pnl>=0?'+':''}${fmtInt(d.pnl)}</div>
+    <div class="k">抛出样本</div><div class="v">${d.sample?d.sample+'（已沉淀带真实结果的训练样本）':'—（买入决策，暂不沉淀）'}</div>
     <div class="reason"><span class="muted">决策理由：</span>${d.reason}</div>
   </div><p class="faint" style="margin:12px 0 0;font-size:11px">原型演示记录；正式版按 decision_id 从后端只读快照取得，与落盘记录一致。</p>`;
   detailOverlay.classList.add('show');
