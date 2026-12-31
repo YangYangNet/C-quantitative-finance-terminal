@@ -210,6 +210,10 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
   table_->setColumnWidth(4, 92);
   table_->setColumnWidth(5, 86);
   table_->setColumnWidth(6, 108);
+  table_->horizontalHeader()->setSectionsClickable(true);
+  table_->horizontalHeader()->setSortIndicatorShown(false);
+  connect(table_->horizontalHeader(), &QHeaderView::sectionClicked, this,
+          [this](int column) { sort_by_column(column); });
   lay->addWidget(table_, 1);
 
   empty_label_ = new QLabel("没有符合条件的合约，放宽筛选条件或点「重置筛选」再试。", this);
@@ -218,6 +222,80 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
   empty_label_->hide();
   lay->addWidget(empty_label_);
 
+  rebuild_rows();
+
+  auto* footer = new QHBoxLayout();
+  count_label_ = new QLabel("符合筛选 0 只 · 已选 0 只", this);
+  count_label_->setObjectName("mutedNote");
+  footer->addWidget(count_label_);
+  footer->addStretch(1);
+  auto* cancel = new QPushButton("取消", this);
+  cancel->setObjectName("ghostButton");
+  footer->addWidget(cancel);
+  confirm_button_ = new QPushButton("添加所选", this);
+  confirm_button_->setEnabled(false);
+  footer->addWidget(confirm_button_);
+  lay->addLayout(footer);
+
+  connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
+  connect(reset_btn, &QPushButton::clicked, this, [this] { reset_filters(); });
+  connect(confirm_button_, &QPushButton::clicked, this, &QDialog::accept);
+  connect(search_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filter(); });
+  for (QComboBox* combo : {theme_, industry_, cap_, board_}) {
+    connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
+            [this](int) { apply_filter(); });
+  }
+  connect(table_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* item) {
+    if (item == nullptr || item->column() != 0) return;
+    const auto* code_item = table_->item(item->row(), 1);
+    if (code_item == nullptr) return;
+    const QString code = code_item->text();
+    if (item->checkState() == Qt::Checked) {
+      checked_codes_.insert(code);
+    } else {
+      checked_codes_.remove(code);
+    }
+    update_selection_state();
+  });
+  connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) {
+    if (col != 0) toggle_row(row);
+  });
+  connect(search_, &QLineEdit::returnPressed, this, [this] {
+    // 回车：只筛出一条可选合约时直接勾选/取消，否则聚焦列表。
+    int visible = 0;
+    int only_row = -1;
+    for (int r = 0; r < table_->rowCount(); ++r) {
+      if (!table_->isRowHidden(r)) {
+        ++visible;
+        only_row = r;
+      }
+    }
+    if (visible == 1 && only_row >= 0) {
+      toggle_row(only_row);
+    } else {
+      table_->setFocus();
+    }
+  });
+
+  // 开发自检：QFT_PICKER_SORT=<列>:<asc|desc> 打开时按指定列排序，配合 --screenshot 验证。
+  if (const QString spec = qEnvironmentVariable("QFT_PICKER_SORT"); !spec.isEmpty()) {
+    const QStringList parts = spec.split(':');
+    const int col = parts.value(0).toInt();
+    if (col > 0 && col < table_->columnCount()) {
+      sort_by_column(col);
+      if (parts.value(1) == QStringLiteral("desc")) sort_by_column(col);
+    }
+  }
+
+  apply_filter();
+  update_selection_state();
+  table_->scrollToTop();
+  search_->setFocus();
+}
+
+void InstrumentPickerDialog::rebuild_rows() {
+  const QSignalBlocker blocker(table_);
+  table_->clearContents();
   table_->setRowCount(static_cast<int>(items_.size()));
   for (int r = 0; r < static_cast<int>(items_.size()); ++r) {
     const auto& inst = items_[static_cast<std::size_t>(r)];
@@ -232,7 +310,7 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
       check->setCheckState(Qt::Unchecked);
     } else {
       check->setFlags(Qt::ItemIsEnabled | Qt::ItemIsUserCheckable);
-      check->setCheckState(Qt::Unchecked);
+      check->setCheckState(checked_codes_.contains(code) ? Qt::Checked : Qt::Unchecked);
     }
     table_->setItem(r, 0, check);
     table_->setItem(r, 1, new QTableWidgetItem(code));
@@ -259,56 +337,109 @@ InstrumentPickerDialog::InstrumentPickerDialog(std::vector<qft::market::Instrume
       }
     }
   }
-
-  auto* footer = new QHBoxLayout();
-  count_label_ = new QLabel("符合筛选 0 只 · 已选 0 只", this);
-  count_label_->setObjectName("mutedNote");
-  footer->addWidget(count_label_);
-  footer->addStretch(1);
-  auto* cancel = new QPushButton("取消", this);
-  cancel->setObjectName("ghostButton");
-  footer->addWidget(cancel);
-  confirm_button_ = new QPushButton("添加所选", this);
-  confirm_button_->setEnabled(false);
-  footer->addWidget(confirm_button_);
-  lay->addLayout(footer);
-
-  connect(cancel, &QPushButton::clicked, this, &QDialog::reject);
-  connect(reset_btn, &QPushButton::clicked, this, [this] { reset_filters(); });
-  connect(confirm_button_, &QPushButton::clicked, this, &QDialog::accept);
-  connect(search_, &QLineEdit::textChanged, this, [this](const QString&) { apply_filter(); });
-  for (QComboBox* combo : {theme_, industry_, cap_, board_}) {
-    connect(combo, QOverload<int>::of(&QComboBox::currentIndexChanged), this,
-            [this](int) { apply_filter(); });
+  if (sort_column_ >= 0) {
+    auto* header = table_->horizontalHeader();
+    header->setSortIndicatorShown(true);
+    header->setSortIndicator(sort_column_, sort_order_);
   }
-  connect(table_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem* item) {
-    if (item == nullptr || item->column() != 0) return;
-    update_selection_state();
-  });
-  connect(table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int col) {
-    if (col != 0) toggle_row(row);
-  });
-  connect(search_, &QLineEdit::returnPressed, this, [this] {
-    // 回车：只筛出一条可选合约时直接勾选/取消，否则聚焦列表。
-    int visible = 0;
-    int only_row = -1;
-    for (int r = 0; r < table_->rowCount(); ++r) {
-      if (!table_->isRowHidden(r)) {
-        ++visible;
-        only_row = r;
-      }
-    }
-    if (visible == 1 && only_row >= 0) {
-      toggle_row(only_row);
-    } else {
-      table_->setFocus();
-    }
-  });
+}
 
+void InstrumentPickerDialog::sort_by_column(int column) {
+  // 「选择」列不参与排序，点击时保持当前排序状态不变。
+  if (column <= 0) return;
+  if (column == sort_column_) {
+    sort_order_ =
+        sort_order_ == Qt::AscendingOrder ? Qt::DescendingOrder : Qt::AscendingOrder;
+  } else {
+    sort_column_ = column;
+    sort_order_ = Qt::AscendingOrder;
+  }
+  const bool asc = sort_order_ == Qt::AscendingOrder;
+
+  auto board_rank = [](const qft::market::Instrument& inst) {
+    static const QStringList order{QStringLiteral("沪市主板"), QStringLiteral("深市主板"),
+                                   QStringLiteral("科创板"), QStringLiteral("创业板"),
+                                   QStringLiteral("北交所"), QStringLiteral("指数")};
+    const int idx = order.indexOf(board_of(inst));
+    return idx < 0 ? static_cast<int>(order.size()) : idx;
+  };
+  auto code_of = [](const qft::market::Instrument& inst) {
+    return QString::fromStdString(inst.code);
+  };
+  // 按 6 位数字代码排序，同码再按带市场前缀的完整代码（兼容非 6 位代码）。
+  auto numeric_code_of = [&](const qft::market::Instrument& inst) {
+    const QString code = code_of(inst);
+    return code.size() > 2 ? code.mid(2) : code;
+  };
+
+  std::stable_sort(items_.begin(), items_.end(),
+                   [&](const qft::market::Instrument& a, const qft::market::Instrument& b) {
+                     bool less = false;
+                     bool equal = false;
+                     switch (column) {
+                       case 1: {
+                         const int c = numeric_code_of(a).compare(numeric_code_of(b));
+                         less = c < 0;
+                         equal = c == 0;
+                         break;
+                       }
+                       case 2: {
+                         const int c = QString::localeAwareCompare(
+                             QString::fromStdString(a.name),
+                             QString::fromStdString(b.name));
+                         less = c < 0;
+                         equal = c == 0;
+                         break;
+                       }
+                       case 3: {
+                         const QString x = QString::fromStdString(a.industry);
+                         const QString y = QString::fromStdString(b.industry);
+                         if (x.isEmpty() != y.isEmpty()) {
+                           // 无行业（指数）无论升降序都排在有行业的后面。
+                           return !x.isEmpty();
+                         }
+                         const int c = QString::localeAwareCompare(x, y);
+                         less = c < 0;
+                         equal = c == 0;
+                         break;
+                       }
+                       case 4: {
+                         const double x = a.market_cap_yi;
+                         const double y = b.market_cap_yi;
+                         if ((x <= 0.0) != (y <= 0.0)) {
+                           // 无市值（指数）无论升降序都排在有市值的后面。
+                           return x > 0.0;
+                         }
+                         less = x < y;
+                         equal = x == y;
+                         break;
+                       }
+                       case 5: {
+                         const int x = board_rank(a);
+                         const int y = board_rank(b);
+                         less = x < y;
+                         equal = x == y;
+                         break;
+                       }
+                       case 6: {
+                         const bool x = existing_.contains(code_of(a));
+                         const bool y = existing_.contains(code_of(b));
+                         less = x < y;  // 未添加的在前
+                         equal = x == y;
+                         break;
+                       }
+                       default:
+                         return false;
+                     }
+                     if (equal) {
+                       // 同值按代码升序，保证排序结果确定。
+                       return code_of(a) < code_of(b);
+                     }
+                     return asc ? less : !less;
+                   });
+
+  rebuild_rows();
   apply_filter();
-  update_selection_state();
-  table_->scrollToTop();
-  search_->setFocus();
 }
 
 void InstrumentPickerDialog::reset_filters() {

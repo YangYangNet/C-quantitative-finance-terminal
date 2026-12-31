@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QDialog>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 
@@ -30,9 +31,14 @@ class InstrumentPickerDialog : public QDialog {
   void update_selection_state();
   void toggle_row(int row);
   void reset_filters();
+  void rebuild_rows();
+  void sort_by_column(int column);
 
   std::vector<qft::market::Instrument> items_;
   QStringList existing_;
+  QSet<QString> checked_codes_;
+  int sort_column_{-1};
+  Qt::SortOrder sort_order_{Qt::AscendingOrder};
   QTableWidget* table_{nullptr};
   QLineEdit* search_{nullptr};
   QComboBox* theme_{nullptr};
